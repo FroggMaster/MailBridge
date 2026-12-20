@@ -17,13 +17,14 @@ internal static class Program
         "headed",
         "allow-send",
         "no-javascript",
-        "api-check",
+        "api-check",
+        "dump-dom",
     };
 
     private static readonly Dictionary<string, string[]> _allowedOptions = new(StringComparer.OrdinalIgnoreCase)
     {
         ["selftest"] = ["out"],
-        ["capture"] = ["url", "profile-dir", "user", "wait-seconds", "out", "label", "headed", "allow-send", "no-javascript", "api-check", "after-login-url", "dwell-seconds"],
+        ["capture"] = ["url", "profile-dir", "user", "wait-seconds", "out", "label", "headed", "allow-send", "no-javascript", "api-check", "dump-dom", "after-login-url", "dwell-seconds"],
         ["inspect"] = ["har", "out"],
     };
 
@@ -121,7 +122,8 @@ internal static class Program
                         HasFlag(options, "no-javascript"),
                         GetValue(options, "after-login-url"),
                         dwellSeconds,
-                        HasFlag(options, "api-check"));
+                        HasFlag(options, "api-check"),
+                        HasFlag(options, "dump-dom"));
                     return await CaptureCommand.RunAsync(capture, cancellation.Token).ConfigureAwait(false);
                 }
 

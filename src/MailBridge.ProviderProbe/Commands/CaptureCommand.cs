@@ -21,7 +21,8 @@ internal sealed record CaptureOptions(
     bool NoJavaScript,
     string? AfterLoginUrl,
     int DwellSeconds,
-    bool ApiCheck);
+    bool ApiCheck,
+    bool DumpDom);
 
 /// <summary>
 /// Implements <c>probe capture</c>: launches Chromium with a persistent profile, lets a human complete
@@ -356,6 +357,8 @@ internal static class CaptureCommand
                         {
                             await RunApiCheckAsync(page, recorder, exchanges, cancellationToken).ConfigureAwait(false);
                         }
+
+
                     }
 
                     try
@@ -392,6 +395,11 @@ internal static class CaptureCommand
                         if (pageExpiryIndicators.Count > 0)
                         {
                             ProbeLog.Warn("Probe", "The page returned to a login form or login URL after authentication; the session is marked expired.");
+                        }
+
+                        if (options.DumpDom)
+                        {
+                            await DumpDomVocabularyAsync(page, outDir, cancellationToken).ConfigureAwait(false);
                         }
 
                         if (options.AllowSend)
@@ -1179,7 +1187,66 @@ internal static class CaptureCommand
             || head.Contains("MIME-Version", StringComparison.OrdinalIgnoreCase);
         return headerBlock ? "a MIME header block" : "unrecognised";
     }
-    internal static async Task<LoginInteractionOutcome> RunLoginInteractionAsync(IPage page)
+    /// <summary>
+    /// Writes a summary of the element vocabulary the application uses, including the elements inside shadow
+    /// roots. This is how the selectors for an application that cannot be queried with a plain document
+    /// query are discovered, rather than guessed.
+    /// </summary>
+    private static async Task DumpDomVocabularyAsync(IPage page, string outDir, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        string? summary;
+        try
+        {
+            summary = await page.EvaluateAsync<string>(DomVocabularyScript).ConfigureAwait(false);
+        }
+        catch (PlaywrightException ex)
+        {
+            ProbeLog.Warn("Probe", "The DOM vocabulary could not be read: " + ex.Message);
+            return;
+        }
+        catch (TimeoutException)
+        {
+            ProbeLog.Warn("Probe", "The DOM vocabulary read timed out.");
+            return;
+        }
+
+        string path = Path.Combine(outDir, "dom-vocabulary.txt");
+        await File.WriteAllTextAsync(path, summary ?? string.Empty, cancellationToken).ConfigureAwait(false);
+        ProbeLog.Info("Probe", "Element vocabulary written to " + path);
+
+        string[] lines = (summary ?? string.Empty).Split('\n');
+        foreach (string line in lines.Take(40))
+        {
+            ProbeLog.Info("Probe", "  " + line);
+        }
+    }
+
+    private const string DomVocabularyScript = """
+        () => {
+          const counts = new Map();
+          const samples = new Map();
+          const walk = (root) => {
+            for (const el of root.querySelectorAll('*')) {
+              const tag = el.tagName.toLowerCase();
+              const cls = (el.getAttribute('class') || '').trim();
+              const id = el.getAttribute('id') || '';
+              const role = el.getAttribute('role') || '';
+              const key = tag + (id ? '#' + id : '') + (cls ? '.' + cls.split(/\s+/).join('.') : '') + (role ? '[' + role + ']' : '');
+              counts.set(key, (counts.get(key) || 0) + 1);
+              if (!samples.has(key)) {
+                const own = ((el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('placeholder') || '') + '').replace(/\s+/g, ' ').trim().slice(0, 70);
+                const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '')).trim();
+                samples.set(key, (own.length ? own : label).slice(0, 70));
+              }
+              if (el.shadowRoot) { walk(el.shadowRoot); }
+            }
+          };
+          walk(document);
+          const lines = [...counts.entries()].sort((a, b) => b[1] - a[1]).map(([k, v]) => v + '  ' + k + '   | ' + (samples.get(k) || ''));
+          return lines.join('\n');
+        }
+        """;    internal static async Task<LoginInteractionOutcome> RunLoginInteractionAsync(IPage page)
     {
         try
         {

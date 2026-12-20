@@ -1,6 +1,5 @@
 using System.Globalization;
 using MailBridge.ProviderProbe.Logging;
-
 using MailBridge.ProviderProbe.Model;
 using Microsoft.Playwright;
 
@@ -10,11 +9,14 @@ namespace MailBridge.ProviderProbe.Capture;
 /// Explores a webmail application generically, by clicking things whose text or attributes match a
 /// keyword, and reports what it did.
 ///
-/// The enumeration uses Playwright locators rather than a script that queries the document. That is not a
-/// style choice. The provider's webmail renders inside shadow roots, so a query of the document finds
-/// none of the application's elements, while Playwright's own selector engine pierces open shadow roots.
-/// An earlier version of this class used in page scripting and silently found nothing against the real
-/// application.
+/// Two things about the provider's application shape the implementation.
+///
+/// Its elements are rendered inside shadow roots, so a script that queries the document finds none of the
+/// application's own elements. Playwright's selector engine pierces open shadow roots, so the enumeration
+/// uses locators rather than in page scripting.
+///
+/// Its mailbox is rendered inside an iframe, and a locator does not cross a frame boundary. Every lookup
+/// therefore searches the page and each of its frames, and a candidate remembers where it was found.
 /// </summary>
 internal sealed class GenericExplorer
 {
@@ -40,7 +42,6 @@ internal sealed class GenericExplorer
     private const string NavigationSelector = "a[href], button, [role=\"button\"], [role=\"tab\"], [role=\"menuitem\"]";
     private const string DetailSelector = "a[href], button, [role=\"button\"], [role=\"menuitem\"]";
     private const string RowSelector = "tr, li, [role=\"row\"], [class*=\"message\" i], [class*=\"mail-item\" i], [class*=\"mailrow\" i], [class*=\"entry\" i], a[href*=\"/mail/\" i]";
-
     private const string MessageRowSelector = "[data-message-id], [data-mail-id], [data-item-id], [class*=\"message-row\" i], [class*=\"mail-row\" i], [class*=\"messageitem\" i], tr[class*=\"message\" i], li[class*=\"message\" i], [class*=\"mail-item\" i]";
 
     private static readonly HashSet<string> _ignoredRowLabels = new(StringComparer.OrdinalIgnoreCase)
@@ -52,9 +53,6 @@ internal sealed class GenericExplorer
     /// <summary>
     /// Explores the application and returns what it managed to do.
     /// </summary>
-    /// <param name="page">The page to explore.</param>
-    /// <param name="fallbackUrl">The URL to return to if an action navigates away.</param>
-    /// <param name="cancellationToken">Cancellation.</param>
     public async Task<ExplorationSummary> ExploreAsync(IPage page, string fallbackUrl, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(page);
@@ -63,57 +61,30 @@ internal sealed class GenericExplorer
         HashSet<string> visitedNavigation = new(StringComparer.Ordinal);
         int navigationActions = 0;
 
-        for (int step = 0; step < MaxNavigationActions; step++)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            List<Candidate> candidates = await EnumerateAsync(page, NavigationSelector, _navigationKeywords, cancellationToken).ConfigureAwait(false);
-            Candidate? next = FirstUnvisited(candidates, visitedNavigation);
-            if (next is null)
-            {
-                break;
-            }
-
-            visitedNavigation.Add(next.Key);
-            string urlBefore = PageSignals.SafeUrl(page);
-            if (!await ClickAsync(page, NavigationSelector, next.Index, cancellationToken).ConfigureAwait(false))
-            {
-                ProbeLog.Debug("Explorer", "Navigation candidate could not be clicked: " + next.Display);
-                continue;
-            }
-
-            navigationActions++;
-            actions.Add("nav: " + next.Display);
-            await WaitForQuietAsync(page, cancellationToken).ConfigureAwait(false);
-            string urlAfter = PageSignals.SafeUrl(page);
-            if (!string.Equals(urlBefore, urlAfter, StringComparison.Ordinal))
-            {
-                await ReturnToAsync(page, urlBefore, fallbackUrl, cancellationToken).ConfigureAwait(false);
-            }
-
-            if (await PageSignals.IsLoginFormVisibleAsync(page, cancellationToken).ConfigureAwait(false))
-            {
-                break;
-            }
-        }
-
         bool messageOpened = false;
         int detailActions = 0;
 
+        // The mailbox is opened and a message is read first. The navigation phase that follows moves
+        // around the application and can change the page under the explorer, so the part that matters most
+        // happens while the page is still the one the login left behind.
         if (!await PageSignals.IsLoginFormVisibleAsync(page, cancellationToken).ConfigureAwait(false))
         {
-            (string? rowSelector, int? rowIndex) = await FindMessageRowAsync(page, cancellationToken).ConfigureAwait(false);
-            if (rowIndex is null && await TryOpenInboxAsync(page, cancellationToken).ConfigureAwait(false))
-            {
-                (rowSelector, rowIndex) = await FindMessageRowAsync(page, cancellationToken).ConfigureAwait(false);
-            }
+            await TryOpenInboxAsync(page, cancellationToken).ConfigureAwait(false);
 
-            if (rowSelector is not null
-                && rowIndex is not null
-                && await ClickMessageRowAsync(page, rowSelector, rowIndex.Value, cancellationToken).ConfigureAwait(false))
+            for (int attempt = 0; attempt < 3 && !messageOpened; attempt++)
             {
-                messageOpened = true;
-                actions.Add("message: row " + rowIndex.Value.ToString(CultureInfo.InvariantCulture));
-                await WaitForQuietAsync(page, cancellationToken).ConfigureAwait(false);
+                (string? rowSelector, int? rowRoot, int? rowIndex) = await FindMessageRowAsync(page, cancellationToken).ConfigureAwait(false);
+                if (rowSelector is null || rowRoot is null || rowIndex is null)
+                {
+                    continue;
+                }
+
+                if (await ClickMessageRowAsync(page, rowSelector, rowRoot.Value, rowIndex.Value, cancellationToken).ConfigureAwait(false))
+                {
+                    messageOpened = true;
+                    actions.Add("message: row " + rowIndex.Value.ToString(CultureInfo.InvariantCulture));
+                    await WaitForQuietAsync(page, cancellationToken).ConfigureAwait(false);
+                }
             }
         }
 
@@ -137,7 +108,7 @@ internal sealed class GenericExplorer
 
                 visitedDetail.Add(next.Key);
                 string urlBefore = PageSignals.SafeUrl(page);
-                if (!await ClickAsync(page, DetailSelector, next.Index, cancellationToken).ConfigureAwait(false))
+                if (!await ClickAsync(page, DetailSelector, next.Root, next.Index, cancellationToken).ConfigureAwait(false))
                 {
                     continue;
                 }
@@ -152,6 +123,42 @@ internal sealed class GenericExplorer
                 }
             }
         }
+        for (int step = 0; step < MaxNavigationActions; step++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            List<Candidate> candidates = await EnumerateAsync(page, NavigationSelector, _navigationKeywords, cancellationToken).ConfigureAwait(false);
+            ProbeLog.Info("Explorer", "Navigation candidates: " + candidates.Count.ToString(CultureInfo.InvariantCulture)
+                + (candidates.Count == 0 ? string.Empty : " (" + string.Join(" | ", candidates.Select(static c => c.Display)) + ")"));
+            Candidate? next = FirstUnvisited(candidates, visitedNavigation);
+            if (next is null)
+            {
+                break;
+            }
+
+            visitedNavigation.Add(next.Key);
+            string urlBefore = PageSignals.SafeUrl(page);
+            if (!await ClickAsync(page, NavigationSelector, next.Root, next.Index, cancellationToken).ConfigureAwait(false))
+            {
+                ProbeLog.Debug("Explorer", "Navigation candidate could not be clicked: " + next.Display);
+                continue;
+            }
+
+            navigationActions++;
+            actions.Add("nav: " + next.Display);
+            await WaitForQuietAsync(page, cancellationToken).ConfigureAwait(false);
+            string urlAfter = PageSignals.SafeUrl(page);
+            if (!string.Equals(urlBefore, urlAfter, StringComparison.Ordinal))
+            {
+                await ReturnToAsync(page, urlBefore, fallbackUrl, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (await PageSignals.IsLoginFormVisibleAsync(page, cancellationToken).ConfigureAwait(false))
+            {
+                break;
+            }
+        }
+
+
 
         return new ExplorationSummary(navigationActions, messageOpened, detailActions, actions);
     }
@@ -170,57 +177,61 @@ internal sealed class GenericExplorer
     }
 
     /// <summary>
-    /// Enumerates the elements matching a selector, keeping the ones whose text, href or label mentions
-    /// one of the keywords.
+    /// Enumerates the elements matching a selector in the page and in each of its frames, keeping the ones
+    /// whose text, href, label, id or class mentions one of the keywords.
     /// </summary>
     private static async Task<List<Candidate>> EnumerateAsync(IPage page, string selector, string[] keywords, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         List<Candidate> candidates = [];
-        try
-        {
-            ILocator locator = page.Locator(selector);
-            int count = await locator.CountAsync().ConfigureAwait(false);
-            count = Math.Min(count, MaxCandidates);
 
-            for (int index = 0; index < count; index++)
+        IReadOnlyList<Root> roots = Roots(page);
+        for (int rootIndex = 0; rootIndex < roots.Count; rootIndex++)
+        {
+            try
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                ILocator item = locator.Nth(index);
-                if (!await item.IsVisibleAsync().ConfigureAwait(false))
+                ILocator locator = roots[rootIndex].Locator(selector);
+                int count = Math.Min(await locator.CountAsync().ConfigureAwait(false), MaxCandidates);
+
+                for (int index = 0; index < count; index++)
                 {
-                    continue;
+                    cancellationToken.ThrowIfCancellationRequested();
+                    ILocator item = locator.Nth(index);
+                    if (!await item.IsVisibleAsync().ConfigureAwait(false))
+                    {
+                        continue;
+                    }
+
+                    string text = await SafeTextAsync(item).ConfigureAwait(false);
+                    string href = await SafeAttributeAsync(item, "href").ConfigureAwait(false);
+                    string aria = await SafeAttributeAsync(item, "aria-label").ConfigureAwait(false);
+                    string title = await SafeAttributeAsync(item, "title").ConfigureAwait(false);
+                    string id = await SafeAttributeAsync(item, "id").ConfigureAwait(false);
+                    string className = await SafeAttributeAsync(item, "class").ConfigureAwait(false);
+
+                    // The id and the class count too. Plenty of applications label an action only in its
+                    // markup and leave the control with no text of its own.
+                    string haystack = (text + " " + href + " " + aria + " " + title + " " + id + " " + className).ToLowerInvariant();
+                    if (!keywords.Any(keyword => haystack.Contains(keyword, StringComparison.Ordinal)))
+                    {
+                        continue;
+                    }
+
+                    string display = text.Length > 0 ? text : (href.Length > 0 ? href : (aria.Length > 0 ? aria : id));
+                    if (display.Length > 80)
+                    {
+                        display = display[..80];
+                    }
+
+                    candidates.Add(new Candidate(rootIndex, index, (text + "|" + href).ToLowerInvariant(), display.Length == 0 ? "(unlabelled)" : display));
                 }
-
-                string text = await SafeTextAsync(item, "innerText").ConfigureAwait(false);
-                string href = await SafeAttributeAsync(item, "href").ConfigureAwait(false);
-                string aria = await SafeAttributeAsync(item, "aria-label").ConfigureAwait(false);
-                string title = await SafeAttributeAsync(item, "title").ConfigureAwait(false);
-                string id = await SafeAttributeAsync(item, "id").ConfigureAwait(false);
-                string className = await SafeAttributeAsync(item, "class").ConfigureAwait(false);
-
-                // The id and the class count too. Plenty of applications label an action only in its markup
-                // and leave it with no text and no label of its own.
-                string haystack = (text + " " + href + " " + aria + " " + title + " " + id + " " + className).ToLowerInvariant();
-                if (!keywords.Any(keyword => haystack.Contains(keyword, StringComparison.Ordinal)))
-                {
-                    continue;
-                }
-
-                string display = text.Length > 0 ? text : (href.Length > 0 ? href : (aria.Length > 0 ? aria : id));
-                if (display.Length > 80)
-                {
-                    display = display[..80];
-                }
-
-                candidates.Add(new Candidate(index, (text + "|" + href).ToLowerInvariant(), display.Length == 0 ? "(unlabelled)" : display));
             }
-        }
-        catch (PlaywrightException)
-        {
-        }
-        catch (TimeoutException)
-        {
+            catch (PlaywrightException)
+            {
+            }
+            catch (TimeoutException)
+            {
+            }
         }
 
         return candidates;
@@ -229,8 +240,6 @@ internal sealed class GenericExplorer
     private static async Task<List<Candidate>> EnumerateDetailAsync(IPage page, CancellationToken cancellationToken)
     {
         List<Candidate> candidates = await EnumerateAsync(page, DetailSelector, _detailKeywords, cancellationToken).ConfigureAwait(false);
-        ProbeLog.Debug("Explorer", "Detail candidates: " + candidates.Count.ToString(CultureInfo.InvariantCulture)
-            + (candidates.Count == 0 ? string.Empty : " (" + string.Join(", ", candidates.Select(static c => c.Display)) + ")"));
         List<Candidate> filtered = [];
         foreach (Candidate candidate in candidates)
         {
@@ -247,91 +256,55 @@ internal sealed class GenericExplorer
     }
 
     /// <summary>
-    /// Finds the first element that looks like a message row.
+    /// Finds the first element that looks like a message row, in the page or in any frame.
     /// </summary>
-    private static async Task<(string? Selector, int? Index)> FindMessageRowAsync(IPage page, CancellationToken cancellationToken)
+    private static async Task<(string? Selector, int? Root, int? Index)> FindMessageRowAsync(IPage page, CancellationToken cancellationToken)
     {
-        int? narrow = await FirstVisibleRowAsync(page, MessageRowSelector, 8, cancellationToken).ConfigureAwait(false);
-
-        if (narrow is not null)
+        (int? root, int? index) = await FirstVisibleRowAsync(page, MessageRowSelector, 8, cancellationToken).ConfigureAwait(false);
+        ProbeLog.Info("Explorer", "Row search (message markup): " + (index is null ? "none" : "frame " + root!.Value.ToString(CultureInfo.InvariantCulture) + ", row " + index.Value.ToString(CultureInfo.InvariantCulture)));
+        if (index is not null)
         {
-            return (MessageRowSelector, narrow);
+            return (MessageRowSelector, root, index);
         }
 
-        int? broad = await FirstVisibleRowAsync(page, RowSelector, 25, cancellationToken).ConfigureAwait(false);
-        return broad is null ? (null, null) : (RowSelector, broad);
+        (int? broadRoot, int? broadIndex) = await FirstVisibleRowAsync(page, RowSelector, 25, cancellationToken).ConfigureAwait(false);
+        ProbeLog.Info("Explorer", "Row search (broad): " + (broadIndex is null ? "none" : "frame " + broadRoot!.Value.ToString(CultureInfo.InvariantCulture) + ", row " + broadIndex.Value.ToString(CultureInfo.InvariantCulture)));
+        return broadIndex is null ? (null, null, null) : (RowSelector, broadRoot, broadIndex);
     }
 
-    /// <summary>
-    /// Tries to open the inbox, which is where the messages are.
-    /// </summary>
-    /// <summary>
-    /// Returns the index of the first visible row that looks like a message rather than a folder.
-    /// </summary>
-    private static async Task<int?> FirstVisibleRowAsync(IPage page, string selector, int minimumLength, CancellationToken cancellationToken)
+    private static async Task<(int? Root, int? Index)> FirstVisibleRowAsync(IPage page, string selector, int minimumLength, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        try
-        {
-            ILocator locator = page.Locator(selector);
-            int count = Math.Min(await locator.CountAsync().ConfigureAwait(false), MaxCandidates);
-            for (int index = 0; index < count; index++)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                ILocator item = locator.Nth(index);
-                if (!await item.IsVisibleAsync().ConfigureAwait(false))
-                {
-                    continue;
-                }
+        IReadOnlyList<Root> roots = Roots(page);
 
-                string text = await SafeTextAsync(item, "innerText").ConfigureAwait(false);
-                string collapsed = text.Replace('\n', ' ').Replace('\r', ' ').Trim();
-                if (collapsed.Length < minimumLength)
-                {
-                    continue;
-                }
-
-                if (_ignoredRowLabels.Contains(collapsed))
-                {
-                    continue;
-                }
-
-                return index;
-            }
-        }
-        catch (PlaywrightException)
-        {
-        }
-        catch (TimeoutException)
-        {
-        }
-
-        return null;
-    }
-    private static async Task<bool> TryOpenInboxAsync(IPage page, CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-
-        foreach (string keyword in new[] { "INBOX", "Posteingang", "Inbox" })
+        for (int rootIndex = 0; rootIndex < roots.Count; rootIndex++)
         {
             try
             {
-                // Only actionable elements. A container that merely contains the text matches the same
-                // query, and in document order the container comes first, so clicking it would do nothing:
-                // the handler is on the control inside it.
-                ILocator locator = page.Locator("a[href]:has-text(\"" + keyword + "\"), button:has-text(\"" + keyword + "\"), [role=\"menuitem\"]:has-text(\"" + keyword + "\"), [role=\"tab\"]:has-text(\"" + keyword + "\")");
-                int count = Math.Min(await locator.CountAsync().ConfigureAwait(false), 20);
+                ILocator locator = roots[rootIndex].Locator(selector);
+                int count = Math.Min(await locator.CountAsync().ConfigureAwait(false), MaxCandidates);
                 for (int index = 0; index < count; index++)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     ILocator item = locator.Nth(index);
                     if (!await item.IsVisibleAsync().ConfigureAwait(false))
                     {
                         continue;
                     }
 
-                    await item.ClickAsync(new LocatorClickOptions { Timeout = 5000 }).ConfigureAwait(false);
-                    await WaitForQuietAsync(page, cancellationToken).ConfigureAwait(false);
-                    return true;
+                    string text = await SafeTextAsync(item).ConfigureAwait(false);
+                    string collapsed = text.Replace('\n', ' ').Replace('\r', ' ').Trim();
+                    if (collapsed.Length < minimumLength)
+                    {
+                        continue;
+                    }
+
+                    if (_ignoredRowLabels.Contains(collapsed))
+                    {
+                        continue;
+                    }
+
+                    return (rootIndex, index);
                 }
             }
             catch (PlaywrightException)
@@ -342,6 +315,88 @@ internal sealed class GenericExplorer
             }
         }
 
+        return (null, null);
+    }
+
+    /// <summary>
+    /// Opens the mailbox. The application opens on a navigation menu rather than on the mailbox, so the
+    /// mailbox has to be opened before there is anything to explore. The main navigation comes first, then
+    /// the folder entries, then a plain text search as a last resort.
+    /// </summary>
+    private static async Task TryOpenInboxAsync(IPage page, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        foreach (string word in new[] { "Email", "Mail", "E-mail" })
+        {
+            if (await ClickMatchingAsync(page, new[] { "button.nav-main-item", "button.nav-menu-item", "button.nav-fallback-item" }, word, cancellationToken).ConfigureAwait(false))
+            {
+                await Task.Delay(2500, cancellationToken).ConfigureAwait(false);
+                break;
+            }
+        }
+
+        foreach (string word in new[] { "INBOX", "Posteingang", "Inbox", "Eingang" })
+        {
+            if (await ClickMatchingAsync(page, new[] { "button.nav-menu-item", "button.nav-main-item", "button.nav-fallback-item", "[role=\"menuitem\"]", "[class*=\"folder\" i]" }, word, cancellationToken).ConfigureAwait(false))
+            {
+                await Task.Delay(2500, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+        }
+
+        foreach (string word in new[] { "INBOX", "Posteingang", "Inbox", "Eingang" })
+        {
+            // Only actionable elements. A container that merely contains the text matches the same query and,
+            // in document order, the container comes first, so clicking it would do nothing: the handler is
+            // on the control inside it.
+            if (await ClickMatchingAsync(page, new[] { "a[href]", "button", "[role=\"menuitem\"]", "[role=\"tab\"]" }, word, cancellationToken).ConfigureAwait(false))
+            {
+                await Task.Delay(2500, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Clicks the first visible element of one of the given selectors whose text mentions the word, in the
+    /// page or in any frame.
+    /// </summary>
+    private static async Task<bool> ClickMatchingAsync(IPage page, string[] selectors, string word, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        IReadOnlyList<Root> roots = Roots(page);
+
+        foreach (Root root in roots)
+        {
+            foreach (string selector in selectors)
+            {
+                try
+                {
+                    ILocator locator = root.Locator(selector + ":has-text(\"" + word + "\")");
+                    int count = Math.Min(await locator.CountAsync().ConfigureAwait(false), 20);
+                    for (int index = 0; index < count; index++)
+                    {
+                        ILocator item = locator.Nth(index);
+                        if (!await item.IsVisibleAsync().ConfigureAwait(false))
+                        {
+                            continue;
+                        }
+
+                        await item.ClickAsync(new LocatorClickOptions { Timeout = 5000 }).ConfigureAwait(false);
+                        ProbeLog.Info("Explorer", "Clicked " + selector + " matching '" + word + "'.");
+                        return true;
+                    }
+                }
+                catch (PlaywrightException)
+                {
+                }
+                catch (TimeoutException)
+                {
+                }
+            }
+        }
+
         return false;
     }
 
@@ -349,12 +404,18 @@ internal sealed class GenericExplorer
     /// Opens a message row. The clickable part of a row is usually a link or a button inside it, so the
     /// descendant is preferred and the row itself is the fallback.
     /// </summary>
-    private static async Task<bool> ClickMessageRowAsync(IPage page, string selector, int index, CancellationToken cancellationToken)
+    private static async Task<bool> ClickMessageRowAsync(IPage page, string selector, int root, int index, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         try
         {
-            ILocator row = page.Locator(selector).Nth(index);
+            IReadOnlyList<Root> roots = Roots(page);
+            if (root >= roots.Count)
+            {
+                return false;
+            }
+
+            ILocator row = roots[root].Locator(selector).Nth(index);
             ILocator actionable = row.Locator("a[href], button, [role=\"button\"]");
             if (await actionable.CountAsync().ConfigureAwait(false) > 0)
             {
@@ -374,12 +435,19 @@ internal sealed class GenericExplorer
             return false;
         }
     }
-    private static async Task<bool> ClickAsync(IPage page, string selector, int index, CancellationToken cancellationToken)
+
+    private static async Task<bool> ClickAsync(IPage page, string selector, int root, int index, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         try
         {
-            ILocator item = page.Locator(selector).Nth(index);
+            IReadOnlyList<Root> roots = Roots(page);
+            if (root >= roots.Count)
+            {
+                return false;
+            }
+
+            ILocator item = roots[root].Locator(selector).Nth(index);
             await item.ClickAsync(new LocatorClickOptions { Timeout = 5000 }).ConfigureAwait(false);
             return true;
         }
@@ -393,7 +461,7 @@ internal sealed class GenericExplorer
         }
     }
 
-    private static async Task<string> SafeTextAsync(ILocator item, string what)
+    private static async Task<string> SafeTextAsync(ILocator item)
     {
         try
         {
@@ -460,5 +528,37 @@ internal sealed class GenericExplorer
         }
     }
 
-    private sealed record Candidate(int Index, string Key, string Display);
+    /// <summary>
+    /// A candidate element, and the frame it was found in.
+    /// </summary>
+    private sealed record Candidate(int Root, int Index, string Key, string Display);
+
+    /// <summary>
+    /// A place a locator can be rooted: the page itself, or one of its frames.
+    /// </summary>
+    private sealed record Root(IPage? Page, IFrame? Frame)
+    {
+        public ILocator Locator(string selector)
+        {
+            return Page is not null ? Page.Locator(selector) : Frame!.Locator(selector);
+        }
+    }
+
+    private static IReadOnlyList<Root> Roots(IPage page)
+    {
+        List<Root> roots = [new(page, null)];
+        foreach (IFrame frame in page.Frames)
+        {
+            // The main frame is included in the frame list, and the page is already the first root, so it is
+            // skipped here. Otherwise every element in the page would be found twice.
+            if (frame == page.MainFrame)
+            {
+                continue;
+            }
+
+            roots.Add(new Root(null, frame));
+        }
+
+        return roots;
+    }
 }
