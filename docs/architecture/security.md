@@ -186,10 +186,23 @@ These are deliberate refusals, not omissions:
 
 - No CAPTCHA solving or bypassing.
 - No MFA automation that avoids the intended human step.
-- No browser fingerprint spoofing or anti-detection measures.
+- No fingerprint spoofing. The browser presents an honest user agent and
+  client hints, because a mismatched identity is a stronger signal than an
+  honest one, and no forged client hints are sent.
+- No proxy rotation, VPN hopping or egress address rotation. The provider
+  blocks VPN use and address ranges, and a changed egress address reads as
+  account takeover.
 - No circumvention of provider quotas, rate limits or account protections.
 - No unauthenticated SMTP relay.
 - No disabling of certificate validation. A certificate problem is reported,
   not bypassed.
 - No exposure of a browser debugging port.
 - No automatic deletion of provider messages.
+
+The browser layer does support a per-account engine that reduces the
+automation signals a fingerprint based check could look for, and a per
+account request budget that keeps the session below human browsing pace.
+Both are documented in
+[ADR-0010](../decisions/ADR-0010-browser-posture.md). They are availability
+controls for the account owner, not a way of accessing anything that is not
+already theirs.

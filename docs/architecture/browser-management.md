@@ -46,49 +46,78 @@ internal interface IBrowserEngine
 }
 ```
 
-| Engine | Status | Role |
+| Engine | Package | Role |
 | --- | --- | --- |
-| Microsoft Playwright for .NET 1.66.1 | default | the engine used in production and in tests |
-| Patchright | optional, configured per account | a patched driver that reduces the automation signals a browser-based bot check looks for |
+| Microsoft Playwright for .NET 1.66.1 | `Microsoft.Playwright` | Default. Microsoft maintained, MIT |
+| Patchright 1.66.0 | `Patchright` | Optional, per account. Apache-2.0, community maintained, single maintainer |
 
-The reasoning and the exact configuration are in
-[research/browser-detection.md](../research/browser-detection.md). The short
-version:
+Both packages provide the `Microsoft.Playwright` assembly name and namespace,
+so they are mutually exclusive within a project. The engine is selected by
+build configuration, not by a runtime switch, and the version is pinned.
 
-- Patchright's core difference from stock Playwright is that it avoids
-  leaving the automation markers that the CDP connection would otherwise
-  expose. Whether that matters for a given provider is an empirical
-  question, and the answer is recorded per provider.
-- The same effect can be approached from stock Playwright by removing the
-  automation switches at launch and by overriding the standard properties in
-  an init script. This is implemented in the default engine and is the
-  baseline that the optional engine has to beat.
-- Both engines use the same persistent profile layout, the same session
-  lifecycle and the same recovery logic. Switching engines is a
-  configuration change, not a code change.
+The default configuration is the important part:
 
-The engine choice is per account, so a provider that is happy with stock
-Playwright does not pay for anything, and one that is not can be adjusted
-without redeploying.
+```csharp
+var context = await playwright.Chromium.LaunchPersistentContextAsync(
+    userDataDir: absoluteProfileDir,
+    new BrowserTypeLaunchPersistentContextOptions
+    {
+        Channel = "chromium",          // full Chromium in new headless, not the headless shell
+        Headless = true,               // false in interactive mode, with Channel = "chrome"
+        ChromiumSandbox = true,        // fall back to false only if the service cannot launch sandboxed
+        ViewportSize = new ViewportSize { Width = 1920, Height = 1080 },
+        AcceptDownloads = true,
+        DownloadsPath = absolutePerAccountDownloadDir,
+        Args = Array.Empty<string>()
+    });
+```
 
-### Detection-avoidance configuration
+- `Channel = "chromium"` matters more than any detection-avoidance measure.
+  Without a channel, Playwright selects `chromium-headless-shell`, which is
+  the most distinguishable browser build available: empty
+  `navigator.plugins`, no `window.chrome`, software WebGL, and a
+  `Notification.permission` value that contradicts the Permissions API.
+- The user agent and the client hints stay honest. Both headless modes
+  report `HeadlessChrome` in `navigator.userAgent` and in `Sec-CH-UA`, and
+  page script cannot change the client hints, so overriding only the user
+  agent creates a contradiction that is a stronger signal than the honest
+  value.
+- The locale and the time zone are left at the machine defaults unless the
+  account's region differs from the host's, in which case both are set
+  consistently for that account.
+- `--disable-blink-features=AutomationControlled` is available per account
+  and is not applied by default. The evidence is that mail.com does not
+  evaluate fingerprints, so applying it everywhere would be a claim the
+  project cannot support.
+- `ChromiumSandbox` is `true` where it works, because this browser renders
+  untrusted email content.
 
-The default engine applies the following, all configurable per account:
+The evidence behind these choices, the mechanism of Patchright, and the
+cases where a fingerprint based challenge would justify switching engines
+are in [research/browser-detection.md](../research/browser-detection.md). The
+decision is in
+[ADR-0010](../decisions/ADR-0010-browser-posture.md).
 
-- `--disable-blink-features=AutomationControlled`, and the corresponding
-  `navigator.webdriver` override, applied as an init script before any page
-  script runs.
-- The `chromium` channel with the new headless mode where the installed
-  browser supports it, because the bundled headless shell is distinguishable
-  from an ordinary desktop browser by its binary name and its feature set.
-- A consistent locale, time zone and user agent, so that the environment
-  does not contradict itself.
-- No randomised or spoofed user agent strings. An inconsistent user agent is
-  a stronger signal than an honest one.
+### Request budget
 
-Everything above is about reliability: the goal is a session that behaves like
-an ordinary one and is not interrupted, because an interrupted session risks
-the account rather than just the synchronisation.
+The request budget is enforced in the provider adapter, not left to the call
+pattern, because it is the control that matches the provider's documented
+defences. The full table is in ADR-0010. The parts that belong here:
+
+| Control | Default |
+| --- | --- |
+| Steady-state request rate | at most 6 requests per minute, 1.5 to 4 s randomised delay between requests, at most 15 requests in any 30 s window |
+| Initial backfill | at most 1,000 requests per hour, a 30 to 60 s pause after every 50 to 100 requests |
+| Inbox polling | 1 to 3 requests every 5 to 15 minutes, jittered, and not at all overnight |
+| Operations in flight per account | 1 |
+| Live browsers per account | 1 |
+| HTTP 429 | honour `Retry-After`, otherwise at least 15 minutes, doubling per consecutive 429, capped at 6 hours |
+| Consecutive failures | hard stop after 3, the account pauses until the operator resumes it |
+
+A large historical mailbox therefore backfills over days rather than
+minutes. That is deliberate: a block costs hours to days of lost
+synchronisation, and an "irregular activity" block costs days and a
+support-only recovery.
 
 
 ## 3. Profile isolation

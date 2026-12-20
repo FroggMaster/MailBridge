@@ -14,6 +14,7 @@ One file per decision. Format and rules are defined in
 | [ADR-0007](ADR-0007-transport-fidelity.md) | Provider transport abstraction and message fidelity contract | Accepted | 2026-12-20 |
 | [ADR-0008](ADR-0008-compliance-posture.md) | Compliance posture for automated webmail access | Accepted | 2026-12-20 |
 | [ADR-0009](ADR-0009-credential-protection.md) | Protection of recoverable secrets at rest | Accepted | 2026-12-20 |
+| [ADR-0010](ADR-0010-browser-posture.md) | Browser automation posture and request budget | Accepted | 2026-12-20 |
 
 ## Resolved questions
 
@@ -23,6 +24,7 @@ One file per decision. Format and rules are defined in
 | OQ-02 | Is a permissively licensed, maintained embedded IMAP server available for modern .NET? | No. The only permissive candidate is `LumiSoft.Net.dll` 10.8.0, a single-maintainer, three-star project whose IMAP server was rewritten two months before the evaluation, with no published client interop. The protocol servers are implemented in house, with LumiSoft retained as the documented fallback behind an internal server abstraction. | ADR-0005 |
 | OQ-03 | Are provider messages retrievable as original RFC 822 source, or only reconstructed? | Per transport, and recorded per message. The protocol transport returns original MIME. The web transport returns a reconstructed MIME document that preserves the body bytes, the attachments and a documented subset of headers, and declares itself with provenance headers. Fidelity is stored per message so a transport upgrade is visible. | ADR-0007 |
 | OQ-04 | Which credential protection mechanism is the default on Linux, where a headless service usually has no unlocked keyring? | A file-based master key with restrictive permissions and AES-GCM, with the platform keyring and `systemd` `LoadCredential` used where they are actually available. DPAPI on Windows, scoped to the service account. | ADR-0009 |
+| OQ-09 | What is the request budget for the web transport, in requests per minute and messages per hour, and what is the stop-after-N-failures threshold? | At most 6 requests per minute sustained with 1.5 to 4 s jitter, at most 1,000 requests per hour for a backfill, at most 10 sends per hour and 50 per day, a hard stop after 3 consecutive failures, and no automatic re-login after a session expiry. The budget is enforced in the provider adapter and covered by tests. | ADR-0010 |
 
 ## Open questions
 
@@ -35,4 +37,6 @@ downstream, so they are surfaced rather than decided silently.
 | OQ-06 | Is the mail.com mobile "Trinity" JSON API usable by a free-tier account, and is it a viable third transport? It is documented only by an unofficial SDK and needs the provider's own app client identity. | Milestone 2 scope, provider transport set | Maintainer, via the live capture |
 | OQ-07 | Which Windows service account identity runs the service? It determines the DPAPI scope, the Credential Manager visibility and the filesystem permissions for the browser cache and the account profiles. | Milestone 10 deployment packaging | Maintainer |
 | OQ-08 | Does headless Chromium run reliably under a Windows Service session 0 on x64? Publicly this is not documented as supported, and the only related issue was closed as not planned. A failure here changes the deployment model for the browser worker. | Milestone 3 browser layer, milestone 10 Windows deployment | Maintainer, via a spike |
-| OQ-09 | What is the request budget for the web transport, in requests per minute and messages per hour, and what is the stop-after-N-failures threshold? | Milestone 4 synchronisation rates | Maintainer, informed by research/browser-detection.md |
+| OQ-09 | What is the request budget for the web transport, in requests per minute and messages per hour, and what is the stop-after-N-failures threshold? | Resolved in ADR-0010. See the resolved questions table above. |
+| OQ-10 | Does `navigator-lxa.mail.com/login/lightmailer_fallback` still serve a no-JavaScript webmail? The SPA login page carries a `<noscript>` fallback to that path, and the old `lightmailer.mail.com` host it resembles no longer resolves. If it works, it is a far more robust transport than DOM automation. | Provider transport set, milestone 2 | Maintainer, via the live capture |
+| OQ-11 | Does mail.com ever present a CAPTCHA on the password login form, and does the authenticated application load one for specific actions such as sending? No CAPTCHA was found on any login surface, and the content security policies of the login hosts do not currently allow the CaptchaFox or reCAPTCHA script hosts. | Challenge handling in the web transport | Maintainer, via the live capture |

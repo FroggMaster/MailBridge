@@ -1,10 +1,12 @@
 # ADR-0008: Compliance posture for automated webmail access
 
-- **Status:** Accepted
+- **Status:** Accepted. Commitments 6 and 7 are amended by
+  [ADR-0010](ADR-0010-browser-posture.md).
 - **Date:** 2026-12-20
 - **Decision owners:** MailBridge maintainer
 - **Supersedes:** the Proposed version of this record, 2026-12-20
-- **Amended by:** the maintainer's decision of 2026-12-20, recorded in section 6
+- **Amended by:** the maintainer's decision of 2026-12-20, recorded in section 6,
+  and [ADR-0010](ADR-0010-browser-posture.md)
 
 ## Context
 
@@ -68,7 +70,8 @@ stated once, plainly, in the operator-facing documentation.**
    browser layer supports the configuration options that make an automated
    session look and behave like an ordinary one, and the provider adapter
    keeps request volume at a level that does not attract attention. The
-   research and the recommended configuration live in
+   configuration, the engine choice and the request budget are set out in
+   [ADR-0010](ADR-0010-browser-posture.md), and the research behind it is in
    [research/browser-detection.md](../research/browser-detection.md).
 7. **The lines that protect the account are kept, for the account's sake.**
    Authentication challenges are completed by the operator in a headed
@@ -77,7 +80,9 @@ stated once, plainly, in the operator-facing documentation.**
    secrets, and does not attempt to access accounts the operator does not
    own. Beyond the account-safety reason, a challenge-solving component is
    the single fastest way to get an account terminated and its archive
-   deleted, which defeats the purpose of the project.
+   deleted, which defeats the purpose of the project. The full set of kept
+   lines, and the ones that are deliberately not kept, is in
+   [ADR-0010](ADR-0010-browser-posture.md).
 8. **The terms are re-read at each release**, and the date of the review is
    recorded in the provider documentation.
 
