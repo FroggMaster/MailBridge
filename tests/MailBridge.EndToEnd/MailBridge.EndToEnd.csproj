@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>MailBridge.EndToEnd</RootNamespace>
+    <AssemblyName>mailbridge-e2e</AssemblyName>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\MailBridge.Core\MailBridge.Core.csproj" />
+    <ProjectReference Include="..\..\src\MailBridge.Storage\MailBridge.Storage.csproj" />
+    <ProjectReference Include="..\..\src\MailBridge.Protocols\MailBridge.Protocols.csproj" />
+    <ProjectReference Include="..\..\src\MailBridge.Application\MailBridge.Application.csproj" />
+    <ProjectReference Include="..\..\src\MailBridge.Sync\MailBridge.Sync.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="MailKit" />
+    <PackageReference Include="MimeKit" />
+  </ItemGroup>
+
+</Project>
