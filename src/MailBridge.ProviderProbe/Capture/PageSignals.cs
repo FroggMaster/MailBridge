@@ -8,7 +8,7 @@ namespace MailBridge.ProviderProbe.Capture;
 
 internal sealed record ChallengeDetection(bool Detected, IReadOnlyList<string> Reasons);
 
-internal sealed record LoginState(bool LoggedIn, bool PasswordFieldVisible, string Url, IReadOnlyList<string> Markers);
+internal sealed record LoginState(bool LoggedIn, bool PasswordFieldVisible, bool NewSessionCookie, string Url, IReadOnlyList<string> Markers);
 
 /// <summary>
 /// Generic page state detection used by the live capture flow. Nothing here knows provider specific
@@ -153,7 +153,62 @@ internal static class PageSignals
         }
     }
 
-    public static async Task<LoginState> GetLoginStateAsync(IPage page, string initialUrl, CancellationToken cancellationToken)
+    /// <summary>
+    /// Looks for a cookie that the provider issued during the wait, on the host that is now open. This is
+    /// the signal that a login actually completed, and it does not depend on the page's markup.
+    /// </summary>
+    private static async Task<bool> HasNewSessionCookieAsync(IPage page, string url, IReadOnlySet<string>? baselineCookieKeys)
+    {
+        if (baselineCookieKeys is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            string host = new Uri(url).Host;
+            IReadOnlyList<BrowserContextCookiesResult> cookies = await page.Context.CookiesAsync().ConfigureAwait(false);
+            foreach (BrowserContextCookiesResult cookie in cookies)
+            {
+                string domain = cookie.Domain.TrimStart('.');
+                if (!domain.EndsWith(host, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string key = cookie.Domain + "|" + cookie.Path + "|" + cookie.Name;
+                if (!baselineCookieKeys.Contains(key))
+                {
+                    return true;
+                }
+            }
+        }
+        catch (PlaywrightException)
+        {
+        }
+        catch (TimeoutException)
+        {
+        }
+        catch (UriFormatException)
+        {
+        }
+
+        return false;
+    }
+    /// <summary>
+    /// Reads the authentication state of the page.
+    /// </summary>
+    /// <param name="page">The page to inspect.</param>
+    /// <param name="initialUrl">The URL the capture started at.</param>
+    /// <param name="baselineCookieKeys">Cookies that already existed before the wait began, as
+    /// domain, path and name triples. A cookie that appears afterwards, on the host that is now open, is
+    /// the provider issuing a session.</param>
+    /// <param name="cancellationToken">Cancellation.</param>
+    public static async Task<LoginState> GetLoginStateAsync(
+        IPage page,
+        string initialUrl,
+        IReadOnlySet<string>? baselineCookieKeys,
+        CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -166,7 +221,7 @@ internal static class PageSignals
             try
             {
                 string[]? markers = await page.EvaluateAsync<string[]>(LoginStateScript, initialUrl).ConfigureAwait(false);
-                return InterpretLoginState(markers ?? [], initialUrl, page);
+                return await InterpretLoginStateAsync(markers ?? [], initialUrl, page, baselineCookieKeys).ConfigureAwait(false);
             }
             catch (PlaywrightException)
             {
@@ -180,10 +235,14 @@ internal static class PageSignals
             }
         }
 
-        return new LoginState(false, false, SafeUrl(page), []);
+        return new LoginState(false, false, false, SafeUrl(page), []);
     }
 
-    private static LoginState InterpretLoginState(string[] list, string initialUrl, IPage page)
+    private static async Task<LoginState> InterpretLoginStateAsync(
+        string[] list,
+        string initialUrl,
+        IPage page,
+        IReadOnlySet<string>? baselineCookieKeys)
     {
         try
         {
@@ -204,19 +263,27 @@ internal static class PageSignals
             // A public landing page fails all of these, which is the point: it
             // mentions inboxes and drafts in its marketing copy but is not a
             // mailbox.
+            // A session cookie that the provider just issued is an authentication signal that does not
+            // depend on the page rendering anything the detector can read. That matters because the
+            // provider's webmail renders inside shadow DOM, where a query of the document finds nothing.
+            bool newSessionCookie = await HasNewSessionCookieAsync(page, url, baselineCookieKeys).ConfigureAwait(false);
+
+            // Either the page moved to a different origin and shows mailbox vocabulary, which is the
+            // ordinary case, or the provider issued a session cookie while the page stayed put, which is
+            // what happens when the webmail renders inside shadow DOM and no marker text can be read.
             bool loggedIn = !passwordVisible
                 && !looksLikeLogin
-                && ((originChanged && (strong + weak) >= 1) || (urlChanged && strong >= 1) || strong >= 2);
+                && ((originChanged && (strong + weak) >= 1) || newSessionCookie);
 
-            return new LoginState(loggedIn, passwordVisible, url, list);
+            return new LoginState(loggedIn, passwordVisible, newSessionCookie, url, list);
         }
         catch (PlaywrightException)
         {
-            return new LoginState(false, false, SafeUrl(page), []);
+            return new LoginState(false, false, false, SafeUrl(page), []);
         }
         catch (TimeoutException)
         {
-            return new LoginState(false, false, SafeUrl(page), []);
+            return new LoginState(false, false, false, SafeUrl(page), []);
         }
     }
 

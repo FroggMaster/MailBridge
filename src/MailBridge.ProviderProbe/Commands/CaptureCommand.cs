@@ -236,7 +236,7 @@ internal static class CaptureCommand
         IReadOnlyList<SessionExpiryIndicator> pageExpiryIndicators = [];
         IReadOnlyList<SessionExpiryIndicator> expiryIndicators = [];
         bool sessionExpired = false;
-        LoginState observedLoginState = new(false, false, string.Empty, []);
+        LoginState observedLoginState = new(false, false, false, string.Empty, []);
 
         using IPlaywright playwright = await Playwright.CreateAsync().ConfigureAwait(false);
         IBrowserContext? context = null;
@@ -304,10 +304,14 @@ internal static class CaptureCommand
                     notes.Add(assistNote);
                 }
 
+                // The cookie baseline is taken once the page has settled, so that the consent cookies the
+                // provider sets on the landing page are not mistaken for a session issued by a login.
+                IReadOnlySet<string> baselineCookieKeys = await ReadCookieKeysAsync(context).ConfigureAwait(false);
                 (LoginState loginState, bool challengeDetected, List<string> detectedChallengeDetails) = await WaitForLoginAsync(
                     page,
                     loginUrl,
                     options.WaitSeconds,
+                    baselineCookieKeys,
                     cancellationToken).ConfigureAwait(false);
                 authenticated = loginState.LoggedIn;
                 observedLoginState = loginState;
@@ -636,6 +640,34 @@ internal static class CaptureCommand
     /// Runs the login interaction in the page: finds the login form, opens it if the provider hides it
     /// behind a control, and returns a description of the fields.
     /// </summary>
+    /// <summary>
+    /// Takes the cookies that exist now, as domain, path and name triples, so that a later snapshot can
+    /// tell which cookies are new.
+    /// </summary>
+    internal static async Task<IReadOnlySet<string>> ReadCookieKeysAsync(IBrowserContext? context)
+    {
+        HashSet<string> keys = new(StringComparer.Ordinal);
+        if (context is null)
+        {
+            return keys;
+        }
+
+        try
+        {
+            foreach (BrowserContextCookiesResult cookie in await context.CookiesAsync().ConfigureAwait(false))
+            {
+                keys.Add(cookie.Domain + "|" + cookie.Path + "|" + cookie.Name);
+            }
+        }
+        catch (PlaywrightException)
+        {
+        }
+        catch (TimeoutException)
+        {
+        }
+
+        return keys;
+    }
     internal static async Task<LoginInteractionOutcome> RunLoginInteractionAsync(IPage page)
     {
         try
@@ -794,6 +826,7 @@ internal static class CaptureCommand
         IPage page,
         string loginUrl,
         int waitSeconds,
+        IReadOnlySet<string> baselineCookieKeys,
         CancellationToken cancellationToken)
     {
         DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(waitSeconds);
@@ -831,7 +864,7 @@ internal static class CaptureCommand
                 }
             }
 
-            LoginState state = await PageSignals.GetLoginStateAsync(page, loginUrl, cancellationToken).ConfigureAwait(false);
+            LoginState state = await PageSignals.GetLoginStateAsync(page, loginUrl, baselineCookieKeys, cancellationToken).ConfigureAwait(false);
             if (state.LoggedIn)
             {
                 return (state, challengeDetected, challengeDetails);
@@ -847,7 +880,7 @@ internal static class CaptureCommand
             await Task.Delay(500, cancellationToken).ConfigureAwait(false);
         }
 
-        return (new LoginState(false, false, PageSignals.SafeUrl(page), []), challengeDetected, challengeDetails);
+        return (new LoginState(false, false, false, PageSignals.SafeUrl(page), []), challengeDetected, challengeDetails);
     }
 
     private static async Task<SendInfo> RunSendFlowAsync(IPage page, int waitSeconds, CancellationToken cancellationToken)

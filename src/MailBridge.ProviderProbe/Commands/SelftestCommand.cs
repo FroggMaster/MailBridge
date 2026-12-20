@@ -294,7 +294,7 @@ internal static class SelftestCommand
                 baseUrl + "/landing",
                 new PageGotoOptions { WaitUntil = WaitUntilState.DOMContentLoaded, Timeout = 15000 }).ConfigureAwait(false);
 
-            LoginState landingState = await PageSignals.GetLoginStateAsync(landingPage, baseUrl + "/landing", cancellationToken).ConfigureAwait(false);
+            LoginState landingState = await PageSignals.GetLoginStateAsync(landingPage, baseUrl + "/landing", null, cancellationToken).ConfigureAwait(false);
             check(
                 "login.landing-not-authenticated",
                 !landingState.LoggedIn,

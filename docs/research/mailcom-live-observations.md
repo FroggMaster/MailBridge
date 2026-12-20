@@ -326,7 +326,39 @@ Not settled:
 These are the items the next capture has to answer, and the probe harness
 already knows how to drive the application to reach them.
 
-## 8. What is still unobserved
+## 8. The webmail renders inside shadow DOM
+
+This is the reason the browser transport was the wrong design, and it is worth
+stating on its own.
+
+The webmail is built with 1&1's own "Polaris" component framework, whose
+assets the capture shows under
+`/pos-cdn/polaris/28.69.2/bundles/navigator/`. Polaris renders its
+application inside shadow roots. A query of the document therefore finds none
+of the application's own elements.
+
+The consequence is that **no amount of DOM inspection can tell you what page
+the browser is on**. The probe's login detection originally matched visible
+element text, and against the real mailbox it matched nothing, so the probe
+sat in an authenticated mailbox reporting that it was not authenticated.
+
+Two things follow, and both are design decisions rather than workarounds.
+
+**The application must not be inspected.** The provider's JSON API is
+available, it returns typed data, and it is the API the provider's own
+application uses. ADR-0013 makes the data path an HTTP client for that
+reason.
+
+**Authentication has to be detected from outside the page.** The probe now
+reads the browser's cookie jar: a cookie that the provider issued while the
+page was open, on the host that is now open, means the login completed. That
+signal does not depend on the page rendering anything a query can reach.
+
+A practical consequence for anyone writing an adapter against this
+application: do not plan to find the folder list in the markup. It is not
+there.
+
+## 9. What is still unobserved
 
 Everything that requires an authenticated session:
 
