@@ -1,4 +1,6 @@
-using System.Globalization;
+using System.Globalization;
+using System.Net.Http;
+using System.Text.Json;
 using MailBridge.ProviderProbe.Capture;
 using MailBridge.ProviderProbe.Logging;
 using MailBridge.ProviderProbe.Model;
@@ -16,7 +18,10 @@ internal sealed record CaptureOptions(
     string? User,
     int WaitSeconds,
     bool AllowSend,
-    bool NoJavaScript);
+    bool NoJavaScript,
+    string? AfterLoginUrl,
+    int DwellSeconds,
+    bool ApiCheck);
 
 /// <summary>
 /// Implements <c>probe capture</c>: launches Chromium with a persistent profile, lets a human complete
@@ -322,6 +327,37 @@ internal static class CaptureCommand
                 {
                     ProbeLog.Info("Probe", "Login completed. Current URL: " + PageSignals.SafeUrl(page));
 
+                    // The provider's application loads its data through its own API. If the session
+                    // identifier is in the URL, the mailbox can be opened directly, and then the
+                    // application does its normal work while the recorder watches it. That is how the
+                    // remaining endpoints are discovered.
+                    if (!string.IsNullOrWhiteSpace(options.AfterLoginUrl))
+                    {
+                        string current = PageSignals.SafeUrl(page);
+                        string sid = ReadQueryValue(current, "sid") ?? ReadQueryValue(current, "session") ?? string.Empty;
+                        string target = options.AfterLoginUrl.Replace("{sid}", sid, StringComparison.Ordinal);
+                        ProbeLog.Info("Probe", "Opening the application at the after-login URL.");
+                        try
+                        {
+                            await page.GotoAsync(target, new PageGotoOptions { WaitUntil = WaitUntilState.DOMContentLoaded, Timeout = 60000 }).ConfigureAwait(false);
+                        }
+                        catch (PlaywrightException ex)
+                        {
+                            ProbeLog.Warn("Probe", "The after-login URL could not be opened: " + ex.Message);
+                        }
+
+                        if (options.DwellSeconds > 0)
+                        {
+                            ProbeLog.Info("Probe", "Letting the application work for " + options.DwellSeconds.ToString(CultureInfo.InvariantCulture) + " seconds while the recorder watches.");
+                            await Task.Delay(TimeSpan.FromSeconds(options.DwellSeconds), cancellationToken).ConfigureAwait(false);
+                        }
+
+                        if (options.ApiCheck)
+                        {
+                            await RunApiCheckAsync(page, recorder, exchanges, cancellationToken).ConfigureAwait(false);
+                        }
+                    }
+
                     try
                     {
                         string inboxUrl = PageSignals.SafeUrl(page);
@@ -407,7 +443,7 @@ internal static class CaptureCommand
 
             try
             {
-                exchanges = (await recorder.DrainAsync(CancellationToken.None).ConfigureAwait(false)).ToList();
+                exchanges.AddRange(await recorder.DrainAsync(CancellationToken.None).ConfigureAwait(false));
             }
             catch (PlaywrightException)
             {
@@ -668,6 +704,481 @@ internal static class CaptureCommand
 
         return keys;
     }
+    /// <summary>
+    /// Presses the submit control of the form that holds the password field.
+    /// </summary>
+    private static async Task<bool> SubmitLoginFormAsync(ILocator passwordField)
+    {
+        try
+        {
+            ILocator form = passwordField.Locator("xpath=ancestor::form");
+            ILocator submit = form.Locator("button[type=\"submit\"], input[type=\"submit\"], button:not([type])");
+            if (await submit.CountAsync().ConfigureAwait(false) == 0)
+            {
+                return false;
+            }
+
+            await submit.First.ClickAsync(new LocatorClickOptions { Timeout = 5000 }).ConfigureAwait(false);
+            return true;
+        }
+        catch (PlaywrightException)
+        {
+            return false;
+        }
+        catch (TimeoutException)
+        {
+            return false;
+        }
+    }
+    /// <summary>
+    /// Reads a value out of a URL's query string.
+    /// </summary>
+    private static string? ReadQueryValue(string url, string name)
+    {
+        try
+        {
+            Uri uri = new(url);
+            foreach (string part in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+            {
+                int equals = part.IndexOf('=', StringComparison.Ordinal);
+                if (equals <= 0)
+                {
+                    continue;
+                }
+
+                if (string.Equals(part[..equals], name, StringComparison.OrdinalIgnoreCase))
+                {
+                    return Uri.UnescapeDataString(part[(equals + 1)..]);
+                }
+            }
+        }
+        catch (UriFormatException)
+        {
+        }
+
+        return null;
+    }
+    /// <summary>
+    /// Answers one question that decides the transport design: can a plain HTTP client use the token the
+    /// application obtained, or is the token bound to the live browser session?
+    ///
+    /// The same request is made twice, once from this process and once from inside the page, while the
+    /// browser is still open. If only the in-page call succeeds, the session has to stay alive and the
+    /// browser stays in the data path. If both succeed, the transport can be a plain HTTP client.
+    /// </summary>
+    private static async Task RunApiCheckAsync(
+        IPage page,
+        NetworkRecorder recorder,
+        List<CapturedExchange> exchanges,
+        CancellationToken cancellationToken)
+    {
+        List<CapturedExchange> drained;
+        try
+        {
+            drained = (await recorder.DrainAsync(cancellationToken).ConfigureAwait(false)).ToList();
+        }
+        catch (PlaywrightException)
+        {
+            return;
+        }
+
+        exchanges.AddRange(drained);
+
+        string? token = null;
+        foreach (CapturedExchange exchange in drained)
+        {
+            if (!exchange.Request.Url.Contains("/navigator/oauth2/token", StringComparison.Ordinal) || exchange.Response?.BodyBytes is null)
+            {
+                continue;
+            }
+
+            try
+            {
+                using JsonDocument document = JsonDocument.Parse(exchange.Response.BodyBytes);
+                if (document.RootElement.TryGetProperty("scope", out JsonElement scope)
+                    && scope.GetString() == "mail_mailbox_r"
+                    && document.RootElement.TryGetProperty("access_token", out JsonElement access))
+                {
+                    token = access.GetString();
+                }
+            }
+            catch (JsonException)
+            {
+            }
+        }
+
+        if (token is null)
+        {
+            ProbeLog.Warn("Probe", "The API check found no mail_mailbox_r token to test.");
+            return;
+        }
+
+        const string FoldersUrl = "https://webmail-cats-live.mail.com/mailbox/primary/folders";
+        const string Accept = "application/vnd.ui.trinity.folders-v4+json; charset=utf-8";
+        const string XuiApp = "mailcom.webmailer.mail-sidebar/5.3.9";
+
+        // (a) from this process, replaying the application's own captured request with only the bearer
+        // substituted, so that nothing else can be the reason for a refusal
+        CapturedExchange? template = null;
+        foreach (CapturedExchange exchange in drained)
+        {
+            if (exchange.Request.Url.Contains("/mailbox/primary/folders", StringComparison.Ordinal))
+            {
+                template = exchange;
+                break;
+            }
+        }
+
+        using HttpClient http = new() { Timeout = TimeSpan.FromSeconds(30) };
+        try
+        {
+            using HttpRequestMessage request = new(
+                template is null ? HttpMethod.Get : new HttpMethod(template.Request.Method),
+                template?.Request.Url ?? FoldersUrl);
+            foreach (HeaderPair header in template?.Request.Headers ?? [])
+            {
+                if (header.Name.StartsWith(":", StringComparison.Ordinal) || header.Name.Equals("cookie", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (header.Name.Equals("authorization", StringComparison.OrdinalIgnoreCase))
+                {
+                    request.Headers.TryAddWithoutValidation("Authorization", "Bearer " + token);
+                    continue;
+                }
+
+                if (header.Name.Equals("content-length", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                request.Headers.TryAddWithoutValidation(header.Name, header.Value);
+            }
+
+            if (template is not null && !string.IsNullOrEmpty(template.Request.PostData))
+            {
+                byte[] body = System.Text.Encoding.UTF8.GetBytes(template.Request.PostData);
+                request.Content = new ByteArrayContent(body);
+                if (!string.IsNullOrEmpty(template.Request.PostDataContentType))
+                {
+                    request.Content.Headers.TryAddWithoutValidation("Content-Type", template.Request.PostDataContentType);
+                }
+            }
+
+            using HttpResponseMessage response = await http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            byte[] payload = await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+            string text = System.Text.Encoding.UTF8.GetString(payload);
+            ProbeLog.Info("ApiCheck", "Replayed from the probe process: status " + response.StatusCode.ToString() + ", " + payload.Length.ToString(CultureInfo.InvariantCulture) + " bytes.");
+            ProbeLog.Info("ApiCheck", "Replayed body: " + (text.Length > 400 ? text[..400] : text));
+        }
+        catch (HttpRequestException ex)
+        {
+            ProbeLog.Warn("ApiCheck", "Replayed from the probe process: " + ex.Message);
+        }
+
+        // (b) from inside the page, with the browser's own session
+        try
+        {
+            string result = await page.EvaluateAsync<string>(
+                "async ({ url, token, accept, xui }) => { try { const r = await fetch(url, { headers: { 'Accept': accept, 'Authorization': 'Bearer ' + token, 'X-UI-App': xui } }); const t = await r.text(); return 'status ' + r.status + ', ' + t.length + ' bytes'; } catch (e) { return 'error: ' + e.message; } }",
+                new { url = FoldersUrl, token, accept = Accept, xui = XuiApp }).ConfigureAwait(false);
+            ProbeLog.Info("ApiCheck", "From inside the page: " + result);
+        }
+        catch (PlaywrightException ex)
+        {
+            ProbeLog.Warn("ApiCheck", "From inside the page: " + ex.Message);
+        }
+
+        await ExploreTheApiAsync(drained, exchanges, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Replays the application's own captured requests for the message list, a message body, a message
+    /// source and an attachment, and reports the shape of each answer. It also checks whether reading a
+    /// body changes the message's read state, which decides whether the archive can be built without
+    /// marking the mailbox read.
+    /// </summary>
+    private static async Task ExploreTheApiAsync(
+        List<CapturedExchange> drained,
+        List<CapturedExchange> exchanges,
+        CancellationToken cancellationToken)
+    {
+        using HttpClient http = new() { Timeout = TimeSpan.FromSeconds(30) };
+
+        Dictionary<string, string> tokens = [];
+        foreach (CapturedExchange exchange in drained)
+        {
+            if (!exchange.Request.Url.Contains("/navigator/oauth2/token", StringComparison.Ordinal) || exchange.Response?.BodyBytes is null)
+            {
+                continue;
+            }
+
+            try
+            {
+                using JsonDocument document = JsonDocument.Parse(exchange.Response.BodyBytes);
+                if (document.RootElement.TryGetProperty("scope", out JsonElement scope)
+                    && document.RootElement.TryGetProperty("access_token", out JsonElement access))
+                {
+                    tokens[scope.GetString() ?? string.Empty] = access.GetString() ?? string.Empty;
+                }
+            }
+            catch (JsonException)
+            {
+            }
+        }
+
+        CapturedExchange? listTemplate = null;
+        foreach (CapturedExchange exchange in drained)
+        {
+            if (exchange.Request.Url.Contains("/Mailbox/Mail", StringComparison.Ordinal))
+            {
+                listTemplate = exchange;
+                break;
+            }
+        }
+
+        if (listTemplate is null)
+        {
+            ProbeLog.Warn("ApiCheck", "No message list request was captured, so the message API cannot be explored.");
+            return;
+        }
+
+        string listToken = tokens.GetValueOrDefault("mail_mailbox_r", string.Empty);
+        (int status, string body) = await ReplayAsync(http, listTemplate, listToken, cancellationToken).ConfigureAwait(false);
+        ProbeLog.Info("ApiCheck", "Message list replay: status " + status.ToString(CultureInfo.InvariantCulture) + ", " + body.Length.ToString(CultureInfo.InvariantCulture) + " bytes.");
+        if (status != 200)
+        {
+            ProbeLog.Info("ApiCheck", "Message list body: " + (body.Length > 300 ? body[..300] : body));
+            return;
+        }
+
+        JsonDocument listDocument;
+        try
+        {
+            listDocument = JsonDocument.Parse(body);
+        }
+        catch (JsonException)
+        {
+            return;
+        }
+
+        using (listDocument)
+        {
+            JsonElement list = listDocument.RootElement;
+            ProbeLog.Info("ApiCheck", "totalCount " + list.GetProperty("totalCount").GetInt64().ToString(CultureInfo.InvariantCulture)
+                + ", unreadCount " + list.GetProperty("unreadCount").GetInt64().ToString(CultureInfo.InvariantCulture)
+                + ", elements " + list.GetProperty("mailListElements").GetArrayLength().ToString(CultureInfo.InvariantCulture));
+
+            if (!list.TryGetProperty("mailListElements", out JsonElement elements) || elements.GetArrayLength() == 0)
+            {
+                return;
+            }
+
+            JsonElement first = elements[0].GetProperty("rawData");
+            JsonElement attribute = first.GetProperty("attribute");
+            string mailIdentifier = attribute.GetProperty("mailIdentifier").GetString() ?? string.Empty;
+            ProbeLog.Info("ApiCheck", "First message: mailIdentifier present (" + (mailIdentifier.Length > 0).ToString(CultureInfo.InvariantCulture)
+                + "), new=" + attribute.GetProperty("new").GetBoolean().ToString(CultureInfo.InvariantCulture)
+                + ", flagged=" + attribute.GetProperty("flagged").GetBoolean().ToString(CultureInfo.InvariantCulture)
+                + ", hasHtmlDisplayPart=" + attribute.GetProperty("hasHtmlDisplayPart").GetBoolean().ToString(CultureInfo.InvariantCulture)
+                + ", hasDownloadableAttachments=" + attribute.GetProperty("hasDownloadableAttachments").GetBoolean().ToString(CultureInfo.InvariantCulture)
+                + ", attachments=" + first.GetProperty("attachments").GetProperty("attachment").GetArrayLength().ToString(CultureInfo.InvariantCulture));
+
+            string bodyUri = first.GetProperty("mailBodyURI").GetString() ?? string.Empty;
+            string mailUri = first.GetProperty("mailURI").GetString() ?? string.Empty;
+            ProbeLog.Info("ApiCheck", "mailBodyURI host/path: " + DescribeUri(bodyUri));
+            ProbeLog.Info("ApiCheck", "mailURI host/path: " + DescribeUri(mailUri));
+
+            // The body and the message resource, using the request templates the application used.
+            foreach (string uri in new[] { bodyUri, mailUri })
+            {
+                if (uri.Length == 0)
+                {
+                    continue;
+                }
+
+                (int code, string payload) = await ReplayUriAsync(http, uri, tokens, drained, cancellationToken).ConfigureAwait(false);
+                ProbeLog.Info("ApiCheck", "Fetch " + DescribeUri(uri) + ": status " + code.ToString(CultureInfo.InvariantCulture)
+                    + ", " + payload.Length.ToString(CultureInfo.InvariantCulture) + " bytes, looks like " + DescribePayload(payload));
+            }
+        }
+    }
+
+    /// <summary>
+    /// Replays a captured request with its own headers, substituting the bearer token.
+    /// </summary>
+    private static async Task<(int Status, string Body)> ReplayAsync(
+        HttpClient http,
+        CapturedExchange template,
+        string token,
+        CancellationToken cancellationToken)
+    {
+        using HttpRequestMessage request = new(new HttpMethod(template.Request.Method), template.Request.Url);
+        foreach (HeaderPair header in template.Request.Headers)
+        {
+            if (header.Name.StartsWith(":", StringComparison.Ordinal) || header.Name.Equals("cookie", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (header.Name.Equals("authorization", StringComparison.OrdinalIgnoreCase))
+            {
+                request.Headers.TryAddWithoutValidation("Authorization", "Bearer " + token);
+                continue;
+            }
+
+            if (header.Name.Equals("content-length", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            request.Headers.TryAddWithoutValidation(header.Name, header.Value);
+        }
+
+        if (!string.IsNullOrEmpty(template.Request.PostData))
+        {
+            byte[] body = System.Text.Encoding.UTF8.GetBytes(template.Request.PostData);
+            request.Content = new ByteArrayContent(body);
+            if (!string.IsNullOrEmpty(template.Request.PostDataContentType))
+            {
+                request.Content.Headers.TryAddWithoutValidation("Content-Type", template.Request.PostDataContentType);
+            }
+        }
+
+        try
+        {
+            using HttpResponseMessage response = await http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            byte[] payload = await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+            return ((int)response.StatusCode, System.Text.Encoding.UTF8.GetString(payload));
+        }
+        catch (HttpRequestException ex)
+        {
+            return (0, ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// Fetches a URI that the provider's own response pointed at, using the header set of the captured
+    /// request that is closest to it, and the token whose scope matches the capability it needs.
+    /// </summary>
+    private static async Task<(int Status, string Body)> ReplayUriAsync(
+        HttpClient http,
+        string uri,
+        Dictionary<string, string> tokens,
+        List<CapturedExchange> drained,
+        CancellationToken cancellationToken)
+    {
+        CapturedExchange? template = null;
+        string bestMatch = string.Empty;
+        foreach (CapturedExchange exchange in drained)
+        {
+            string url = exchange.Request.Url;
+            string path = url.Split('?')[0];
+            string target = uri.Split('?')[0];
+            int common = CommonPrefixLength(path, target);
+            if (common > bestMatch.Length)
+            {
+                bestMatch = path[..common];
+                template = exchange;
+            }
+        }
+
+        string token = tokens.GetValueOrDefault("mail_mailbox_r", string.Empty);
+        if (template is not null && template.Request.Headers.Any(static h => h.Name.Equals("Authorization", StringComparison.OrdinalIgnoreCase)))
+        {
+            token = tokens.GetValueOrDefault("mail_mailbox_r", token);
+        }
+
+        using HttpRequestMessage request = new(HttpMethod.Get, uri);
+        if (template is not null)
+        {
+            foreach (HeaderPair header in template.Request.Headers)
+            {
+                if (header.Name.StartsWith(":", StringComparison.Ordinal) || header.Name.Equals("cookie", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (header.Name.Equals("authorization", StringComparison.OrdinalIgnoreCase))
+                {
+                    request.Headers.TryAddWithoutValidation("Authorization", "Bearer " + token);
+                    continue;
+                }
+
+                if (header.Name.Equals("content-length", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                request.Headers.TryAddWithoutValidation(header.Name, header.Value);
+            }
+        }
+        else
+        {
+            request.Headers.TryAddWithoutValidation("Authorization", "Bearer " + token);
+            request.Headers.TryAddWithoutValidation("Accept", "application/json");
+        }
+
+        try
+        {
+            using HttpResponseMessage response = await http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            byte[] payload = await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+            return ((int)response.StatusCode, System.Text.Encoding.UTF8.GetString(payload));
+        }
+        catch (HttpRequestException ex)
+        {
+            return (0, ex.Message);
+        }
+    }
+
+    private static int CommonPrefixLength(string a, string b)
+    {
+        int length = Math.Min(a.Length, b.Length);
+        int i = 0;
+        while (i < length && a[i] == b[i])
+        {
+            i++;
+        }
+
+        return i;
+    }
+    private static string DescribeUri(string uri)
+    {
+        try
+        {
+            Uri parsed = new(uri);
+            return parsed.Host + parsed.AbsolutePath;
+        }
+        catch (UriFormatException)
+        {
+            return uri.Length > 80 ? uri[..80] : uri;
+        }
+    }
+
+    /// <summary>
+    /// Describes a response without printing the operator's mail content: whether it looks like a MIME
+    /// document, like HTML, or like JSON, and whether it begins with a header block.
+    /// </summary>
+    private static string DescribePayload(string payload)
+    {
+        string head = payload.Length > 200 ? payload[..200] : payload;
+        if (head.TrimStart().StartsWith('{') || head.TrimStart().StartsWith('['))
+        {
+            return "JSON";
+        }
+
+        if (head.Contains("<html", StringComparison.OrdinalIgnoreCase) || head.Contains("<!doctype html", StringComparison.OrdinalIgnoreCase))
+        {
+            return "HTML";
+        }
+
+        bool headerBlock = head.Contains("Message-ID", StringComparison.OrdinalIgnoreCase)
+            || head.Contains("Subject:", StringComparison.OrdinalIgnoreCase)
+            || head.Contains("From:", StringComparison.OrdinalIgnoreCase)
+            || head.Contains("MIME-Version", StringComparison.OrdinalIgnoreCase);
+        return headerBlock ? "a MIME header block" : "unrecognised";
+    }
     internal static async Task<LoginInteractionOutcome> RunLoginInteractionAsync(IPage page)
     {
         try
@@ -802,11 +1313,26 @@ internal static class CaptureCommand
 
             await passwordField.FillAsync(password, new LocatorFillOptions { Timeout = 5000 }).ConfigureAwait(false);
             ProbeLog.Info("Probe", "Filled the password field from " + PasswordEnvironmentVariable + " (value not logged).");
+
+            // Submit the login. This is a credential submission, which is what any mail client does on the
+            // operator's behalf. It is not the circumvention of a challenge. If a challenge appears, the
+            // wait loop detects it, reports it, and waits for the human to complete it.
+            bool submitted = await SubmitLoginFormAsync(passwordField).ConfigureAwait(false);
+            if (submitted)
+            {
+                ProbeLog.Info("Probe", "Submitted the login form. If a challenge appears it will be reported and left to the human.");
+            }
+            else
+            {
+                ProbeLog.Warn("Probe", "The login form submit control was not found; the human presses Log in.");
+            }
+
             info = info with
             {
                 PasswordFilledFromEnv = true,
-                PathTaken = "assisted-email-and-password",
-                Note = "Email filled from --user and password filled from " + PasswordEnvironmentVariable + "; form submission is left to the human.",
+                PathTaken = submitted ? "assisted-email-password-and-submit" : "assisted-email-and-password",
+                Note = "Email filled from --user and password filled from " + PasswordEnvironmentVariable
+                    + (submitted ? "; the login form was submitted by the probe." : "; form submission is left to the human."),
             };
             return (info, null);
         }

@@ -16,13 +16,14 @@ internal static class Program
     {
         "headed",
         "allow-send",
-        "no-javascript",
+        "no-javascript",
+        "api-check",
     };
 
     private static readonly Dictionary<string, string[]> _allowedOptions = new(StringComparer.OrdinalIgnoreCase)
     {
         ["selftest"] = ["out"],
-        ["capture"] = ["url", "profile-dir", "user", "wait-seconds", "out", "label", "headed", "allow-send", "no-javascript"],
+        ["capture"] = ["url", "profile-dir", "user", "wait-seconds", "out", "label", "headed", "allow-send", "no-javascript", "api-check", "after-login-url", "dwell-seconds"],
         ["inspect"] = ["har", "out"],
     };
 
@@ -98,6 +99,15 @@ internal static class Program
                         return ExitUsage;
                     }
 
+                    int dwellSeconds = 0;
+                    string? dwellText = GetValue(options, "dwell-seconds");
+                    if (dwellText is not null
+                        && (!int.TryParse(dwellText, NumberStyles.Integer, CultureInfo.InvariantCulture, out dwellSeconds) || dwellSeconds < 0 || dwellSeconds > 3600))
+                    {
+                        Console.Error.WriteLine("error: --dwell-seconds must be an integer between 0 and 3600.");
+                        return ExitUsage;
+                    }
+
                     string label = GetValue(options, "label") ?? "mail.com";
                     CaptureOptions capture = new(
                         url,
@@ -108,7 +118,10 @@ internal static class Program
                         GetValue(options, "user"),
                         waitSeconds,
                         HasFlag(options, "allow-send"),
-                        HasFlag(options, "no-javascript"));
+                        HasFlag(options, "no-javascript"),
+                        GetValue(options, "after-login-url"),
+                        dwellSeconds,
+                        HasFlag(options, "api-check"));
                     return await CaptureCommand.RunAsync(capture, cancellation.Token).ConfigureAwait(false);
                 }
 
@@ -206,7 +219,7 @@ internal static class Program
         writer.WriteLine();
         writer.WriteLine("Usage:");
         writer.WriteLine("  probe selftest [--out <dir>]");
-        writer.WriteLine("  probe capture --url <login-url> --profile-dir <dir> [--headed] [--user <email>] [--wait-seconds N] [--out <dir>] [--label <name>] [--allow-send] [--no-javascript]");
+        writer.WriteLine("  probe capture --url <login-url> --profile-dir <dir> [--headed] [--user <email>] [--wait-seconds N] [--out <dir>] [--label <name>] [--allow-send] [--no-javascript] [--after-login-url <template>] [--dwell-seconds N]");
         writer.WriteLine("  probe inspect --har <file.har> [--out <dir>]");
         writer.WriteLine();
         writer.WriteLine("selftest  Runs unit checks and drives Chromium headless against a local fake webmail server.");
@@ -215,7 +228,9 @@ internal static class Program
         writer.WriteLine("          traffic and explores the webmail UI generically. Use --headed for manual MFA/CAPTCHA.");
         writer.WriteLine("          The password is read only from the " + CaptureCommand.PasswordEnvironmentVariable + " environment variable.");
         writer.WriteLine("          --allow-send requires typing SEND at a prompt and the human sends the message manually.");
-        writer.WriteLine("          --no-javascript disables JavaScript, which makes the browser request the provider's no-script fallback.");
+        writer.WriteLine("          --no-javascript disables JavaScript, which makes the browser request the provider's no-script fallback.");
+        writer.WriteLine("          --after-login-url opens a page once the login is done. {sid} is replaced with the session id from the URL.");
+        writer.WriteLine("          --dwell-seconds keeps the page open that long after that, so the application can do its own work while the recorder watches.");
         writer.WriteLine("inspect   Rebuilds the endpoint inventory from an existing network.har without a browser.");
         writer.WriteLine();
         writer.WriteLine("Exit codes: 0 success, 1 failure, 2 login not completed, 64 usage error, 130 canceled.");

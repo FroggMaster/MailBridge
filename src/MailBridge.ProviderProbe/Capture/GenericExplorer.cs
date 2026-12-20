@@ -1,15 +1,20 @@
 using System.Globalization;
 using MailBridge.ProviderProbe.Logging;
+
 using MailBridge.ProviderProbe.Model;
 using Microsoft.Playwright;
 
 namespace MailBridge.ProviderProbe.Capture;
 
 /// <summary>
-/// Provider agnostic post-login explorer. It never assumes specific selectors: it enumerates visible links
-/// and buttons whose text, href, aria-label or title match generic mail keywords, clicks them one at a
-/// time, then tries to open the first visible message row and click raw or attachment controls inside it.
-/// Every action is best effort and bounded by small caps.
+/// Explores a webmail application generically, by clicking things whose text or attributes match a
+/// keyword, and reports what it did.
+///
+/// The enumeration uses Playwright locators rather than a script that queries the document. That is not a
+/// style choice. The provider's webmail renders inside shadow roots, so a query of the document finds
+/// none of the application's elements, while Playwright's own selector engine pierces open shadow roots.
+/// An earlier version of this class used in page scripting and silently found nothing against the real
+/// application.
 /// </summary>
 internal sealed class GenericExplorer
 {
@@ -30,124 +35,26 @@ internal sealed class GenericExplorer
 
     private const int MaxNavigationActions = 8;
     private const int MaxDetailActions = 5;
+    private const int MaxCandidates = 250;
 
-    private const string NavigationCandidatesScript = """
-        (keywords) => {
-          const isVisible = (el) => {
-            if (!el) { return false; }
-            const rect = el.getBoundingClientRect();
-            if (rect.width <= 0 || rect.height <= 0) { return false; }
-            const style = window.getComputedStyle(el);
-            return style.visibility !== 'hidden' && style.display !== 'none' && style.opacity !== '0';
-          };
-          const results = [];
-          const seen = new Set();
-          document.querySelectorAll('[data-mbprobe-nav]').forEach((el) => el.removeAttribute('data-mbprobe-nav'));
-          let index = 0;
-          for (const el of document.querySelectorAll('a[href], button, [role="button"], input[type="submit"], input[type="button"]')) {
-            if (!isVisible(el) || el.disabled) { continue; }
-            const text = ((el.innerText || el.value || '') + '').replace(/\s+/g, ' ').trim().slice(0, 80);
-            const href = (el.getAttribute('href') || '').trim();
-            const aria = (el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
-            const haystack = (text + ' ' + href + ' ' + aria).toLowerCase();
-            if (!keywords.some((keyword) => haystack.includes(keyword))) { continue; }
-            if (/^javascript:/i.test(href)) { continue; }
-            // Stay inside the provider's own application. A link to another origin is a different
-            // service, not a mailbox folder, and following it wastes requests and pollutes the
-            // endpoint inventory with unrelated hosts.
-            if (href && !href.startsWith('#')) {
-              try {
-                const target = new URL(href, window.location.href);
-                if (target.origin !== window.location.origin) { continue; }
-              } catch (error) {
-                // An unparseable href is skipped rather than followed.
-                continue;
-              }
-            }
-            const key = (text.toLowerCase() + '|' + href.toLowerCase()).slice(0, 160);
-            if (seen.has(key)) { continue; }
-            seen.add(key);
-            el.setAttribute('data-mbprobe-nav', String(index));
-            results.push([String(index), key, (text || href || aria || 'element').slice(0, 80)]);
-            index++;
-          }
-          return results;
-        }
-        """;
+    private const string NavigationSelector = "a[href], button, [role=\"button\"], [role=\"tab\"], [role=\"menuitem\"]";
+    private const string DetailSelector = "a[href], button, [role=\"button\"], [role=\"menuitem\"]";
+    private const string RowSelector = "tr, li, [role=\"row\"], [class*=\"message\" i], [class*=\"mail-item\" i], [class*=\"mailrow\" i], [class*=\"entry\" i], a[href*=\"/mail/\" i]";
 
-    private const string MessageRowScript = """
-        () => {
-          const isVisible = (el) => {
-            if (!el) { return false; }
-            const rect = el.getBoundingClientRect();
-            if (rect.width <= 0 || rect.height <= 0) { return false; }
-            const style = window.getComputedStyle(el);
-            return style.visibility !== 'hidden' && style.display !== 'none' && style.opacity !== '0';
-          };
-          document.querySelectorAll('[data-mbprobe-msg]').forEach((el) => el.removeAttribute('data-mbprobe-msg'));
-          const inNavigation = (el) => el.closest('nav, aside, [role="navigation"], [role="banner"], [role="contentinfo"]') !== null;
-          const selectors = [
-            '[data-message-id]', '[data-mail-id]', '[data-item-id]',
-            '[class*="message-row" i]', '[class*="mail-row" i]', '[class*="messageitem" i]',
-            'tr[class*="message" i]', 'li[class*="message" i]', 'tr', '[role="row"]',
-            'a[href*="/message" i]', 'a[href*="/mail" i]', 'a[href*="/read" i]'
-          ];
-          const ignored = new Set(['inbox', 'sent', 'drafts', 'trash', 'compose', 'settings', 'search', 'archive', 'spam', 'junk']);
-          for (const selector of selectors) {
-            for (const el of document.querySelectorAll(selector)) {
-              if (!isVisible(el) || inNavigation(el)) { continue; }
-              const text = ((el.innerText || '') + '').replace(/\s+/g, ' ').trim();
-              if (text.length < 3) { continue; }
-              if (ignored.has(text.toLowerCase())) { continue; }
-              let target = el;
-              if (!el.matches('a, button, [role="button"]')) {
-                const inner = el.querySelector('a, button, [role="button"]');
-                if (inner) { target = inner; }
-              }
-              target.setAttribute('data-mbprobe-msg', '1');
-              return text.slice(0, 80);
-            }
-          }
-          return null;
-        }
-        """;
+    private const string MessageRowSelector = "[data-message-id], [data-mail-id], [data-item-id], [class*=\"message-row\" i], [class*=\"mail-row\" i], [class*=\"messageitem\" i], tr[class*=\"message\" i], li[class*=\"message\" i], [class*=\"mail-item\" i]";
 
-    private const string DetailCandidatesScript = """
-        (args) => {
-          const keywords = args.keywords || [];
-          const blocked = args.blocked || [];
-          const isVisible = (el) => {
-            if (!el) { return false; }
-            const rect = el.getBoundingClientRect();
-            if (rect.width <= 0 || rect.height <= 0) { return false; }
-            const style = window.getComputedStyle(el);
-            return style.visibility !== 'hidden' && style.display !== 'none' && style.opacity !== '0';
-          };
-          const results = [];
-          const seen = new Set();
-          document.querySelectorAll('[data-mbprobe-detail]').forEach((el) => el.removeAttribute('data-mbprobe-detail'));
-          let index = 0;
-          for (const el of document.querySelectorAll('a[href], button, [role="button"]')) {
-            if (!isVisible(el) || el.disabled) { continue; }
-            const text = ((el.innerText || el.value || '') + '').replace(/\s+/g, ' ').trim().slice(0, 80);
-            const href = (el.getAttribute('href') || '').trim();
-            const aria = (el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
-            const download = el.getAttribute('download') || '';
-            const haystack = (text + ' ' + href + ' ' + aria + ' ' + download).toLowerCase();
-            if (!keywords.some((keyword) => haystack.includes(keyword))) { continue; }
-            if (blocked.some((keyword) => haystack.includes(keyword))) { continue; }
-            if (/^javascript:/i.test(href)) { continue; }
-            const key = (text.toLowerCase() + '|' + href.toLowerCase()).slice(0, 160);
-            if (seen.has(key)) { continue; }
-            seen.add(key);
-            el.setAttribute('data-mbprobe-detail', String(index));
-            results.push([String(index), key, (text || href || aria || 'element').slice(0, 80)]);
-            index++;
-          }
-          return results;
-        }
-        """;
+    private static readonly HashSet<string> _ignoredRowLabels = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "inbox", "sent", "drafts", "trash", "compose", "settings", "search", "archive", "spam", "junk",
+        "posteingang", "gesendet", "entw\u00fcrfe", "papierkorb", "spamverdacht", "gel\u00f6scht",
+    };
 
+    /// <summary>
+    /// Explores the application and returns what it managed to do.
+    /// </summary>
+    /// <param name="page">The page to explore.</param>
+    /// <param name="fallbackUrl">The URL to return to if an action navigates away.</param>
+    /// <param name="cancellationToken">Cancellation.</param>
     public async Task<ExplorationSummary> ExploreAsync(IPage page, string fallbackUrl, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(page);
@@ -159,7 +66,7 @@ internal sealed class GenericExplorer
         for (int step = 0; step < MaxNavigationActions; step++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            List<Candidate> candidates = await EnumerateAsync(page, NavigationCandidatesScript, _navigationKeywords, cancellationToken).ConfigureAwait(false);
+            List<Candidate> candidates = await EnumerateAsync(page, NavigationSelector, _navigationKeywords, cancellationToken).ConfigureAwait(false);
             Candidate? next = FirstUnvisited(candidates, visitedNavigation);
             if (next is null)
             {
@@ -168,7 +75,7 @@ internal sealed class GenericExplorer
 
             visitedNavigation.Add(next.Key);
             string urlBefore = PageSignals.SafeUrl(page);
-            if (!await ClickTaggedAsync(page, "data-mbprobe-nav", next.Index.ToString(CultureInfo.InvariantCulture)).ConfigureAwait(false))
+            if (!await ClickAsync(page, NavigationSelector, next.Index, cancellationToken).ConfigureAwait(false))
             {
                 ProbeLog.Debug("Explorer", "Navigation candidate could not be clicked: " + next.Display);
                 continue;
@@ -194,16 +101,18 @@ internal sealed class GenericExplorer
 
         if (!await PageSignals.IsLoginFormVisibleAsync(page, cancellationToken).ConfigureAwait(false))
         {
-            string? messageLabel = await TagFirstMessageRowAsync(page, cancellationToken).ConfigureAwait(false);
-            if (messageLabel is null && await TryOpenInboxAsync(page, cancellationToken).ConfigureAwait(false))
+            (string? rowSelector, int? rowIndex) = await FindMessageRowAsync(page, cancellationToken).ConfigureAwait(false);
+            if (rowIndex is null && await TryOpenInboxAsync(page, cancellationToken).ConfigureAwait(false))
             {
-                messageLabel = await TagFirstMessageRowAsync(page, cancellationToken).ConfigureAwait(false);
+                (rowSelector, rowIndex) = await FindMessageRowAsync(page, cancellationToken).ConfigureAwait(false);
             }
 
-            if (messageLabel is not null && await ClickTaggedAsync(page, "data-mbprobe-msg", "1").ConfigureAwait(false))
+            if (rowSelector is not null
+                && rowIndex is not null
+                && await ClickMessageRowAsync(page, rowSelector, rowIndex.Value, cancellationToken).ConfigureAwait(false))
             {
                 messageOpened = true;
-                actions.Add("message: " + messageLabel);
+                actions.Add("message: row " + rowIndex.Value.ToString(CultureInfo.InvariantCulture));
                 await WaitForQuietAsync(page, cancellationToken).ConfigureAwait(false);
             }
         }
@@ -228,7 +137,7 @@ internal sealed class GenericExplorer
 
                 visitedDetail.Add(next.Key);
                 string urlBefore = PageSignals.SafeUrl(page);
-                if (!await ClickTaggedAsync(page, "data-mbprobe-detail", next.Index.ToString(CultureInfo.InvariantCulture)).ConfigureAwait(false))
+                if (!await ClickAsync(page, DetailSelector, next.Index, cancellationToken).ConfigureAwait(false))
                 {
                     continue;
                 }
@@ -260,205 +169,170 @@ internal sealed class GenericExplorer
         return null;
     }
 
-    private static async Task<List<Candidate>> EnumerateAsync(
-        IPage page,
-        string script,
-        string[] keywords,
-        CancellationToken cancellationToken)
+    /// <summary>
+    /// Enumerates the elements matching a selector, keeping the ones whose text, href or label mentions
+    /// one of the keywords.
+    /// </summary>
+    private static async Task<List<Candidate>> EnumerateAsync(IPage page, string selector, string[] keywords, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        try
-        {
-            string[][]? rows = await page.EvaluateAsync<string[][]>(script, keywords).ConfigureAwait(false);
-            return ParseCandidates(rows);
-        }
-        catch (PlaywrightException)
-        {
-            return [];
-        }
-        catch (TimeoutException)
-        {
-            return [];
-        }
-    }
-
-    private static async Task<List<Candidate>> EnumerateDetailAsync(IPage page, CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        try
-        {
-            string[][]? rows = await page.EvaluateAsync<string[][]>(
-                DetailCandidatesScript,
-                new { keywords = _detailKeywords, blocked = _blockedDetailKeywords }).ConfigureAwait(false);
-            return ParseCandidates(rows);
-        }
-        catch (PlaywrightException)
-        {
-            return [];
-        }
-        catch (TimeoutException)
-        {
-            return [];
-        }
-    }
-
-    private static List<Candidate> ParseCandidates(string[][]? rows)
-    {
         List<Candidate> candidates = [];
-        if (rows is null)
+        try
         {
-            return candidates;
+            ILocator locator = page.Locator(selector);
+            int count = await locator.CountAsync().ConfigureAwait(false);
+            count = Math.Min(count, MaxCandidates);
+
+            for (int index = 0; index < count; index++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                ILocator item = locator.Nth(index);
+                if (!await item.IsVisibleAsync().ConfigureAwait(false))
+                {
+                    continue;
+                }
+
+                string text = await SafeTextAsync(item, "innerText").ConfigureAwait(false);
+                string href = await SafeAttributeAsync(item, "href").ConfigureAwait(false);
+                string aria = await SafeAttributeAsync(item, "aria-label").ConfigureAwait(false);
+                string title = await SafeAttributeAsync(item, "title").ConfigureAwait(false);
+                string id = await SafeAttributeAsync(item, "id").ConfigureAwait(false);
+                string className = await SafeAttributeAsync(item, "class").ConfigureAwait(false);
+
+                // The id and the class count too. Plenty of applications label an action only in its markup
+                // and leave it with no text and no label of its own.
+                string haystack = (text + " " + href + " " + aria + " " + title + " " + id + " " + className).ToLowerInvariant();
+                if (!keywords.Any(keyword => haystack.Contains(keyword, StringComparison.Ordinal)))
+                {
+                    continue;
+                }
+
+                string display = text.Length > 0 ? text : (href.Length > 0 ? href : (aria.Length > 0 ? aria : id));
+                if (display.Length > 80)
+                {
+                    display = display[..80];
+                }
+
+                candidates.Add(new Candidate(index, (text + "|" + href).ToLowerInvariant(), display.Length == 0 ? "(unlabelled)" : display));
+            }
         }
-
-        foreach (string[] row in rows)
+        catch (PlaywrightException)
         {
-            if (row.Length < 3)
-            {
-                continue;
-            }
-
-            if (!int.TryParse(row[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int index))
-            {
-                continue;
-            }
-
-            candidates.Add(new Candidate(index, row[1] ?? string.Empty, row[2] ?? string.Empty));
+        }
+        catch (TimeoutException)
+        {
         }
 
         return candidates;
     }
 
-    private static async Task<string?> TagFirstMessageRowAsync(IPage page, CancellationToken cancellationToken)
+    private static async Task<List<Candidate>> EnumerateDetailAsync(IPage page, CancellationToken cancellationToken)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        try
-        {
-            string? label = await page.EvaluateAsync<string>(MessageRowScript).ConfigureAwait(false);
-            return string.IsNullOrWhiteSpace(label) ? null : label;
-        }
-        catch (PlaywrightException)
-        {
-            return null;
-        }
-        catch (TimeoutException)
-        {
-            return null;
-        }
-    }
-
-    private static async Task<bool> TryOpenInboxAsync(IPage page, CancellationToken cancellationToken)
-    {
-        List<Candidate> candidates = await EnumerateAsync(page, NavigationCandidatesScript, _navigationKeywords, cancellationToken).ConfigureAwait(false);
+        List<Candidate> candidates = await EnumerateAsync(page, DetailSelector, _detailKeywords, cancellationToken).ConfigureAwait(false);
+        ProbeLog.Debug("Explorer", "Detail candidates: " + candidates.Count.ToString(CultureInfo.InvariantCulture)
+            + (candidates.Count == 0 ? string.Empty : " (" + string.Join(", ", candidates.Select(static c => c.Display)) + ")"));
+        List<Candidate> filtered = [];
         foreach (Candidate candidate in candidates)
         {
-            bool isInbox = candidate.Display.Contains("inbox", StringComparison.OrdinalIgnoreCase)
-                || candidate.Key.Contains("inbox", StringComparison.OrdinalIgnoreCase);
-            if (!isInbox)
+            string haystack = candidate.Display.ToLowerInvariant();
+            if (_blockedDetailKeywords.Any(keyword => haystack.Contains(keyword, StringComparison.Ordinal)))
             {
                 continue;
             }
 
-            if (!await ClickTaggedAsync(page, "data-mbprobe-nav", candidate.Index.ToString(CultureInfo.InvariantCulture)).ConfigureAwait(false))
-            {
-                continue;
-            }
-
-            await WaitForQuietAsync(page, cancellationToken).ConfigureAwait(false);
-            return true;
+            filtered.Add(candidate);
         }
 
-        return false;
+        return filtered;
     }
 
-    private static async Task<bool> ClickTaggedAsync(IPage page, string attribute, string value)
+    /// <summary>
+    /// Finds the first element that looks like a message row.
+    /// </summary>
+    private static async Task<(string? Selector, int? Index)> FindMessageRowAsync(IPage page, CancellationToken cancellationToken)
     {
-        try
-        {
-            ILocator locator = page.Locator("[" + attribute + "=\"" + value + "\"]").First;
-            if (await locator.CountAsync().ConfigureAwait(false) == 0)
-            {
-                return false;
-            }
+        int? narrow = await FirstVisibleRowAsync(page, MessageRowSelector, 8, cancellationToken).ConfigureAwait(false);
 
-            if (!await locator.IsVisibleAsync().ConfigureAwait(false))
-            {
-                return false;
-            }
-
-            try
-            {
-                await locator.ClickAsync(new LocatorClickOptions { Timeout = 5000 }).ConfigureAwait(false);
-            }
-            catch (TimeoutException)
-            {
-                // The click may have landed before navigation or rendering stalled; treat it as attempted.
-                return true;
-            }
-            catch (PlaywrightException ex)
-            {
-                ProbeLog.Debug("Explorer", "Click failed for [" + attribute + "=\"" + value + "\"]: " + ex.Message);
-                return false;
-            }
-
-            return true;
-        }
-        catch (PlaywrightException)
+        if (narrow is not null)
         {
-            return false;
+            return (MessageRowSelector, narrow);
         }
-        catch (TimeoutException)
-        {
-            return false;
-        }
+
+        int? broad = await FirstVisibleRowAsync(page, RowSelector, 25, cancellationToken).ConfigureAwait(false);
+        return broad is null ? (null, null) : (RowSelector, broad);
     }
 
-    private static async Task WaitForQuietAsync(IPage page, CancellationToken cancellationToken)
+    /// <summary>
+    /// Tries to open the inbox, which is where the messages are.
+    /// </summary>
+    /// <summary>
+    /// Returns the index of the first visible row that looks like a message rather than a folder.
+    /// </summary>
+    private static async Task<int?> FirstVisibleRowAsync(IPage page, string selector, int minimumLength, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         try
         {
-            await page.WaitForLoadStateAsync(LoadState.NetworkIdle, new PageWaitForLoadStateOptions { Timeout = 4000 }).ConfigureAwait(false);
-        }
-        catch (TimeoutException)
-        {
-        }
-        catch (PlaywrightException)
-        {
-        }
-
-        await Task.Delay(350, cancellationToken).ConfigureAwait(false);
-    }
-
-    private static async Task ReturnToAsync(IPage page, string targetUrl, string fallbackUrl, CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        string target = string.IsNullOrEmpty(targetUrl) ? fallbackUrl : targetUrl;
-        try
-        {
-            await page.GoBackAsync(new PageGoBackOptions
+            ILocator locator = page.Locator(selector);
+            int count = Math.Min(await locator.CountAsync().ConfigureAwait(false), MaxCandidates);
+            for (int index = 0; index < count; index++)
             {
-                WaitUntil = WaitUntilState.DOMContentLoaded,
-                Timeout = 6000,
-            }).ConfigureAwait(false);
-        }
-        catch (PlaywrightException)
-        {
-        }
-        catch (TimeoutException)
-        {
-        }
-
-        await WaitForQuietAsync(page, cancellationToken).ConfigureAwait(false);
-        string current = PageSignals.SafeUrl(page);
-        if (!string.Equals(current, target, StringComparison.Ordinal) && !string.IsNullOrEmpty(target))
-        {
-            try
-            {
-                await page.GotoAsync(target, new PageGotoOptions
+                cancellationToken.ThrowIfCancellationRequested();
+                ILocator item = locator.Nth(index);
+                if (!await item.IsVisibleAsync().ConfigureAwait(false))
                 {
-                    WaitUntil = WaitUntilState.DOMContentLoaded,
-                    Timeout = 10000,
-                }).ConfigureAwait(false);
+                    continue;
+                }
+
+                string text = await SafeTextAsync(item, "innerText").ConfigureAwait(false);
+                string collapsed = text.Replace('\n', ' ').Replace('\r', ' ').Trim();
+                if (collapsed.Length < minimumLength)
+                {
+                    continue;
+                }
+
+                if (_ignoredRowLabels.Contains(collapsed))
+                {
+                    continue;
+                }
+
+                return index;
+            }
+        }
+        catch (PlaywrightException)
+        {
+        }
+        catch (TimeoutException)
+        {
+        }
+
+        return null;
+    }
+    private static async Task<bool> TryOpenInboxAsync(IPage page, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        foreach (string keyword in new[] { "INBOX", "Posteingang", "Inbox" })
+        {
+            try
+            {
+                // Only actionable elements. A container that merely contains the text matches the same
+                // query, and in document order the container comes first, so clicking it would do nothing:
+                // the handler is on the control inside it.
+                ILocator locator = page.Locator("a[href]:has-text(\"" + keyword + "\"), button:has-text(\"" + keyword + "\"), [role=\"menuitem\"]:has-text(\"" + keyword + "\"), [role=\"tab\"]:has-text(\"" + keyword + "\")");
+                int count = Math.Min(await locator.CountAsync().ConfigureAwait(false), 20);
+                for (int index = 0; index < count; index++)
+                {
+                    ILocator item = locator.Nth(index);
+                    if (!await item.IsVisibleAsync().ConfigureAwait(false))
+                    {
+                        continue;
+                    }
+
+                    await item.ClickAsync(new LocatorClickOptions { Timeout = 5000 }).ConfigureAwait(false);
+                    await WaitForQuietAsync(page, cancellationToken).ConfigureAwait(false);
+                    return true;
+                }
             }
             catch (PlaywrightException)
             {
@@ -466,8 +340,123 @@ internal sealed class GenericExplorer
             catch (TimeoutException)
             {
             }
+        }
 
-            await WaitForQuietAsync(page, cancellationToken).ConfigureAwait(false);
+        return false;
+    }
+
+    /// <summary>
+    /// Opens a message row. The clickable part of a row is usually a link or a button inside it, so the
+    /// descendant is preferred and the row itself is the fallback.
+    /// </summary>
+    private static async Task<bool> ClickMessageRowAsync(IPage page, string selector, int index, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        try
+        {
+            ILocator row = page.Locator(selector).Nth(index);
+            ILocator actionable = row.Locator("a[href], button, [role=\"button\"]");
+            if (await actionable.CountAsync().ConfigureAwait(false) > 0)
+            {
+                await actionable.First.ClickAsync(new LocatorClickOptions { Timeout = 5000 }).ConfigureAwait(false);
+                return true;
+            }
+
+            await row.ClickAsync(new LocatorClickOptions { Timeout = 5000 }).ConfigureAwait(false);
+            return true;
+        }
+        catch (PlaywrightException)
+        {
+            return false;
+        }
+        catch (TimeoutException)
+        {
+            return false;
+        }
+    }
+    private static async Task<bool> ClickAsync(IPage page, string selector, int index, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        try
+        {
+            ILocator item = page.Locator(selector).Nth(index);
+            await item.ClickAsync(new LocatorClickOptions { Timeout = 5000 }).ConfigureAwait(false);
+            return true;
+        }
+        catch (PlaywrightException)
+        {
+            return false;
+        }
+        catch (TimeoutException)
+        {
+            return false;
+        }
+    }
+
+    private static async Task<string> SafeTextAsync(ILocator item, string what)
+    {
+        try
+        {
+            string value = await item.InnerTextAsync().ConfigureAwait(false);
+            return (value ?? string.Empty).Replace('\n', ' ').Replace('\r', ' ').Trim();
+        }
+        catch (PlaywrightException)
+        {
+            return string.Empty;
+        }
+        catch (TimeoutException)
+        {
+            return string.Empty;
+        }
+    }
+
+    private static async Task<string> SafeAttributeAsync(ILocator item, string name)
+    {
+        try
+        {
+            return (await item.GetAttributeAsync(name).ConfigureAwait(false)) ?? string.Empty;
+        }
+        catch (PlaywrightException)
+        {
+            return string.Empty;
+        }
+        catch (TimeoutException)
+        {
+            return string.Empty;
+        }
+    }
+
+    private static async Task WaitForQuietAsync(IPage page, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await page.WaitForTimeoutAsync(700).ConfigureAwait(false);
+        }
+        catch (PlaywrightException)
+        {
+        }
+    }
+
+    private static async Task ReturnToAsync(IPage page, string url, string fallbackUrl, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        string target = url.Length > 0 ? url : fallbackUrl;
+        if (target.Length == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            await page.GotoAsync(target, new PageGotoOptions { WaitUntil = WaitUntilState.DOMContentLoaded, Timeout = 30000 }).ConfigureAwait(false);
+            await Task.Delay(700, cancellationToken).ConfigureAwait(false);
+        }
+        catch (PlaywrightException)
+        {
+            ProbeLog.Debug("Explorer", "Could not return to " + target);
+        }
+        catch (TimeoutException)
+        {
         }
     }
 
