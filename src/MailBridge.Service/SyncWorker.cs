@@ -1,0 +1,154 @@
+using System.Globalization;
+using MailBridge.Application;
+using MailBridge.Core.Abstractions;
+using MailBridge.Core.Configuration;
+using MailBridge.Core.Domain;
+using MailBridge.Core.Logging;
+using MailBridge.Sync;
+
+namespace MailBridge.Service;
+
+/// <summary>
+/// Runs the synchronisation loop. One pass covers every enabled account, one account at a time, and a
+/// failure in one account never stops another. A pass that the provider's request budget cuts short is
+/// retried after the interval with the same window, so no message is skipped.
+/// </summary>
+public sealed class SyncWorker : BackgroundService
+{
+    private const int MessagesPerFolderPerPass = 500;
+
+    private readonly RuntimeState _runtime;
+    private readonly AccountStateTracker _tracker;
+    private readonly SynchronizationOptions _options;
+    private readonly SyncWindows _windows;
+
+    /// <summary>Creates the worker.</summary>
+    public SyncWorker(RuntimeState runtime, AccountStateTracker tracker, SynchronizationOptions options, SyncWindows windows)
+    {
+        _runtime = runtime;
+        _tracker = tracker;
+        _options = options;
+        _windows = windows;
+    }
+
+    /// <inheritdoc />
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        MailBridgeLog.Info(
+            "Sync",
+            "The synchronisation worker started. Interval: " + _options.IntervalSeconds.ToString(CultureInfo.InvariantCulture) + " seconds, initial window: "
+            + _options.InitialWindowDays.ToString(CultureInfo.InvariantCulture) + " days.");
+
+        await Task.Yield();
+
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            try
+            {
+                await RunOnceAsync(stoppingToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                MailBridgeLog.Error("Sync", "The synchronisation pass failed: " + ex.Message);
+            }
+
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(Math.Max(5, _options.IntervalSeconds)), stoppingToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+        }
+
+        MailBridgeLog.Info("Sync", "The synchronisation worker stopped.");
+    }
+
+    /// <summary>Runs one pass over every enabled account.</summary>
+    /// <param name="cancellationToken">Cancellation.</param>
+    /// <returns>A task that completes when the pass has covered every account.</returns>
+    public async Task RunOnceAsync(CancellationToken cancellationToken)
+    {
+        IReadOnlyList<Account> accounts = await _runtime.Store.ListAccountsAsync(cancellationToken).ConfigureAwait(false);
+
+        foreach (Account account in accounts)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (!account.Enabled || account.Paused)
+            {
+                continue;
+            }
+
+            IProviderTransport? transport = _runtime.GetTransport(account);
+            if (transport is null)
+            {
+                _tracker.SetError(account.Id, "no transport is registered for provider " + account.ProviderId);
+                continue;
+            }
+
+            await RunAccountAsync(account, transport, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Runs one pass for one account.</summary>
+    /// <param name="account">The account.</param>
+    /// <param name="transport">The account's transport.</param>
+    /// <param name="cancellationToken">Cancellation.</param>
+    /// <returns>The pass result.</returns>
+    public async Task<SyncResult> RunAccountAsync(Account account, IProviderTransport transport, CancellationToken cancellationToken)
+    {
+        DateTimeOffset passStartedUtc = DateTimeOffset.UtcNow;
+        DateTimeOffset since = _windows.SinceFor(account.Id, _options);
+
+        try
+        {
+            SyncEngine engine = new(_runtime.Store, _runtime.Blobs, transport);
+            SyncScope scope = new(
+                Since: since,
+                MaxMessagesPerFolder: MessagesPerFolderPerPass,
+                FetchBodies: true,
+                FetchAttachments: true);
+            SyncResult result = await engine.RunAsync(account.Id, scope, cancellationToken).ConfigureAwait(false);
+
+            if (result.Completed)
+            {
+                _tracker.SetAuthentication(account.Id, "connected");
+                _tracker.SetError(account.Id, null);
+                if (!result.Paused)
+                {
+                    _windows.Advance(account.Id, passStartedUtc);
+                    _tracker.SetLastSync(account.Id, passStartedUtc);
+                }
+            }
+            else
+            {
+                if (result.StopReason is not null && result.StopReason.Contains("operator", StringComparison.OrdinalIgnoreCase))
+                {
+                    // The provider or the browser asked for a person; the account waits for an operator
+                    // initiated sign-in (mailbridge-cli login) and no automatic re-login is attempted.
+                    _tracker.SetAuthentication(account.Id, "needs operator");
+                }
+
+                _tracker.SetError(account.Id, result.StopReason);
+            }
+
+            return result;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _tracker.SetError(account.Id, ex.Message);
+            MailBridgeLog.Error("Sync", "The synchronisation of " + account.Address + " failed: " + ex.Message);
+            return new SyncResult(0, 0, 0, 0, false, ex.Message);
+        }
+    }
+}

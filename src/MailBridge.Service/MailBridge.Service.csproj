@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <PropertyGroup>
+    <RootNamespace>MailBridge.Service</RootNamespace>
+    <AssemblyName>mailbridge</AssemblyName>
+    <OutputType>Exe</OutputType>
+    <UserSecretsId>mailbridge-service</UserSecretsId>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\MailBridge.Core\MailBridge.Core.csproj" />
+    <ProjectReference Include="..\MailBridge.Storage\MailBridge.Storage.csproj" />
+    <ProjectReference Include="..\MailBridge.Sync\MailBridge.Sync.csproj" />
+    <ProjectReference Include="..\MailBridge.Application\MailBridge.Application.csproj" />
+    <ProjectReference Include="..\MailBridge.Protocols\MailBridge.Protocols.csproj" />
+    <ProjectReference Include="..\MailBridge.Providers.MailCom\MailBridge.Providers.MailCom.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.Systemd" />
+  </ItemGroup>
+
+
+</Project>
