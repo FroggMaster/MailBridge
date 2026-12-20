@@ -145,7 +145,188 @@ There was **no session cookie**, and nothing at all for `login.mail.com` or
 to issue a session, so the session cookie names and their lifetime remain
 unobserved until the capture gets past the login form.
 
-## 7. What is still unobserved
+## 7. The provider's web API, observed
+
+The authenticated capture produced the provider's own JSON API. It is the same
+"Trinity" API family that the official mobile application uses, reached from
+the webmail single page application. The response media types are the
+giveaway: `application/vnd.ui.trinity.folders-v4+json` and
+`application/vnd.1and1.mms.unified-maillist-v1+json`.
+
+This is the important result of the whole investigation. The web transport does
+not have to scrape rendered HTML. It talks to the same structured API the
+provider's own application uses, over plain HTTP with a bearer token.
+
+### 7.1 Authentication
+
+```text
+POST https://oauthbridge.navigator-lxa.mail.com/navigator/oauth2/token
+Authorization: Basic <client credentials>
+Content-Type: application/x-www-form-urlencoded
+
+-> 200 application/json
+   { access_token, scope, token_type, expires_in }
+```
+
+The grant type is `urn:mam:oauth:grant-type:spa`, the webmail's own grant.
+The response is a standard OAuth token response. The token is then presented as
+`Authorization: Bearer <token>` on every API call.
+
+The browser's role is therefore authentication only: it performs the login
+once and the bridge holds the token. See ADR-0013.
+
+### 7.2 Folder list
+
+```text
+GET https://webmail-cats-live.mail.com/mailbox/primary/folders
+Authorization: Bearer <token>
+-> 200 application/vnd.ui.trinity.folders-v4+json
+```
+
+```jsonc
+{
+  "folders": [
+    {
+      "folderIdentifier": "<opaque id>",
+      "quota": { },
+      "attribute": {
+        "folderName": "INBOX",
+        "folderFullname": "INBOX",
+        "folderType": "INBOX",
+        "flags": [ ],
+        "systemFolder": true,
+        "pop3Include": true,
+        "virtual": false,
+        "allowSubfolders": false
+      },
+      "folders": [ ],
+      "_links": { "self": { "href": "..." } }
+    }
+  ],
+  "_links": { "self": { "href": "..." } }
+}
+```
+
+Seventeen folders were returned for the account: `INBOX`, `unread`,
+`favorites`, `Trash`, `Spam`, `Sent`, `Drafts`, `OUTBOX`, `general`,
+`newsletter`, `shopping`, `contracts`, `social`, `Archives`, `Deleted
+Messages`, `Junk` and `TimeSheet`.
+
+The `folderType` values observed are `INBOX`, `unread`, `favorites`, `TRASH`,
+`SPAM`, `SENT`, `DRAFTS`, `OUTBOX`, `general`, `newsletter`, `shopping`,
+`contracts`, `social` and `USER_DEFINED`. The `flags` values observed are
+`FIXED` and `STERILE`.
+
+`pop3Include` on the folder attribute is notable: it is the provider's own
+statement of which folders its POP3 server exposes. That is a direct
+observation of what the specification's POP3 requirement would have to
+reproduce.
+
+### 7.3 Message list
+
+```text
+POST https://maillist.mail.com/Mailbox/Mail
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{
+  "aditionContext": { "brand": "...", "category": "...", "section": "...",
+                       "tagid": "...", "layoutclass": "..." },
+  "deviceContext":  { "app": { "name": "..." }, "deviceclass": "..." },
+  "adBlocker": { },
+  "mailboxContext": { "currentPage": { }, "visibleMessages": { } },
+  "userContext": { }
+}
+```
+
+```jsonc
+{
+  "mailListElements": [
+    {
+      "type": "...",
+      "rawData": {
+        "attachments": { "attachment": [ ], "attachmentsURI": "..." },
+        "attribute": {
+          "delivered": true, "flagged": false,
+          "folderIdentifier": "...", "folderType": "INBOX", "folderURI": "...",
+          "forwarded": false, "fullFolderName": "INBOX",
+          "hasCalendarRelatedPart": false, "hasDisplayParts": true,
+          "hasDownloadableAttachments": true, "hasHtmlDisplayPart": true,
+          "hasPgpPubkeyPart": false,
+          "internalDate": 0, "mailIdentifier": "...", "malwareState": "...",
+          "new": true, "newsletter": false,
+          "oneClickNewsletterUnsubscription": false,
+          "properties": { }, "rawImapTags": [ ]
+        },
+        "mailBodyURI": "...",
+        "mailHeader": {
+          "bcc": "...", "cc": "...", "date": "...", "dispositionNotificationTo": "...",
+          "from": "...", "messageId": "...", "messageType": "...",
+          "priority": "...", "replyTo": "...", "sensitivity": "...",
+          "subject": "...", "to": "..."
+        },
+        "mailURI": "...",
+        "removalUri": "...",
+        "security": {
+          "brandLogo": "...", "contentTrusted": true, "isBlueTick": false,
+          "senderAuthenticated": true, "senderTrusted": true, "trustLabels": [ ]
+        }
+      }
+    }
+  ],
+  "mailsURI": "...",
+  "totalCount": 0,
+  "unreadCount": 0
+}
+```
+
+Fifty messages were returned per page. `mailIdentifier` is the provider's own
+message identifier, and it is scoped by the folder, which is exactly the
+identity model ADR-0003 and ADR-0007 settled on.
+
+`mailHeader` carries `messageId`, `from`, `to`, `cc`, `bcc`, `date`,
+`replyTo`, `subject`, `priority`, `sensitivity`, `messageType` and
+`dispositionNotificationTo`.
+
+`security` carries the provider's own verdicts on the message:
+`senderAuthenticated`, `senderTrusted`, `contentTrusted`, `isBlueTick` and
+`trustLabels`. That is a signal the local archive can keep that the webmail
+does not otherwise expose.
+
+`attribute.rawImapTags` is present in the model, which suggests the provider
+retains IMAP tags internally.
+
+### 7.4 What this settles, and what it does not
+
+Settled:
+
+- The web transport has a structured JSON API. No DOM scraping is required for
+  folders or for the message list.
+- The provider's message identifier exists and is folder scoped.
+- The header set available is known, so the reconstruction's fidelity can be
+  stated precisely rather than approximately.
+- The provider tells us which folders its own POP3 server exposes.
+- The provider's own sender authentication verdicts are available per message.
+
+Not settled:
+
+- Whether `mailURI` returns the original RFC 822 source. The name and the
+  surrounding `removalUri` and `mailBodyURI` suggest separate body, message
+  and removal resources, which is consistent with a reconstructed body and a
+  separate message resource, but it is not proof.
+- The shape of `mailBodyURI`, whether the body fetch marks the message read,
+  and whether a PEEK equivalent exists. This is the single most important
+  remaining question, because if a body fetch marks the message read, then
+  archiving a mailbox marks all of it read on the provider.
+- The attachment download shape and whether inline images are referenced by
+  `cid:`.
+- The send flow and its request shape.
+- Whether `rawImapTags` is ever populated.
+
+These are the items the next capture has to answer, and the probe harness
+already knows how to drive the application to reach them.
+
+## 8. What is still unobserved
 
 Everything that requires an authenticated session:
 

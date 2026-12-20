@@ -57,6 +57,7 @@ The milestone 1 research and the decisions taken on it reshape the plan.
 | No mature, permissively licensed embedded IMAP server exists for modern .NET | ADR-0005 | The IMAP, POP3 and SMTP servers are implemented in house. IMAP is validated against Thunderbird before the rest of the command set; POP3 is deferred until the IMAP interop gate passes, and is not removed. Milestone 5 is the schedule risk of the project. |
 | The webmail surface is undocumented, and the older HTML surface it replaced no longer resolves | ADR-0007 | The provider adapter must discover and validate the live endpoints, fail loudly when the provider changes, and never guess. A live capture with the maintainer's free tier, two-factor account is a milestone 2 gate. |
 | No raw RFC 822 source was found in any web or mobile surface | ADR-0007 | Messages from the web transport are reconstructed and labelled as such. Fidelity is recorded per message, so a transport that later serves the original upgrades the archive rather than duplicating it. |
+| The webmail turned out to be a thin client over the provider's own JSON API, and that API is the same "Trinity" family the official mobile application uses | ADR-0013 | The web transport is an HTTP JSON client with a bearer token, not a DOM scraper. The browser is used only to log in and renew the session, so a running service normally has no Chromium process at all, and the adapter becomes testable against recorded fixtures. |
 | The account has to survive: free tier, two-factor authentication, no external relay, six-month inactivity termination, IP blocks, HTTP 429 and "irregular activity" blocks | ADR-0011, ADR-0010, ADR-0009 | The provider password is not stored by default, and a two-factor account never logs in unattended. Initial synchronisation is date-limited by default, metadata first, with a paced body fetch. Forwarding applies only to mail received after a rule is activated. Sending is capped at 10 per hour and 50 per day, shared by direct sends and forwards, and the excess is queued. The request budget is at most 6 per minute sustained, at most 1,000 per hour for a backfill, with a hard stop after 3 consecutive failures. |
 
 ---
@@ -146,9 +147,13 @@ the live capture is designed to answer.
 - The capability matrix confirmed against the live account.
 - The verdict on original RFC 822 source availability.
 - The verdict on whether the `noscript` fallback path still serves a
-  no-JavaScript webmail.
+  no-JavaScript webmail. **Answered: it is a browser support notice, not a
+  webmail.**
 - The verdict on whether the provider's mobile JSON API is usable by a free
-  tier account.
+  tier account. **Answered: it needs the official application's client
+  identity and a static secret, so it is a documented opt-in fallback only.**
+- The provider's JSON API mapped: the bearer token, the folder list, the
+  message list and the shape of every field. **Done.**
 
 **Acceptance criteria.**
 
@@ -175,12 +180,23 @@ the live capture is designed to answer.
     and every capability that remains unverified is labelled as such with a
     way to verify it.
 11. The verdict on original RFC 822 source availability is recorded, and the
-    fidelity contract in ADR-0007 is confirmed or amended.
+    fidelity contract in ADR-0007 is confirmed or amended. **Outstanding:
+    whether `mailURI` returns the original source.**
 12. The verdict on the `noscript` fallback path is recorded: whether it
     serves a no-JavaScript webmail, and whether it is a viable transport.
-13. The verdict on whether the provider's mobile JSON API is usable by a free
+    **Answered: it is a browser support notice, so there is no server
+    rendered surface to fall back on.**
+13. The verdict on whether the provider's mobile JSON API is usable for a free
     tier account is recorded, and a decision is taken on whether it becomes a
-    third transport.
+    third transport. **Answered: an opt-in fallback only.**
+14. The provider's JSON API is mapped: the token endpoint, the folder list,
+    the message list, and the field names of a message, its headers and its
+    attachments. **Done.**
+15. The body resource, the attachment resource and the send flow are mapped,
+    including whether a body fetch marks the message read on the provider.
+    **Outstanding, and the most important remaining question in this
+    milestone: if a body fetch marks the message read, then archiving a
+    mailbox marks all of it read.**
 
 **Exit criteria.** The live capture against the maintainer's free tier,
 two-factor account is complete, the sanitized observations are recorded, the

@@ -17,6 +17,7 @@ One file per decision. Format and rules are defined in
 | [ADR-0010](ADR-0010-browser-posture.md) | Browser automation posture and request budget | Accepted | 2026-12-20 |
 | [ADR-0011](ADR-0011-account-survival.md) | Account survival policy | Accepted | 2026-12-20 |
 | [ADR-0012](ADR-0012-layering-and-project-graph.md) | Layering and project graph | Accepted | 2026-12-20 |
+| [ADR-0013](ADR-0013-browser-role.md) | The browser's role in the mail.com transport | Accepted | 2026-12-20 |
 
 ## Resolved questions
 
@@ -36,7 +37,7 @@ downstream, so they are surfaced rather than decided silently.
 | ID | Question | Blocks | Owner |
 | --- | --- | --- | --- |
 | OQ-05 | Does the mail.com webmail expose original RFC 822 source anywhere (a "show original", "download .eml" or equivalent API field)? If it does, the web transport's fidelity becomes `OriginalMime` rather than `Reconstructed`. | ADR-0007 fidelity level for the web transport, milestone 2 | Maintainer, via the live capture |
-| OQ-06 | Is the mail.com mobile "Trinity" JSON API usable by a free-tier account, and is it a viable third transport? It is documented only by an unofficial SDK and needs the provider's own app client identity. | Milestone 2 scope, provider transport set | Maintainer, via the live capture |
+| OQ-06 | Is the mail.com mobile "Trinity" JSON API usable by a free-tier account, and is it a viable third transport? | **Investigated, and not as a primary transport.** It needs the official Android app's client id and a static embedded secret, and spoofs the app's User-Agent and `X-Ui-App` header. It offers no fidelity gain over the browser transport, since both are `Reconstructed`, and it is a single maintainer SDK with one already dead host and a stale app version. Its real advantage is structural: structured JSON with identifiers and flags, token refresh instead of a browser session, no Chromium in the loop and no DOM fragility. It is recorded as an opt-in fallback only, and only after an explicit decision and a live probe. See [research/mailcom-mobile-api.md](../research/mailcom-mobile-api.md). |
 | OQ-07 | Which Windows service account identity runs the service? It determines the DPAPI scope, the Credential Manager visibility and the filesystem permissions for the browser cache and the account profiles. | Milestone 10 deployment packaging | Maintainer |
 | OQ-08 | Does headless Chromium run reliably under a Windows Service session 0 on x64? Publicly this is not documented as supported, and the only related issue was closed as not planned. A failure here changes the deployment model for the browser worker. | Milestone 3 browser layer, milestone 10 Windows deployment | Maintainer, via a spike |
 | OQ-09 | What is the request budget for the web transport, in requests per minute and messages per hour, and what is the stop-after-N-failures threshold? | Resolved in ADR-0010. See the resolved questions table above. |

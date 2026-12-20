@@ -33,14 +33,16 @@ unchangeable.
 
 | Limitation | Detail |
 | --- | --- |
-| Web-sourced messages are reconstructed, not original | No raw RFC 822 source was found on any web or mobile surface. The reconstructed document preserves the body bytes, the attachments and a documented subset of headers, and declares itself with `X-MailBridge-Fidelity: reconstructed`. |
+| Web-sourced messages are reconstructed, not original | No raw RFC 822 source was found on any web or mobile surface. The reconstructed document preserves the body bytes, the attachments, the provider message identifier and a documented subset of headers, and declares itself with `X-MailBridge-Fidelity: reconstructed`. |
+| The available header set is now known exactly | The provider API exposes `messageId`, `from`, `to`, `cc`, `bcc`, `date`, `replyTo`, `subject`, `priority`, `sensitivity`, `messageType` and `dispositionNotificationTo`. It does **not** expose `Received`, `DKIM-Signature`, `ARC-Seal`, `Authentication-Results`, `Return-Path`, `In-Reply-To` or `References`. The reconstruction fidelity can therefore be stated precisely rather than approximately. |
 | Authentication results are lost | `Received`, `DKIM-Signature`, `ARC-Seal` and `Authentication-Results` are never synthesised. DKIM, ARC, S/MIME and PGP signatures cannot be verified on reconstructed messages. |
-| Exact headers are lost | Header bytes, order, folding and casing are not preserved. Custom `X-` headers, `List-*`, `Precedence`, `Auto-Submitted` and `Return-Path` are not carried unless the provider exposes them. |
+| Threading data is not available | The API exposes neither `In-Reply-To` nor `References`, so a local client threads on subject and date. A stable synthetic identifier is used where the provider does not expose `messageId`. |
+| Exact headers are lost | Header bytes, order, folding and casing are not preserved. Custom `X-` headers, `List-*`, `Precedence`, `Auto-Submitted` and `Return-Path` are not carried. |
 | MIME structure is rebuilt | Boundaries, part ordering, transfer encodings, original charsets and the original `text/plain` alternative are not preserved. |
-| Threading can be wrong | Without `Message-ID`, `In-Reply-To` and `References`, threading in a local client falls back to subject matching. A stable synthetic identifier is used when the provider does not expose one. |
-| Inline images | `cid:` references are rewritten to remote or attachment URLs, so the link between a part and an inline image is not preserved. |
-| Calendar and PGP parts | Behaviour depends on what the provider exposes. Whether a raw `text/calendar` part is retrievable is not yet known. |
-| The provider may serve the original after all | Unresolved. If a raw source field exists in the webmail, the fidelity level rises to `OriginalMime` and the archive is upgraded in place rather than duplicated. This is checked during the live capture. |
+| Inline images | `cid:` references are rewritten to remote or attachment URLs, so the link between a part and an inline image is not preserved. The API exposes `hasHtmlDisplayPart` and `hasDownloadableAttachments`, which say what exists but not how it was referenced. |
+| Calendar and PGP parts | The API exposes `hasCalendarRelatedPart` and `hasPgpPubkeyPart`, so their presence is known, but whether the raw part is retrievable is not. |
+| The provider may serve the original after all | Unresolved. If `mailURI` turns out to return the original RFC 822 source, the fidelity level rises to `OriginalMime` and the archive is upgraded in place rather than duplicated. The next capture answers this. |
+| The provider's own verdicts are kept | `senderAuthenticated`, `senderTrusted`, `contentTrusted`, `isBlueTick` and `trustLabels` are available per message and are stored, so the local archive keeps a signal the webmail does not otherwise expose. |
 
 **The protocol transport has none of these limits.** A Premium account read
 over IMAP receives byte-exact messages. The difference is the single largest
@@ -112,6 +114,7 @@ safe to run unattended.
 | The original messages are never deleted remotely | By default and by design. A remote delete exists only as an explicit, separately authorised operator action. |
 | No quota circumvention | The bridge never extends the provider's storage timers, never auto-empties Trash or Spam, and never works around the attachment limits. |
 | The provider's own IMAP is preferred | Where the account has it, the protocol transport is used, because it is more faithful, more capable and less risky for the account. On a free tier account there is no such option, so the browser transport is the only one. |
+| The mobile JSON API is not a default transport | The provider's own mobile API on `hsp2.mail.com` returns structured JSON instead of rendered HTML, which would be more robust to automate, but it authenticates with the official Android app's client id and a static embedded secret and spoofs the app's user agent. It is researched in [research/mailcom-mobile-api.md](research/mailcom-mobile-api.md) and recorded as an opt-in fallback only. It is not built in the first release. |
 | No external relay is assumed | There is no external SMTP relay in the first release's design centre, so every outgoing message, direct or forwarded, is sent by the mail.com account itself. The send caps are therefore account survival controls rather than convenience settings. |
 | The first release is one account | Multi-account support is in the design and the storage model is keyed by account from the first commit, but the first release is deliberately scoped to one account so that the end to end path is proven before the isolation is exercised. |
 
