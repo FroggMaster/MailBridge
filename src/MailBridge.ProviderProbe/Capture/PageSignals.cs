@@ -31,8 +31,18 @@ internal static class PageSignals
           if (urlMatch) { reasons.push('url:' + urlMatch[1]); }
           const bodyText = (document.body && document.body.innerText ? document.body.innerText : '').toLowerCase();
           const phrases = ['captcha', 'verification code', 'verify your identity', 'two-factor', 'two factor', 'authenticator', 'enter the code', 'security check', 'confirm your identity', 'one-time code'];
+          // A phrase on its own is not a challenge. A single page application keeps its dialog templates
+          // mounted, so the words "enter the code" stay in the rendered text long after the second factor
+          // has been completed. A phrase only counts when the page is also asking for something, that is,
+          // when a visible input wants a password, a code or a token.
+          const asksForSomething = Array.from(document.querySelectorAll('input')).some((input) => {
+            if (!isVisible(input)) { return false; }
+            const hint = ((input.getAttribute('name') || '') + ' ' + (input.getAttribute('id') || '') + ' ' + (input.getAttribute('placeholder') || '') + ' ' + (input.getAttribute('autocomplete') || '') + ' ' + (input.getAttribute('aria-label') || '')).toLowerCase();
+            const type = (input.getAttribute('type') || 'text').toLowerCase();
+            return type === 'password' || /(^|[^a-z])(code|otp|token|pin|mfa)([^a-z]|$)/.test(hint);
+          });
           for (const phrase of phrases) {
-            if (bodyText.includes(phrase)) { reasons.push('text:' + phrase); }
+            if (bodyText.includes(phrase) && asksForSomething) { reasons.push('text:' + phrase); }
           }
           for (const frame of document.querySelectorAll('iframe')) {
             if (!isVisible(frame)) { continue; }
@@ -146,10 +156,37 @@ internal static class PageSignals
     public static async Task<LoginState> GetLoginStateAsync(IPage page, string initialUrl, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+
+        // The evaluation has to survive a page that navigates or re-renders underneath it. A single page
+        // application replaces its execution context when it swaps views, and the evaluation then fails with
+        // "execution context was destroyed". Treating that as "not authenticated" made the probe wait out
+        // the whole window on a mailbox it was already looking at, so the evaluation is retried.
+        for (int attempt = 1; attempt <= 4; attempt++)
+        {
+            try
+            {
+                string[]? markers = await page.EvaluateAsync<string[]>(LoginStateScript, initialUrl).ConfigureAwait(false);
+                return InterpretLoginState(markers ?? [], initialUrl, page);
+            }
+            catch (PlaywrightException)
+            {
+                if (attempt == 4) { break; }
+                await Task.Delay(250, cancellationToken).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                if (attempt == 4) { break; }
+                await Task.Delay(250, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        return new LoginState(false, false, SafeUrl(page), []);
+    }
+
+    private static LoginState InterpretLoginState(string[] list, string initialUrl, IPage page)
+    {
         try
         {
-            string[]? markers = await page.EvaluateAsync<string[]>(LoginStateScript, initialUrl).ConfigureAwait(false);
-            string[] list = markers ?? [];
             bool passwordVisible = list.Contains("password-visible", StringComparer.Ordinal);
             bool urlChanged = list.Contains("url-changed", StringComparer.Ordinal);
             bool originChanged = list.Contains("origin-changed", StringComparer.Ordinal);
