@@ -1,0 +1,447 @@
+using System.Globalization;
+using MailBridge.Core.Abstractions;
+using MailBridge.Core.Domain;
+using MailBridge.Core.Logging;
+using MailBridge.Core.Mime;
+
+namespace MailBridge.Sync;
+
+/// <summary>What a synchronisation pass covers.</summary>
+/// <param name="Since">The oldest message to consider. Null means everything.</param>
+/// <param name="IncludeAllFolders">Whether every folder is covered, or only the ones the caller names.</param>
+/// <param name="FolderProviderIds">The folders to cover when <paramref name="IncludeAllFolders"/> is false.</param>
+/// <param name="MaxMessagesPerFolder">How many new messages one pass stores per folder before it pauses.</param>
+/// <param name="FetchBodies">Whether the body is fetched and stored.</param>
+/// <param name="FetchAttachments">Whether the attachments are fetched and stored.</param>
+public sealed record SyncScope(
+    DateTimeOffset? Since = null,
+    bool IncludeAllFolders = true,
+    IReadOnlyList<string>? FolderProviderIds = null,
+    int MaxMessagesPerFolder = 500,
+    bool FetchBodies = true,
+    bool FetchAttachments = true);
+
+/// <summary>What a synchronisation pass achieved.</summary>
+/// <param name="FoldersSeen">The folders the provider reported.</param>
+/// <param name="MessagesStored">The messages that were stored for the first time.</param>
+/// <param name="MessagesUpdated">The messages whose state changed.</param>
+/// <param name="AttachmentsStored">The attachments that were stored.</param>
+/// <param name="Completed">Whether the pass finished without being cut short by a failure.</param>
+/// <param name="StopReason">Why the pass stopped, when it did not complete.</param>
+/// <param name="Paused">Whether the pass stopped because it reached its message allowance and will continue next time.</param>
+public sealed record SyncResult(
+    int FoldersSeen,
+    int MessagesStored,
+    int MessagesUpdated,
+    int AttachmentsStored,
+    bool Completed,
+    string? StopReason,
+    bool Paused = false);
+
+/// <summary>
+/// Pulls the mailbox from the provider and writes it into the local archive.
+/// </summary>
+/// <remarks>
+/// The provider serves a body as HTML and the headers as structured data, so a stored message is always
+/// reconstructed. The reconstruction is built by <see cref="MimeBuilder"/> and the IMAP envelope and body
+/// structure are computed once, when the message is stored, and kept on the message row.
+/// <para>
+/// Reading a body through the provider's body endpoint does not mark the message read, because the read
+/// state is a separate call that the provider's own application makes when a person opens a message. The
+/// engine therefore never triggers that call, and a backfill leaves the mailbox's read state alone.
+/// </para>
+/// <para>
+/// A message is stored only after its headers, body and attachments were all fetched. When a fetch fails
+/// (the request budget refused it, the provider was briefly unavailable, the session ended) the pass stops
+/// with a reason instead of storing a partial message, so the next pass retries the same message and no
+/// empty or incomplete message is ever left behind as complete.
+/// </para>
+/// </remarks>
+public sealed class SyncEngine
+{
+    private const int PageSize = 50;
+    private const int MaximumPagesPerFolder = 60;
+
+    private readonly IMailStore _store;
+    private readonly IBlobStore _blobs;
+    private readonly IProviderTransport _transport;
+
+    /// <summary>Creates the engine.</summary>
+    public SyncEngine(IMailStore store, IBlobStore blobs, IProviderTransport transport)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+        ArgumentNullException.ThrowIfNull(blobs);
+        ArgumentNullException.ThrowIfNull(transport);
+        _store = store;
+        _blobs = blobs;
+        _transport = transport;
+    }
+
+    /// <summary>Runs one synchronisation pass for an account.</summary>
+    /// <param name="accountId">The account to synchronise.</param>
+    /// <param name="scope">What the pass covers.</param>
+    /// <param name="cancellationToken">Cancellation.</param>
+    /// <returns>What the pass achieved.</returns>
+    public async Task<SyncResult> RunAsync(Guid accountId, SyncScope scope, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        IReadOnlyList<ProviderFolder> providerFolders;
+        try
+        {
+            providerFolders = await _transport.ListFoldersAsync(accountId, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            MailBridgeLog.Error("Sync", "The folder list could not be read from the provider: " + ex.Message);
+            return new SyncResult(0, 0, 0, 0, false, "the folder list could not be read: " + ex.Message);
+        }
+
+        List<Folder> folders = [];
+        foreach (ProviderFolder providerFolder in providerFolders)
+        {
+            Folder? existing = await _store.FindFolderByProviderIdAsync(accountId, providerFolder.ProviderFolderId, cancellationToken).ConfigureAwait(false);
+            Folder folder = existing ?? new Folder(
+                Guid.NewGuid(),
+                accountId,
+                providerFolder.ProviderFolderId,
+                providerFolder.Name,
+                providerFolder.FullName,
+                providerFolder.Type,
+                providerFolder.Flags,
+                providerFolder.SystemFolder,
+                providerFolder.Pop3Include,
+                providerFolder.Virtual,
+                null,
+                1,
+                1);
+            folder = folder with
+            {
+                Name = providerFolder.Name,
+                FullName = providerFolder.FullName,
+                Type = providerFolder.Type,
+                Flags = providerFolder.Flags,
+                SystemFolder = providerFolder.SystemFolder,
+                Pop3Include = providerFolder.Pop3Include,
+                Virtual = providerFolder.Virtual,
+            };
+            folders.Add(await _store.UpsertFolderAsync(folder, cancellationToken).ConfigureAwait(false));
+        }
+
+        int stored = 0;
+        int updated = 0;
+        int attachmentsStored = 0;
+        string? stopReason = null;
+        bool completed = true;
+        bool paused = false;
+
+        foreach (Folder folder in folders)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (!scope.IncludeAllFolders && scope.FolderProviderIds is { Count: > 0 } wanted
+                && !wanted.Contains(folder.ProviderFolderId, StringComparer.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (folder.Virtual)
+            {
+                continue;
+            }
+
+            FolderOutcome outcome = await SyncFolderAsync(accountId, folder, scope, cancellationToken).ConfigureAwait(false);
+            stored += outcome.Stored;
+            updated += outcome.Updated;
+            attachmentsStored += outcome.Attachments;
+
+            if (!outcome.Completed)
+            {
+                completed = false;
+                stopReason = outcome.StopReason;
+                break;
+            }
+
+            if (outcome.Paused)
+            {
+                paused = true;
+                break;
+            }
+        }
+
+        MailBridgeLog.Info(
+            "Sync",
+            "Synchronisation pass finished for account " + accountId.ToString("N") + ": " + stored.ToString(CultureInfo.InvariantCulture)
+            + " stored, " + updated.ToString(CultureInfo.InvariantCulture) + " updated, "
+            + attachmentsStored.ToString(CultureInfo.InvariantCulture) + " attachments, "
+            + (!completed ? "stopped: " + stopReason : paused ? "paused at its message allowance." : "completed."),
+            new Dictionary<string, object?> { ["accountId"] = accountId.ToString("N") });
+
+        return new SyncResult(folders.Count, stored, updated, attachmentsStored, completed, stopReason, paused);
+    }
+
+    private async Task<FolderOutcome> SyncFolderAsync(
+        Guid accountId,
+        Folder folder,
+        SyncScope scope,
+        CancellationToken cancellationToken)
+    {
+        int stored = 0;
+        int updated = 0;
+        int attachments = 0;
+        string? continuation = null;
+        int pages = 0;
+
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            ProviderMessagePage page;
+            try
+            {
+                page = await _transport.ListMessagesAsync(accountId, folder.ProviderFolderId, continuation, PageSize, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                MailBridgeLog.Error("Sync", "The message list of folder " + folder.FullName + " could not be read: " + ex.Message);
+                return new FolderOutcome(stored, updated, attachments, false, "the message list of " + folder.FullName + " could not be read: " + ex.Message);
+            }
+
+            if (page.Messages.Count == 0)
+            {
+                break;
+            }
+
+            bool reachedOlderThanWindow = false;
+
+            foreach (ProviderMessage providerMessage in page.Messages)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                if (scope.Since is { } since && providerMessage.InternalDateUtc < since)
+                {
+                    // The provider lists a folder newest first, so everything after this point is older than
+                    // the window as well. The rest of the page is still inspected in case the order wobbles.
+                    reachedOlderThanWindow = true;
+                    continue;
+                }
+
+                Message? existing = await _store.FindMessageAsync(folder.Id, providerMessage.ProviderMessageId, cancellationToken).ConfigureAwait(false);
+
+                if (existing is null || existing.Ingest is not (IngestState.Complete or IngestState.Failed))
+                {
+                    StoreOutcome storedOutcome = await StoreMessageAsync(accountId, folder, providerMessage, scope, cancellationToken).ConfigureAwait(false);
+                    if (storedOutcome.Failure is not null)
+                    {
+                        return new FolderOutcome(stored, updated, attachments, false, storedOutcome.Failure);
+                    }
+
+                    stored++;
+                    attachments += storedOutcome.Attachments;
+                    if (stored >= Math.Max(1, scope.MaxMessagesPerFolder))
+                    {
+                        // A paced pause: the next pass skips what is stored now and continues further down.
+                        MailBridgeLog.Info("Sync", "The pass stored its allowance of " + stored.ToString(CultureInfo.InvariantCulture) + " messages in " + folder.FullName + " and paused.");
+                        return new FolderOutcome(stored, updated, attachments, true, null, true);
+                    }
+
+                    continue;
+                }
+
+                if (existing.IsRead != providerMessage.IsRead && existing.PendingRead is null)
+                {
+                    await _store.UpdateMessageAsync(existing with { IsRead = providerMessage.IsRead, LastSeenUtc = DateTimeOffset.UtcNow }, cancellationToken).ConfigureAwait(false);
+                    updated++;
+                }
+                else if (existing.IsFlagged != providerMessage.IsFlagged && existing.PendingFlagged is null)
+                {
+                    await _store.UpdateMessageAsync(existing with { IsFlagged = providerMessage.IsFlagged, LastSeenUtc = DateTimeOffset.UtcNow }, cancellationToken).ConfigureAwait(false);
+                    updated++;
+                }
+            }
+
+            pages++;
+            if (reachedOlderThanWindow || string.IsNullOrEmpty(page.ContinuationToken) || pages >= MaximumPagesPerFolder)
+            {
+                break;
+            }
+
+            continuation = page.ContinuationToken;
+        }
+
+        return new FolderOutcome(stored, updated, attachments, true, null);
+    }
+
+    private async Task<StoreOutcome> StoreMessageAsync(
+        Guid accountId,
+        Folder folder,
+        ProviderMessage providerMessage,
+        SyncScope scope,
+        CancellationToken cancellationToken)
+    {
+        ProviderMessage detail = providerMessage;
+        if (scope.FetchBodies)
+        {
+            try
+            {
+                detail = await _transport.GetMessageAsync(accountId, folder.ProviderFolderId, providerMessage.ProviderMessageId, cancellationToken).ConfigureAwait(false)
+                    ?? providerMessage;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                MailBridgeLog.Warn("Sync", "The headers of message " + providerMessage.ProviderMessageId + " could not be read: " + ex.Message);
+                return new StoreOutcome(0, "the headers of message " + providerMessage.ProviderMessageId + " could not be read: " + ex.Message);
+            }
+        }
+
+        byte[]? html = null;
+        byte[]? plain = null;
+
+        if (scope.FetchBodies)
+        {
+            ProviderBody? body;
+            try
+            {
+                body = await _transport.GetBodyAsync(accountId, detail.ProviderMessageId, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                MailBridgeLog.Warn("Sync", "The body of message " + detail.ProviderMessageId + " could not be read: " + ex.Message);
+                return new StoreOutcome(0, "the body of message " + detail.ProviderMessageId + " could not be read: " + ex.Message);
+            }
+
+            if (body is null)
+            {
+                return new StoreOutcome(0, "the provider returned no body for message " + detail.ProviderMessageId);
+            }
+
+            html = System.Text.Encoding.UTF8.GetBytes(body.Html ?? string.Empty);
+            plain = body.PlainText is null ? null : System.Text.Encoding.UTF8.GetBytes(body.PlainText);
+        }
+
+        List<MimeAttachment> mimeAttachments = [];
+        List<string> providerAttachmentIds = [];
+
+        if (scope.FetchAttachments)
+        {
+            foreach (ProviderAttachment attachment in detail.Attachments)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                ProviderAttachmentData? data;
+                try
+                {
+                    data = await _transport.GetAttachmentAsync(accountId, detail.ProviderMessageId, attachment.ProviderAttachmentId, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    MailBridgeLog.Warn("Sync", "The attachment " + attachment.ProviderAttachmentId + " of message " + detail.ProviderMessageId + " could not be read: " + ex.Message);
+                    return new StoreOutcome(0, "an attachment of message " + detail.ProviderMessageId + " could not be read: " + ex.Message);
+                }
+
+                if (data is null)
+                {
+                    return new StoreOutcome(0, "the provider returned no data for an attachment of message " + detail.ProviderMessageId);
+                }
+
+                mimeAttachments.Add(new MimeAttachment(
+                    data.FileName,
+                    data.ContentType,
+                    data.Content,
+                    attachment.ContentId,
+                    attachment.IsInline));
+                providerAttachmentIds.Add(attachment.ProviderAttachmentId);
+            }
+        }
+
+        byte[] mime = MimeBuilder.Build(new MimeBuilderInput(
+            detail.MessageIdHeader,
+            detail.From,
+            detail.To,
+            detail.Cc,
+            detail.Bcc,
+            detail.ReplyTo,
+            detail.Subject,
+            detail.DateUtc,
+            html ?? System.Text.Encoding.UTF8.GetBytes(string.Empty),
+            plain,
+            mimeAttachments,
+            "mailcom",
+            detail.ProviderMessageId,
+            DateTimeOffset.UtcNow));
+
+        string hash = await _blobs.WriteAsync(accountId, mime, cancellationToken).ConfigureAwait(false);
+
+        string envelope = ImapStructure.BuildEnvelope(
+            detail.DateUtc.ToUniversalTime().ToString("ddd, dd MMM yyyy HH:mm:ss +0000", CultureInfo.InvariantCulture),
+            detail.Subject,
+            detail.From,
+            detail.To,
+            detail.Cc,
+            detail.Bcc,
+            detail.ReplyTo,
+            detail.MessageIdHeader);
+        string bodyStructure = ImapStructure.BuildBodyStructure(mime);
+
+        Message message = new(
+            Guid.NewGuid(),
+            accountId,
+            folder.Id,
+            detail.ProviderMessageId,
+            0,
+            detail.Subject,
+            detail.From,
+            detail.To,
+            detail.Cc,
+            detail.Bcc,
+            detail.ReplyTo,
+            detail.MessageIdHeader,
+            detail.DateUtc,
+            detail.InternalDateUtc,
+            mime.LongLength,
+            detail.IsRead,
+            detail.IsFlagged,
+            null,
+            null,
+            IngestState.Complete,
+            MessageFidelity.Reconstructed,
+            hash,
+            envelope,
+            bodyStructure,
+            false,
+            DateTimeOffset.UtcNow,
+            DateTimeOffset.UtcNow);
+
+        message = await _store.UpsertMessageAsync(message, cancellationToken).ConfigureAwait(false);
+
+        string[] attachmentHashes = new string[mimeAttachments.Count];
+        for (int index = 0; index < mimeAttachments.Count; index++)
+        {
+            attachmentHashes[index] = await _blobs.WriteAsync(accountId, mimeAttachments[index].Content, cancellationToken).ConfigureAwait(false);
+        }
+
+        for (int index = 0; index < mimeAttachments.Count; index++)
+        {
+            MimeAttachment attachment = mimeAttachments[index];
+            await _store.UpsertAttachmentAsync(
+                new Attachment(
+                    Guid.NewGuid(),
+                    message.Id,
+                    providerAttachmentIds[index],
+                    attachment.FileName,
+                    attachment.ContentType,
+                    attachment.Content.LongLength,
+                    attachment.ContentId ?? string.Empty,
+                    attachment.IsInline,
+                    attachmentHashes[index]),
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        return new StoreOutcome(mimeAttachments.Count, null);
+    }
+
+    private readonly record struct FolderOutcome(int Stored, int Updated, int Attachments, bool Completed, string? StopReason, bool Paused = false);
+
+    private readonly record struct StoreOutcome(int Attachments, string? Failure);
+}

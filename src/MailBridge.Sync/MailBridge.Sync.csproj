@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>MailBridge.Sync</RootNamespace>
+    <AssemblyName>MailBridge.Sync</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\MailBridge.Core\MailBridge.Core.csproj" />
+  </ItemGroup>
+
+</Project>
