@@ -1,12 +1,12 @@
 # MailBridge
 
-MailBridge is a self-hosted, cross-platform webmail bridge. It connects to
-webmail providers through headless browser automation, keeps a local archive of
-the mailbox, and republishes that archive through embedded IMAP, POP3 and SMTP
-servers so ordinary email clients continue to work. It also provides automatic
-forwarding and mailbox migration to other providers.
+MailBridge is a self-hosted, cross-platform webmail bridge. It reads mail from a
+webmail provider through the provider's own API, keeps a local archive of the
+mailbox, and republishes that archive through embedded IMAP and SMTP servers so
+ordinary email clients such as Thunderbird work with an account that has no
+official protocol access.
 
-The first supported provider is Mail.com. The architecture is provider
+The first supported provider is mail.com. The architecture is provider
 agnostic: a second provider is added by implementing one adapter, without
 changing the storage layer, the synchronization engine or the protocol servers.
 
@@ -22,81 +22,154 @@ The full posture is in
 
 ## Current status
 
-**Milestone 1: Research and Feasibility is complete, with the live capture
-gate outstanding. Application code has not started except for the provider
-probe tool.**
+**Milestone 2: a working vertical slice for a mail.com free-tier account.**
+The pieces below are implemented and pass their self checks; the end to end
+integration test drives the real store, the real embedded servers and MailKit
+clients. A live run against the maintainer's account needs the operator to
+complete the second factor once (see Quick start), so it has not been
+reproduced unattended.
 
 | Area | Status |
 | --- | --- |
-| Dependency evaluation | Complete, see [docs/research/dependency-evaluation.md](docs/research/dependency-evaluation.md) |
-| Mail.com investigation | Complete, see [docs/research/mailcom.md](docs/research/mailcom.md) |
-| Browser detection research | Complete, see [docs/research/browser-detection.md](docs/research/browser-detection.md) |
-| Provider probe harness | Complete, see [docs/research/probe-harness.md](docs/research/probe-harness.md) |
-| Architecture and roadmap | Complete for milestone 1, see [docs/architecture/](docs/architecture/) |
-| Application code | Not started, except the probe tool (`src/MailBridge.ProviderProbe`) |
+| Core domain, storage contracts, MIME reconstruction, IMAP envelope/body structure | Implemented |
+| SQLite metadata store + content-addressed blob store with schema migrations | Implemented, 54-assertion self check |
+| Synchronisation engine (date-limited window, paced by the request budget) | Implemented |
+| mail.com web transport (HTTP JSON, bearer tokens) + request budget | Implemented, 16-assertion self check |
+| Browser layer (persistent per-account profile, login detection, token observation) | Implemented; interactive sign-in needs a headed browser |
+| Embedded IMAP4rev1 server | Implemented, verified with MailKit in the end to end test; Thunderbird not yet tested |
+| Embedded SMTP submission server (queue, sender check, size limit) | Implemented, verified with MailKit in the end to end test |
+| Service host: workers, status page and management API | Implemented |
+| Command line tool: account, password, login, sync, status, version | Implemented |
+| POP3 server | Not implemented (deferred) |
+| Forwarding rules, migration to another provider, full backfill workflow | Not implemented |
+| Read/flag changes made in a mail client pushed to the provider | Not implemented (recorded locally as pending) |
 
-Milestone 1 deliberately produced no shipping features. The specification for
-this project is unusually long, and several of its assumptions were testable
-claims about a provider. Those claims were checked before any of the
-downstream work was committed to, because a wrong assumption there would
-invalidate the storage design, the protocol servers and the forwarding model
-at once. The live capture against the maintainer's own account is the
-remaining gate before milestone 2 closes.
+The detailed list of what this build does not do is in
+[docs/known-limitations.md](docs/known-limitations.md) (section 10).
 
 ## Requirements
 
 - .NET SDK 10.0.401 or later in the 10.0.4xx feature band (pinned in
   `global.json`).
-- Chromium for the browser automation layer. The Playwright CLI installs it:
-  `dotnet run --project src/MailBridge.ProviderProbe -- playwright install chromium`.
-- Windows x64 or Linux x64 for deployment. ARM64 is not an initial target.
-
-## Layout
-
-```text
-MailBridge/
-  MailBridge.sln
-  src/                  Application projects (see docs/architecture/overview.md)
-    MailBridge.ProviderProbe/  Live provider observation tool (milestone 1 and 2)
-  tests/                Unit, integration and provider test projects
-  deployment/           Windows service and Linux systemd packaging
-  docs/                 Architecture, research, decisions and operations
-  scripts/              Developer helper scripts
-  Directory.Build.props Shared build settings
-  Directory.Packages.props Central package versions
-  global.json           SDK pin
-```
+- Chromium for the browser layer, installed once with the Playwright script
+  that ships with the probe tool (see Quick start).
+- Windows x64 or Linux x64. ARM64 is not an initial target.
 
 ## Building
 
 ```powershell
 dotnet restore
 dotnet build -c Release
-dotnet test
+```
+
+## Quick start
+
+The default data directory is `%LOCALAPPDATA%\MailBridge` on Windows and
+`$XDG_DATA_HOME/mailbridge` (or `~/.local/share/mailbridge`) on Linux. Every
+command below accepts `--data-dir <dir>` to use another directory; the
+environment variable `MAILBRIDGE_DATA_DIR` sets it too. Use the same data
+directory for the CLI and the service.
+
+```powershell
+# 1. Install Chromium for Playwright, once.
+pwsh -NoProfile -ExecutionPolicy Bypass -File src\MailBridge.ProviderProbe\bin\Release\net10.0\playwright.ps1 install chromium
+
+# 2. Add the account and set the local protocol password (the one Thunderbird will use).
+$cli = "src\MailBridge.Cli\bin\Release\net10.0\mailbridge-cli.exe"
+& $cli account add you@example.com --name "You"
+$env:MAILBRIDGE_LOCAL_PASSWORD = "choose-a-local-password"
+& $cli password set you@example.com
+Remove-Item Env:\MAILBRIDGE_LOCAL_PASSWORD
+
+# 3. Sign in once in a visible browser. The operator completes the second factor in the window.
+#    MAILBRIDGE_PROBE_PASSWORD is optional; when set, the password field is filled automatically.
+$env:MAILBRIDGE_PROBE_PASSWORD = "the-mailcom-password"
+& $cli login you@example.com
+Remove-Item Env:\MAILBRIDGE_PROBE_PASSWORD
+
+# 4. Optional: a bounded foreground sync before starting the service.
+& $cli sync you@example.com --days 7 --max 10
+
+# 5. Run the service. Dashboard: http://127.0.0.1:8080  API: http://127.0.0.1:8080/api/v1/status
+dotnet run --project src\MailBridge.Service -c Release
+```
+
+On Linux use `src/MailBridge.Cli/bin/Release/net10.0/mailbridge-cli` and
+`src/MailBridge.Service/bin/Release/net10.0/mailbridge` in the same way.
+
+### Connecting Thunderbird
+
+| Setting | Value |
+| --- | --- |
+| Incoming | IMAP, `127.0.0.1`, port `993`, SSL/TLS (implicit), normal password |
+| Outgoing | SMTP, `127.0.0.1`, port `587`, STARTTLS, normal password |
+| Username | the full mail.com address |
+| Password | the local protocol password set with `password set` |
+
+The listeners use a generated self-signed certificate, so the client asks once
+to accept the certificate exception.
+
+### What the service exposes
+
+- `http://127.0.0.1:8080/` is a small status page (accounts, listener state,
+  stored message count, last sync, last error).
+- `http://127.0.0.1:8080/api/v1/...` is the management API: status, accounts
+  (add, remove, enable, disable, password), folders, stored messages, queue and
+  a manual sync trigger. It binds to loopback and has no authentication in this
+  build; do not expose the port.
+- `appsettings.json` next to the service binary configures ports, the sync
+  interval, the initial window in days and the request budget. See
+  `src/MailBridge.Service/appsettings.json` for the defaults.
+
+### Tests and self checks
+
+Everything runs without credentials or external network access:
+
+```powershell
+dotnet build MailBridge.sln -c Release --nologo
+src\MailBridge.Storage\bin\Release\net10.0\MailBridge.Storage.exe selftest
+src\MailBridge.Protocols\bin\Release\net10.0\MailBridge.Protocols.exe selftest
+src\MailBridge.Providers.MailCom\bin\Release\net10.0\MailBridge.Providers.MailCom.exe selftest
+src\MailBridge.ProviderProbe\bin\Release\net10.0\probe.exe selftest --out "$env:TEMP\probe-selftest"
+dotnet run --project tests\MailBridge.EndToEnd -c Release --no-build
+```
+
+The end to end test starts the real SQLite store, the real blob store, the
+real embedded IMAP and SMTP servers on free loopback ports and drives them with
+MailKit: authentication, folder listing, message fetch byte-for-byte through
+the blob store, envelope and body structure parsing, search, flag updates,
+sender enforcement on SMTP and the outgoing queue.
+
+## Layout
+
+```text
+MailBridge/
+  MailBridge.sln
+  src/
+    MailBridge.Core/             Domain, contracts, MIME reconstruction, IMAP structure, logging, options
+    MailBridge.Storage/          SQLite metadata store, blob store, migrations, self check
+    MailBridge.Application/      Account services and runtime state tracker
+    MailBridge.Sync/             Synchronisation engine
+    MailBridge.Browser/          Playwright browser layer: profiles, login detection, token observation
+    MailBridge.Providers.MailCom/ mail.com HTTP transport, request budget, transport factory, self check
+    MailBridge.Protocols/        Embedded IMAP4rev1 and SMTP submission servers, self check
+    MailBridge.Service/          Host: workers, status page, management API, appsettings.json
+    MailBridge.Cli/              Command line tool
+    MailBridge.ProviderProbe/    Live provider observation tool (milestone 1 and 2)
+  tests/
+    MailBridge.EndToEnd/         Integration test: real store + real servers + MailKit clients
+  docs/                          Architecture, research, decisions, known limitations
+  Directory.Build.props          Shared build settings
+  Directory.Packages.props       Central package versions
+  global.json                    SDK pin
 ```
 
 ## Documentation
 
-Start at [docs/README.md](docs/README.md).
-
-## The provider probe
-
-`src/MailBridge.ProviderProbe` is a standalone tool that drives Chromium
-against a webmail provider and records what it actually does, so that the
-provider adapter is written against observed behaviour rather than guesses.
-It has a self test that runs against a local fake webmail and needs no
-account:
-
-```powershell
-dotnet run --project src/MailBridge.ProviderProbe -- selftest --out "$env:TEMP\probe-selftest"
-```
-
-The live capture procedure against a real account is documented in
+Start at [docs/README.md](docs/README.md). The provider probe procedure is in
 [docs/research/probe-harness.md](docs/research/probe-harness.md).
 
 ## Licence
 
-To be decided. See the project specification: no licence has been chosen yet,
-and no third party source code has been vendored into the repository. The
-only third party dependency so far is `Microsoft.Playwright`, used by the
-provider probe tool.
+To be decided. No third party source code has been vendored into the
+repository.
