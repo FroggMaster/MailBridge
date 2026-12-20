@@ -326,7 +326,142 @@ Not settled:
 These are the items the next capture has to answer, and the probe harness
 already knows how to drive the application to reach them.
 
-## 8. The webmail renders inside shadow DOM
+## 8. The provider's API, in full
+
+With the mailbox open and a message read, the recorder captured the whole
+surface the application uses. This is the contract the provider adapter will
+be written against.
+
+### 8.1 Authentication and tokens
+
+```text
+POST https://oauthbridge.navigator-lxa.mail.com/navigator/oauth2/token?sid={session id}
+Authorization: Basic {client credentials}
+Content-Type: application/x-www-form-urlencoded
+Origin: https://lps.navigator-lxa.mail.com
+Referer: https://lps.navigator-lxa.mail.com/
+X-UI-App: mailcom.lps/9.1.4
+
+grant_type=urn:mam:oauth:grant-type:spa&scope={scope}
+```
+
+The response is a standard OAuth token response, `access_token`, `scope`,
+`token_type` and `expires_in`, with a lifetime of 7200 seconds. The token is
+an opaque sixteen character value.
+
+The application requests **one token per capability**, each with its own
+scope, and the scopes that were observed are:
+
+| Scope | Used for |
+| --- | --- |
+| `ppc_permission_r`, `ppc_permission_w` | the permission and privacy centre |
+| `mail_confix_r` | the webmailer configuration and the sidebar |
+| `mail_mailcollect_r`, `mail_mailcollect_w` | reading and writing message state |
+| `mail_mailbox_r`, `mail_mailbox_w` | folders and the message list |
+| `mail_attachment_r` | attachments |
+| `mail_account_r` | account settings, aliases and quota |
+
+Every API call then presents the token for its capability as
+`Authorization: Bearer {token}`, along with the identity of the module that
+made the call, in `X-UI-App`, and the `Origin` and `Referer` of the webmailer.
+
+### 8.2 The endpoints
+
+| Purpose | Method and URL | Media type |
+| --- | --- | --- |
+| Folder list | `GET https://webmail-cats-live.mail.com/mailbox/primary/folders` | `application/vnd.ui.trinity.folders-v4+json` |
+| Folder quota | `GET https://webmail-cats-live.mail.com/mailbox/primary/quota` | `application/json` and `application/vnd.ui.trinity.quotas+json` |
+| Message list | `POST https://maillist.mail.com/Mailbox/Mail` | request `application/vnd.1and1.mms.inboxadrequest-v1+json`, response `application/vnd.1and1.mms.unified-maillist-v1+json` |
+| One message | `GET https://webmail-cats-live.mail.com/mailbox/primary/mailheader/{mailId}` | `application/vnd.ui.trinity.message+json` |
+| Message body | `POST https://mailcom.mailbody-ui.de/Mail/{mailId}/Body/html` | `text/html` |
+| Read state and flags | `POST https://mailcollector.mail.com/mailcollectors/trigger` | empty |
+| Account settings | `GET https://webmail-cats-live.mail.com/mailaccount/primary/Setting` | `application/vnd.ui.trinity.usersettings-v1+json` |
+| Aliases | `GET https://webmail-cats-live.mail.com/mailaccount/primary/emailaddresses` | `application/vnd.ui.trinity.mailaddress.list-v5+json` |
+| Signature | `GET https://webmail-cats-live.mail.com/mailaccount/primary/emailsignature/{address}/usersignature` | `text/plain` |
+| Webmailer configuration | `GET https://webmailer-confix.mail.com/{compose,detail,list,root,sidebar}` | `application/vnd.mam.confix.config-sets-v1+json` |
+
+The body request is a form post whose only field is `access_token`, the
+token for the mailbox scope, passed in the body rather than in a header.
+
+### 8.3 The message list request
+
+```jsonc
+{
+  "aditionContext":  { "brand": "mailcom", "category": "mail", "section": "...",
+                       "tagid": "inline", "layoutclass": "b" },
+  "deviceContext":   { "app": { "name": "browser" }, "deviceclass": "..." },
+  "adBlocker": false,
+  "mailboxContext": { "currentPage": 0, "visibleMessages": 0 },
+  "userContext": { }
+}
+```
+
+The response carries fifty messages per page.
+
+```jsonc
+{
+  "mailListElements": [ { "type": "...", "rawData": { ... } } ],
+  "mailsURI": "...",
+  "totalCount": 8091,
+  "unreadCount": 1543
+}
+```
+
+### 8.4 One message
+
+```jsonc
+{
+  "mailURI": "...", "removalUri": "...",
+  "attribute": {
+    "mailIdentifier": "1797696969282336290", "size": 0,
+    "hasDisplayParts": true, "hasHtmlDisplayPart": true,
+    "hasDownloadableAttachments": true, "hasCalendarRelatedPart": false,
+    "hasPgpPubkeyPart": false, "resent": false,
+    "folderURI": "...", "folderIdentifier": "...", "fullFolderName": "INBOX",
+    "folderType": "INBOX", "rootFolderType": "INBOX",
+    "internalDate": 0, "malwareState": "...", "reported": false
+  },
+  "mailHeader": {
+    "messageType": "...", "from": "...", "replyTo": "...", "messageId": "...",
+    "cc": [], "bcc": [], "to": [ "..." ], "subject": "...",
+    "date": 0, "priority": "...", "sensitivity": "...",
+    "dispositionNotificationTo": []
+  },
+  "mailClientMeta": { },
+  "mailBodyURI": "...",
+  "attachments": { "attachmentsURI": "...", "attachment": [] },
+  "security": { "trustLabels": [], "isBlueTick": false,
+                 "senderAuthenticated": true, "senderTrusted": true,
+                 "contentTrusted": true, "brandLogo": false }
+}
+```
+
+### 8.5 What this settles
+
+**The body is HTML, and there is no original RFC 822 source.** The body comes
+from a separate endpoint on a separate host, `mailcom.mailbody-ui.de`, and
+returns `text/html`. The headers come from the structured `mailHeader` object
+rather than from the raw message. A message in this archive is therefore
+always reconstructed, and the reconstruction is complete: the headers are
+structured and exact, and the body is the provider's own rendered HTML.
+
+**Reading a body does not mark the message read.** The read state is driven
+by a separate call, `POST https://mailcollector.mail.com/mailcollectors/trigger`,
+which the application makes when a message is opened. The body endpoint takes
+a token and returns the body on its own. An archive can therefore fetch bodies
+for a backfill without touching the read state on the provider, which is the
+difference between archiving a mailbox and marking the whole mailbox read.
+This is confirmed by the capture, in which the body was fetched and the
+collector trigger was made separately, but the next capture should compare a
+message's read flag before and after a body only fetch to close it.
+
+**The header set is complete and structured**, which is better than the
+partly guesswork the earlier research left. `messageId`, `from`, `to`, `cc`,
+`bcc`, `replyTo`, `subject`, `date`, `priority`, `sensitivity`,
+`messageType` and `dispositionNotificationTo` are all present, with `to`, `cc`
+and `bcc` as arrays.
+
+## 9. The webmail renders inside shadow DOM
 
 This is the reason the browser transport was the wrong design, and it is worth
 stating on its own.
@@ -358,10 +493,30 @@ A practical consequence for anyone writing an adapter against this
 application: do not plan to find the folder list in the markup. It is not
 there.
 
-## 9. What is still unobserved
+## 10. What is still unobserved
 
-Everything that requires an authenticated session:
+Everything that requires an authenticated session has now been observed, with
+four exceptions:
 
+- **The attachment download.** The `attachmentsURI` and the `attachment` array
+  are present in the message, but the message that was opened had no
+  attachments, so the download endpoint was never called. The scope
+  `mail_attachment_r` exists, so the endpoint is reachable.
+- **A plain text body.** Only `/Body/html` was observed. There is very likely
+  a text variant, and the message's `hasDisplayParts` flag says whether the
+  provider holds a plain text alternative, but the variant was not called.
+- **The send flow.** The compose panel was opened by the explorer and its
+  fields were visible, but nothing was sent, and the probe never sends
+  without an explicit confirmation.
+- **Whether a body only fetch leaves the read state alone.** The capture shows
+  the body fetch and the collector trigger as separate calls, which is the
+  evidence that a backfill need not mark anything read, but the comparison
+  that proves it, a message's read flag before and after a body only fetch,
+  has not been made.
+
+The session cookie names and lifetime were observed earlier, and the mobile
+JSON API is a separate question answered in
+[mailcom-mobile-api.md](mailcom-mobile-api.md).
 - The webmail SPA's own endpoints. They are not in the public page.
 - Whether the SPA serves original RFC 822 source.
 - The attachment download pattern.

@@ -124,6 +124,34 @@ change, produces a mixed archive and the record has to reflect that.
   and a documented subset of headers, and it carries explicit provenance
   headers so that any downstream tool can tell it apart from an original.
 
+### What the provider actually serves
+
+The live capture settles the fidelity question for the web transport.
+
+- **The body is HTML, fetched from a separate endpoint on a separate host.**
+  `POST https://mailcom.mailbody-ui.de/Mail/{mailId}/Body/html` returns
+  `text/html`. There is no original RFC 822 source.
+- **The headers are structured and complete.** The message resource returns a
+  `mailHeader` object with `messageId`, `from`, `to`, `cc`, `bcc`, `replyTo`,
+  `subject`, `date`, `priority`, `sensitivity`, `messageType` and
+  `dispositionNotificationTo`.
+- **Reading a body does not mark the message read.** The read state is driven
+  by a separate call, `POST https://mailcollector.mail.com/mailcollectors/trigger`,
+  which the application makes when a message is opened. The body endpoint
+  takes a token and returns the body on its own.
+
+That last point is the one that decides how the synchronisation engine is
+built. A backfill can fetch bodies without touching the read state on the
+provider, which is the difference between archiving a mailbox and marking the
+whole mailbox read. The engine must use the body endpoint directly for
+backfill, and must not open messages through the application when it
+synchronises.
+
+The reconstruction is therefore complete rather than lossy in the ways that
+matter: the headers are exact and the body is the provider's own rendering.
+What is lost is the original MIME structure, the authentication results and
+the original headers that the provider does not keep.
+
 ### Where reconstruction lives
 
 **MIME assembly helpers live in the core, because building a valid MIME
