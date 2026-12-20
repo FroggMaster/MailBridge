@@ -116,8 +116,6 @@ internal static class SelftestCommand
         SelftestState state,
         CancellationToken cancellationToken)
     {
-        IReadOnlySet<int> baselineProcesses = BrowserProcessInspector.FindProbeBrowserProcessIds();
-
         await using FakeWebmailServer server = FakeWebmailServer.Start();
         check(
             "server.fake-webmail-started",
@@ -125,9 +123,10 @@ internal static class SelftestCommand
             "Fake webmail listening on " + server.BaseUrl + " (loopback only, no credentials, no internet).");
 
         BrowserDriveResult? drive;
+        IReadOnlySet<int> launchedProcessIds = new HashSet<int>();
         try
         {
-            drive = await RunDriveAsync(server.BaseUrl, check, cancellationToken).ConfigureAwait(false);
+            drive = await RunDriveAsync(server.BaseUrl, check, cancellationToken, launchedProcessIds).ConfigureAwait(false);
         }
         catch (PlaywrightException ex)
         {
@@ -146,7 +145,7 @@ internal static class SelftestCommand
         }
 
         IReadOnlySet<int> remaining = await BrowserProcessInspector.WaitForProbeBrowserExitAsync(
-            baselineProcesses,
+            launchedProcessIds,
             TimeSpan.FromSeconds(5),
             CancellationToken.None).ConfigureAwait(false);
         check(
@@ -167,7 +166,8 @@ internal static class SelftestCommand
     private static async Task<BrowserDriveResult> RunDriveAsync(
         string baseUrl,
         Action<string, bool, string> check,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlySet<int> launchedProcessIds)
     {
         bool authenticated = false;
         bool authenticatedChallengeDetected = false;
@@ -187,8 +187,15 @@ internal static class SelftestCommand
 
         try
         {
+            // Snapshot the machine wide browser process list either side of the launch, so the orphan check
+            // below only judges the processes this run started. A browser started by another program on the
+            // same machine is not an orphan of this run.
+            IReadOnlySet<int> processesBeforeLaunch = BrowserProcessInspector.FindProbeBrowserProcessIds();
             browser = await playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions { Headless = true }).ConfigureAwait(false);
             browserVersion = browser.Version;
+            HashSet<int> launched = new(BrowserProcessInspector.FindProbeBrowserProcessIds());
+            launched.ExceptWith(processesBeforeLaunch);
+            launchedProcessIds = launched;
             check("browser.launched", true, "Chromium headless launched (version " + browserVersion + ").");
 
             context = await browser.NewContextAsync(new BrowserNewContextOptions { AcceptDownloads = true }).ConfigureAwait(false);

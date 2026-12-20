@@ -377,8 +377,17 @@ internal static class BrowserProcessInspector
 {
     private static readonly string[] _processNames = ["chrome", "chromium", "headless_shell", "chrome-headless-shell"];
 
-    public static IReadOnlySet<int> FindProbeBrowserProcessIds()
+    /// <summary>
+    /// Finds the Playwright installed Chromium processes on the machine.
+    ///
+    /// This is a machine wide list, so a caller that needs to know which browsers belong to one run has
+    /// to take a snapshot before and after launching its own browser and use the difference. A machine can
+    /// run more than one probe at a time, and a browser started by another program must not be reported
+    /// as an orphan of this run.
+    /// </summary>
+    public static IReadOnlySet<int> FindProbeBrowserProcessIds(int? rootProcessId = null)
     {
+        int root = rootProcessId ?? Environment.ProcessId;
         HashSet<int> ids = [];
         foreach (string name in _processNames)
         {
@@ -399,7 +408,8 @@ internal static class BrowserProcessInspector
                     string? path = process.MainModule?.FileName;
                     if (path is not null
                         && (path.Contains("ms-playwright", StringComparison.OrdinalIgnoreCase)
-                            || path.Contains("playwright", StringComparison.OrdinalIgnoreCase)))
+                            || path.Contains("playwright", StringComparison.OrdinalIgnoreCase))
+                        && IsDescendantOf(process.Id, root))
                     {
                         ids.Add(process.Id);
                     }
@@ -423,6 +433,132 @@ internal static class BrowserProcessInspector
         return ids;
     }
 
+    /// <summary>
+    /// Walks the parent chain of a process to find out whether it descends from the given root.
+    ///
+    /// Ancestry is the only reliable way to tell this run's browser from another program's. A machine can
+    /// run more than one probe at a time, and Chromium spawns renderer processes lazily, so a before and
+    /// after snapshot of the process list picks up the other browser's children as well.
+    /// </summary>
+    private static bool IsDescendantOf(int processId, int rootProcessId)
+    {
+        int currentId = processId;
+        for (int depth = 0; depth < 8; depth++)
+        {
+            if (currentId == rootProcessId)
+            {
+                return true;
+            }
+
+            if (!TryGetParentProcessId(currentId, out int parentId))
+            {
+                return false;
+            }
+
+            currentId = parentId;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Reads the parent process id of a process, without taking a dependency on a platform specific
+    /// management package.
+    /// </summary>
+    private static bool TryGetParentProcessId(int processId, out int parentProcessId)
+    {
+        parentProcessId = 0;
+        if (OperatingSystem.IsWindows())
+        {
+            try
+            {
+                using System.Diagnostics.Process process = System.Diagnostics.Process.GetProcessById(processId);
+                NativeProcessBasicInformation information = default;
+                int length = System.Runtime.InteropServices.Marshal.SizeOf<NativeProcessBasicInformation>();
+                int returned;
+                int status = NtQueryInformationProcess(
+                    process.Handle,
+                    0,
+                    ref information,
+                    length,
+                    out returned);
+                if (status == 0)
+                {
+                    long parent = information.InheritedFromUniqueProcessId.ToInt64();
+                    if (parent > 0)
+                    {
+                        parentProcessId = (int)parent;
+                        return true;
+                    }
+                }
+            }
+            catch (ArgumentException)
+            {
+            }
+            catch (InvalidOperationException)
+            {
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+            }
+
+            return false;
+        }
+
+        if (OperatingSystem.IsLinux())
+        {
+            try
+            {
+                string stat = File.ReadAllText("/proc/" + processId.ToString(System.Globalization.CultureInfo.InvariantCulture) + "/stat");
+                int close = stat.LastIndexOf(')');
+                if (close < 0)
+                {
+                    return false;
+                }
+
+                string[] fields = stat[(close + 1)..].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (fields.Length >= 2 && int.TryParse(fields[1], System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int linuxParent))
+                {
+                    parentProcessId = linuxParent;
+                    return true;
+                }
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+
+            return false;
+        }
+
+        return false;
+    }
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct NativeProcessBasicInformation
+    {
+        public IntPtr ExitStatus;
+
+        public IntPtr PebBaseAddress;
+
+        public IntPtr AffinityMask;
+
+        public IntPtr BasePriority;
+
+        public IntPtr UniqueProcessId;
+
+        public IntPtr InheritedFromUniqueProcessId;
+    }
+
+    [System.Runtime.InteropServices.DllImport("ntdll.dll", SetLastError = true)]
+    private static extern int NtQueryInformationProcess(
+        IntPtr processHandle,
+        int processInformationClass,
+        ref NativeProcessBasicInformation processInformation,
+        int processInformationLength,
+        out int returnLength);
     public static async Task<IReadOnlySet<int>> WaitForProbeBrowserExitAsync(
         IReadOnlySet<int> baselineIds,
         TimeSpan timeout,
