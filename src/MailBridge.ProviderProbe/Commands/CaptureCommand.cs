@@ -15,7 +15,8 @@ internal sealed record CaptureOptions(
     bool Headed,
     string? User,
     int WaitSeconds,
-    bool AllowSend);
+    bool AllowSend,
+    bool NoJavaScript);
 
 /// <summary>
 /// Implements <c>probe capture</c>: launches Chromium with a persistent profile, lets a human complete
@@ -247,6 +248,11 @@ internal static class CaptureCommand
             {
                 Headless = !options.Headed,
                 AcceptDownloads = true,
+
+                // Some providers serve a server rendered fallback only to browsers without JavaScript, so
+                // the fallback is never fetched with JavaScript enabled. Disabling it is the only way to
+                // observe that surface.
+                JavaScriptEnabled = !options.NoJavaScript,
             };
             if (!options.Headed)
             {

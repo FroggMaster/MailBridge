@@ -16,12 +16,13 @@ internal static class Program
     {
         "headed",
         "allow-send",
+        "no-javascript",
     };
 
     private static readonly Dictionary<string, string[]> _allowedOptions = new(StringComparer.OrdinalIgnoreCase)
     {
         ["selftest"] = ["out"],
-        ["capture"] = ["url", "profile-dir", "user", "wait-seconds", "out", "label", "headed", "allow-send"],
+        ["capture"] = ["url", "profile-dir", "user", "wait-seconds", "out", "label", "headed", "allow-send", "no-javascript"],
         ["inspect"] = ["har", "out"],
     };
 
@@ -106,7 +107,8 @@ internal static class Program
                         HasFlag(options, "headed"),
                         GetValue(options, "user"),
                         waitSeconds,
-                        HasFlag(options, "allow-send"));
+                        HasFlag(options, "allow-send"),
+                        HasFlag(options, "no-javascript"));
                     return await CaptureCommand.RunAsync(capture, cancellation.Token).ConfigureAwait(false);
                 }
 
@@ -204,7 +206,7 @@ internal static class Program
         writer.WriteLine();
         writer.WriteLine("Usage:");
         writer.WriteLine("  probe selftest [--out <dir>]");
-        writer.WriteLine("  probe capture --url <login-url> --profile-dir <dir> [--headed] [--user <email>] [--wait-seconds N] [--out <dir>] [--label <name>] [--allow-send]");
+        writer.WriteLine("  probe capture --url <login-url> --profile-dir <dir> [--headed] [--user <email>] [--wait-seconds N] [--out <dir>] [--label <name>] [--allow-send] [--no-javascript]");
         writer.WriteLine("  probe inspect --har <file.har> [--out <dir>]");
         writer.WriteLine();
         writer.WriteLine("selftest  Runs unit checks and drives Chromium headless against a local fake webmail server.");
@@ -213,6 +215,7 @@ internal static class Program
         writer.WriteLine("          traffic and explores the webmail UI generically. Use --headed for manual MFA/CAPTCHA.");
         writer.WriteLine("          The password is read only from the " + CaptureCommand.PasswordEnvironmentVariable + " environment variable.");
         writer.WriteLine("          --allow-send requires typing SEND at a prompt and the human sends the message manually.");
+        writer.WriteLine("          --no-javascript disables JavaScript, which makes the browser request the provider's no-script fallback.");
         writer.WriteLine("inspect   Rebuilds the endpoint inventory from an existing network.har without a browser.");
         writer.WriteLine();
         writer.WriteLine("Exit codes: 0 success, 1 failure, 2 login not completed, 64 usage error, 130 canceled.");

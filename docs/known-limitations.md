@@ -51,7 +51,7 @@ reason to prefer the protocol transport where it exists.
 | Limitation | Detail |
 | --- | --- |
 | The provider's web API is undocumented | The mail.com webmail endpoints are not published anywhere. They must be rediscovered by live capture, and they can change without notice. The adapter fails loudly and pauses the account rather than guessing when the shape changes. |
-| The old no-JavaScript surface is gone | `lightmailer.mail.com` no longer resolves. A `noscript` fallback path still exists on the navigator host and is being checked. |
+| The old no-JavaScript surface is gone | `lightmailer.mail.com` no longer resolves. The `<noscript>` fallback on `navigator-lxa.mail.com/login/lightmailer_fallback` is alive, but it is a browser support notice that links to the application stores and to mail.com's own IMAP documentation, not a webmail. It was verified directly with JavaScript disabled. There is therefore no server rendered surface to fall back on, and the browser transport has to drive the single page application. |
 | Session lifetime is the provider's decision | Sessions are terminated automatically "after some time", when the password changes, or when the operator terminates them in Manage Sessions. The bridge cannot extend them. |
 | A second factor stops automated login | A 2FA account needs the operator to enter the code in a headed browser. The bridge never stores the shared secret. |
 | A challenge on login is unknown | No CAPTCHA was found on any login surface, and the login pages' content security policies do not allow the known challenge vendors. Whether one can be injected after suspicious attempts is not known. |

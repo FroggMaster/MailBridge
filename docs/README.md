@@ -35,6 +35,7 @@ says so explicitly. Documents are labelled with their status:
 | [research/mailcom.md](research/mailcom.md) | Mail.com investigation: official protocol access and its Premium-only restriction, web application architecture, capability matrix, fidelity limits, terms of service boundaries, live observation checklist |
 | [research/browser-detection.md](research/browser-detection.md) | Browser engine options for .NET, what Patchright is and whether it is usable from C#, the recommended browser configuration, and the operational request budget |
 | [research/probe-harness.md](research/probe-harness.md) | The Playwright based probe used to observe a live provider session and record the real endpoints |
+| [research/mailcom-live-observations.md](research/mailcom-live-observations.md) | What was observed directly in a live browser: the login form, the hidden layer, the consent flow, and the verdict on the no-script fallback |
 
 ### Architecture
 
