@@ -1,0 +1,354 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using MailBridge.ProviderProbe.Model;
+using MailBridge.ProviderProbe.Security;
+using Microsoft.Playwright;
+
+namespace MailBridge.ProviderProbe.Capture;
+
+internal sealed record ChallengeDetection(bool Detected, IReadOnlyList<string> Reasons);
+
+internal sealed record LoginState(bool LoggedIn, bool PasswordFieldVisible, string Url, IReadOnlyList<string> Markers);
+
+/// <summary>
+/// Generic page state detection used by the live capture flow. Nothing here knows provider specific
+/// selectors: challenge and login markers are visible-text, visible-element and URL heuristics.
+/// </summary>
+internal static class PageSignals
+{
+    private const string ChallengeScript = """
+        () => {
+          const isVisible = (el) => {
+            if (!el) { return false; }
+            const rect = el.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) { return false; }
+            const style = window.getComputedStyle(el);
+            return style.visibility !== 'hidden' && style.display !== 'none' && style.opacity !== '0';
+          };
+          const reasons = [];
+          const url = (window.location.href || '').toLowerCase();
+          const urlMatch = url.match(/(challenge|mfa|captcha|two-factor|2fa|verify|otp|totp|security-check)/);
+          if (urlMatch) { reasons.push('url:' + urlMatch[1]); }
+          const bodyText = (document.body && document.body.innerText ? document.body.innerText : '').toLowerCase();
+          const phrases = ['captcha', 'verification code', 'verify your identity', 'two-factor', 'two factor', 'authenticator', 'enter the code', 'security check', 'confirm your identity', 'one-time code'];
+          for (const phrase of phrases) {
+            if (bodyText.includes(phrase)) { reasons.push('text:' + phrase); }
+          }
+          for (const frame of document.querySelectorAll('iframe')) {
+            if (!isVisible(frame)) { continue; }
+            const source = ((frame.getAttribute('src') || '') + ' ' + (frame.getAttribute('title') || '')).toLowerCase();
+            if (/(captcha|recaptcha|hcaptcha|turnstile|challenge)/.test(source)) { reasons.push('challenge-iframe'); break; }
+          }
+          for (const el of document.querySelectorAll('[class*="captcha" i], [id*="captcha" i], [class*="challenge" i], [id*="challenge" i]')) {
+            if (isVisible(el)) { reasons.push('challenge-element'); break; }
+          }
+          return reasons.slice(0, 4);
+        }
+        """;
+
+    private const string LoginStateScript = """
+        (initialUrl) => {
+          const isVisible = (el) => {
+            if (!el) { return false; }
+            const rect = el.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) { return false; }
+            const style = window.getComputedStyle(el);
+            return style.visibility !== 'hidden' && style.display !== 'none' && style.opacity !== '0';
+          };
+          const markers = [];
+          let passwordVisible = false;
+          for (const input of document.querySelectorAll('input[type="password"]')) {
+            if (isVisible(input)) { passwordVisible = true; break; }
+          }
+          markers.push(passwordVisible ? 'password-visible' : 'password-absent');
+          const url = window.location.href || '';
+          let urlChanged = false;
+          try {
+            const before = new URL(initialUrl);
+            const current = new URL(url);
+            const normalize = (path) => path.replace(/\/+$/, '');
+            urlChanged = before.origin !== current.origin || normalize(before.pathname) !== normalize(current.pathname) || before.search !== current.search;
+          } catch (error) {
+            urlChanged = url !== initialUrl;
+          }
+          markers.push(urlChanged ? 'url-changed' : 'url-same');
+          const bodyText = (document.body && document.body.innerText ? document.body.innerText : '').toLowerCase();
+          const loggedInMarkers = ['inbox', 'compose', 'sign out', 'log out', 'signout', 'logout', 'mailbox', 'folders', 'sent', 'drafts'];
+          let added = 0;
+          for (const marker of loggedInMarkers) {
+            if (bodyText.includes(marker)) {
+              markers.push('text:' + marker);
+              added++;
+              if (added >= 4) { break; }
+            }
+          }
+          return markers;
+        }
+        """;
+
+    private const string PasswordVisibleScript = """
+        () => {
+          const isVisible = (el) => {
+            if (!el) { return false; }
+            const rect = el.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) { return false; }
+            const style = window.getComputedStyle(el);
+            return style.visibility !== 'hidden' && style.display !== 'none' && style.opacity !== '0';
+          };
+          for (const input of document.querySelectorAll('input[type="password"]')) {
+            if (isVisible(input)) { return true; }
+          }
+          return false;
+        }
+        """;
+
+    public static async Task<ChallengeDetection> DetectChallengeAsync(IPage page, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        try
+        {
+            string[]? reasons = await page.EvaluateAsync<string[]>(ChallengeScript).ConfigureAwait(false);
+            string[] list = reasons ?? [];
+            return new ChallengeDetection(list.Length > 0, list);
+        }
+        catch (PlaywrightException)
+        {
+            return new ChallengeDetection(false, []);
+        }
+        catch (TimeoutException)
+        {
+            return new ChallengeDetection(false, []);
+        }
+    }
+
+    public static async Task<LoginState> GetLoginStateAsync(IPage page, string initialUrl, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        try
+        {
+            string[]? markers = await page.EvaluateAsync<string[]>(LoginStateScript, initialUrl).ConfigureAwait(false);
+            string[] list = markers ?? [];
+            bool passwordVisible = list.Contains("password-visible", StringComparer.Ordinal);
+            bool urlChanged = list.Contains("url-changed", StringComparer.Ordinal);
+            bool hasMarker = list.Any(static marker => marker.StartsWith("text:", StringComparison.Ordinal));
+            string url = SafeUrl(page);
+            return new LoginState(!passwordVisible && (urlChanged || hasMarker), passwordVisible, url, list);
+        }
+        catch (PlaywrightException)
+        {
+            return new LoginState(false, false, SafeUrl(page), []);
+        }
+        catch (TimeoutException)
+        {
+            return new LoginState(false, false, SafeUrl(page), []);
+        }
+    }
+
+    public static async Task<bool> IsLoginFormVisibleAsync(IPage page, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        try
+        {
+            return await page.EvaluateAsync<bool>(PasswordVisibleScript).ConfigureAwait(false);
+        }
+        catch (PlaywrightException)
+        {
+            return false;
+        }
+        catch (TimeoutException)
+        {
+            return false;
+        }
+    }
+
+    public static string SafeUrl(IPage page)
+    {
+        try
+        {
+            return page.Url ?? string.Empty;
+        }
+        catch (PlaywrightException)
+        {
+            return string.Empty;
+        }
+        catch (ObjectDisposedException)
+        {
+            return string.Empty;
+        }
+    }
+
+    public static bool LooksLikeLoginUrl(string url)
+    {
+        string working = url.ToLowerInvariant();
+        int schemeIndex = working.IndexOf("://", StringComparison.Ordinal);
+        if (schemeIndex >= 0)
+        {
+            int slash = working.IndexOf('/', schemeIndex + 3);
+            working = slash >= 0 ? working[slash..] : "/";
+        }
+
+        return working.Contains("login", StringComparison.Ordinal)
+            || working.Contains("signin", StringComparison.Ordinal)
+            || working.Contains("sign-in", StringComparison.Ordinal)
+            || working.Contains("sign_in", StringComparison.Ordinal);
+    }
+}
+
+/// <summary>
+/// Detects an expired session from HTTP 401 and 403 responses and from the page returning to a login form.
+/// </summary>
+internal static class ExpiredAuthDetector
+{
+    public static IReadOnlyList<SessionExpiryIndicator> FromExchanges(IReadOnlyList<CapturedExchange> exchanges)
+    {
+        Redactor redactor = new();
+        List<SessionExpiryIndicator> indicators = [];
+        foreach (CapturedExchange exchange in exchanges)
+        {
+            int? status = exchange.Response?.Status;
+            if (status is 401 or 403)
+            {
+                string method = exchange.Request.Method;
+                string url = redactor.RedactUrl(exchange.Request.Url, "probe-report.sessionExpiry");
+                indicators.Add(new SessionExpiryIndicator(
+                    "http-status",
+                    exchange.StartedAtUtc,
+                    "HTTP " + status.Value.ToString(System.Globalization.CultureInfo.InvariantCulture) + " from " + method + " " + url,
+                    status,
+                    method,
+                    url));
+            }
+        }
+
+        return indicators;
+    }
+
+    public static IReadOnlyList<SessionExpiryIndicator> FromPage(bool passwordFieldVisible, string currentUrl, DateTimeOffset atUtc)
+    {
+        Redactor redactor = new();
+        List<SessionExpiryIndicator> indicators = [];
+        string url = redactor.RedactUrl(currentUrl, "probe-report.sessionExpiry");
+        if (passwordFieldVisible)
+        {
+            indicators.Add(new SessionExpiryIndicator(
+                "login-form",
+                atUtc,
+                "A visible password field was detected after authentication at " + url,
+                null,
+                null,
+                url));
+        }
+
+        if (PageSignals.LooksLikeLoginUrl(url))
+        {
+            indicators.Add(new SessionExpiryIndicator(
+                "login-url",
+                atUtc,
+                "The page is on a login-like URL after authentication: " + url,
+                null,
+                null,
+                url));
+        }
+
+        return indicators;
+    }
+}
+
+/// <summary>
+/// Converts Playwright cookie results into <see cref="CapturedCookie"/> records.
+/// </summary>
+internal static class CookieMapper
+{
+    public static CapturedCookie ToCapturedCookie(BrowserContextCookiesResult cookie)
+    {
+        DateTimeOffset? expires = null;
+        if (cookie.Expires is > 0 and < 253402300799)
+        {
+            expires = DateTimeOffset.FromUnixTimeSeconds((long)cookie.Expires);
+        }
+
+        return new CapturedCookie(
+            cookie.Name,
+            cookie.Value,
+            cookie.Domain,
+            cookie.Path,
+            expires,
+            cookie.HttpOnly,
+            cookie.Secure,
+            cookie.SameSite.ToString());
+    }
+}
+
+/// <summary>
+/// Finds Playwright installed Chromium processes so the selftest can verify that no browser process is
+/// left behind after the harness closes its context.
+/// </summary>
+internal static class BrowserProcessInspector
+{
+    private static readonly string[] _processNames = ["chrome", "chromium", "headless_shell", "chrome-headless-shell"];
+
+    public static IReadOnlySet<int> FindProbeBrowserProcessIds()
+    {
+        HashSet<int> ids = [];
+        foreach (string name in _processNames)
+        {
+            System.Diagnostics.Process[] processes;
+            try
+            {
+                processes = System.Diagnostics.Process.GetProcessesByName(name);
+            }
+            catch (InvalidOperationException)
+            {
+                continue;
+            }
+
+            foreach (System.Diagnostics.Process process in processes)
+            {
+                try
+                {
+                    string? path = process.MainModule?.FileName;
+                    if (path is not null
+                        && (path.Contains("ms-playwright", StringComparison.OrdinalIgnoreCase)
+                            || path.Contains("playwright", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        ids.Add(process.Id);
+                    }
+                }
+                catch (Win32Exception)
+                {
+                }
+                catch (InvalidOperationException)
+                {
+                }
+                catch (NotSupportedException)
+                {
+                }
+                finally
+                {
+                    process.Dispose();
+                }
+            }
+        }
+
+        return ids;
+    }
+
+    public static async Task<IReadOnlySet<int>> WaitForProbeBrowserExitAsync(
+        IReadOnlySet<int> baselineIds,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
+        DateTimeOffset deadline = DateTimeOffset.UtcNow + timeout;
+        while (true)
+        {
+            HashSet<int> remaining = new(FindProbeBrowserProcessIds());
+            remaining.ExceptWith(baselineIds);
+            if (remaining.Count == 0 || DateTimeOffset.UtcNow >= deadline)
+            {
+                return remaining;
+            }
+
+            await Task.Delay(200, cancellationToken).ConfigureAwait(false);
+        }
+    }
+}
