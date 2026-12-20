@@ -1,0 +1,122 @@
+# Known limitations
+
+Status: **Milestone 1.** This is the consolidated list of what MailBridge
+cannot do, or cannot do well, as currently designed. It is the operator-facing
+answer to "what will this not do for me".
+
+Each limitation says where it comes from, what it means in practice, and what
+would change it. Nothing here is a surprise that only surfaces in
+production: every item is traceable to a research document or a decision
+record.
+
+---
+
+## 1. Mail.com account and provider limits
+
+These are the provider's limits, not ours. They are documented and
+unchangeable.
+
+| Limit | Value | Consequence |
+| --- | --- | --- |
+| Official IMAP, POP3 and SMTP | Premium only, and off by default until enabled in Settings, and auto-disabled after a long period of non-use | A free account has no official protocol access at all. The browser transport is the only local protocol path for a free account. |
+| Mail storage | 65 GB | A full archive of a large mailbox will not fit in the provider. The local archive is the copy that outlives the account. |
+| Free attachment size | 30 MB | Larger attachments cannot be sent from a free account. |
+| Spam auto-deletion | 30 days | Messages in Spam are gone a month later unless archived locally first. |
+| Trash auto-deletion | 1 day per the help centre, 90 days per the marketing page, inconsistent | Treat Trash as ephemeral. Sync it if it matters. |
+| Account inactivity | A free account must be logged into at least once every six months or it may be terminated with the data erased | The operator has a monthly duty to log in. MailBridge never logs in on the operator's behalf automatically, because that is what triggers the IP block. |
+| IP block | Usually a few hours, after repeated wrong passwords | One failed login stops the automatic path. The operator logs in. |
+| Rate limiting | HTTP 429 on login under load | Backoff honours `Retry-After` and the account pauses. |
+| Account blocks | "Irregular activity", meaning detected spam or phishing | Requires customer support and possibly identity verification. The sending rate limits exist to avoid this. |
+| VPN and address ranges | Blocked at registration | One stable egress address per account. No rotation. |
+
+## 2. Message fidelity
+
+| Limitation | Detail |
+| --- | --- |
+| Web-sourced messages are reconstructed, not original | No raw RFC 822 source was found on any web or mobile surface. The reconstructed document preserves the body bytes, the attachments and a documented subset of headers, and declares itself with `X-MailBridge-Fidelity: reconstructed`. |
+| Authentication results are lost | `Received`, `DKIM-Signature`, `ARC-Seal` and `Authentication-Results` are never synthesised. DKIM, ARC, S/MIME and PGP signatures cannot be verified on reconstructed messages. |
+| Exact headers are lost | Header bytes, order, folding and casing are not preserved. Custom `X-` headers, `List-*`, `Precedence`, `Auto-Submitted` and `Return-Path` are not carried unless the provider exposes them. |
+| MIME structure is rebuilt | Boundaries, part ordering, transfer encodings, original charsets and the original `text/plain` alternative are not preserved. |
+| Threading can be wrong | Without `Message-ID`, `In-Reply-To` and `References`, threading in a local client falls back to subject matching. A stable synthetic identifier is used when the provider does not expose one. |
+| Inline images | `cid:` references are rewritten to remote or attachment URLs, so the link between a part and an inline image is not preserved. |
+| Calendar and PGP parts | Behaviour depends on what the provider exposes. Whether a raw `text/calendar` part is retrievable is not yet known. |
+| The provider may serve the original after all | Unresolved. If a raw source field exists in the webmail, the fidelity level rises to `OriginalMime` and the archive is upgraded in place rather than duplicated. This is checked during the live capture. |
+
+**The protocol transport has none of these limits.** A Premium account read
+over IMAP receives byte-exact messages. The difference is the single largest
+reason to prefer the protocol transport where it exists.
+
+## 3. The browser transport
+
+| Limitation | Detail |
+| --- | --- |
+| The provider's web API is undocumented | The mail.com webmail endpoints are not published anywhere. They must be rediscovered by live capture, and they can change without notice. The adapter fails loudly and pauses the account rather than guessing when the shape changes. |
+| The old no-JavaScript surface is gone | `lightmailer.mail.com` no longer resolves. A `noscript` fallback path still exists on the navigator host and is being checked. |
+| Session lifetime is the provider's decision | Sessions are terminated automatically "after some time", when the password changes, or when the operator terminates them in Manage Sessions. The bridge cannot extend them. |
+| A second factor stops automated login | A 2FA account needs the operator to enter the code in a headed browser. The bridge never stores the shared secret. |
+| A challenge on login is unknown | No CAPTCHA was found on any login surface, and the login pages' content security policies do not allow the known challenge vendors. Whether one can be injected after suspicious attempts is not known. |
+| Headed operation needs a desktop session | On Windows the service runs in session 0 with no interactive desktop, and on a headless Linux server there is no display. Interactive authentication needs a forwarded desktop session or a virtual display. |
+| The headless browser is identifiable | Both headless modes report `HeadlessChrome`, and page script cannot change the client hints. Running the full Chromium rather than the headless shell removes the other tells, but not that one. |
+| Backfill is slow by design | At most 1,000 requests per hour, so a 65 GB mailbox backfills over days. A block costs more than a slow backfill. |
+
+## 4. The embedded protocol servers
+
+The IMAP, POP3 and SMTP servers are implemented in this project, because no
+mature permissively licensed embedded IMAP server exists for modern .NET.
+
+| Limitation | Detail |
+| --- | --- |
+| IMAP4rev1 baseline, not rev2 | The server implements the rev1 command set. It does not implement `SORT`, `THREAD`, `CONDSTORE`, `QRESYNC`, `QUOTA`, `ACL` or `OBJECTID`, and does not advertise them. Clients that need them fall back to client-side behaviour. |
+| `ENABLE` is advertised but `UTF8=ACCEPT` is not | `UTF8=ACCEPT` is deliberately not advertised, because the message store is byte oriented and a UTF-8 mailbox name could not be represented faithfully. |
+| Outlook desktop is the least forgiving client | It sends `ID`, uses `LITERAL+`, `UIDPLUS` and `SPECIAL-USE`, and is the client most likely to expose an unimplemented corner. Interoperability with it is verified in milestone 10, not asserted here. |
+| POP3 is minimal | `RFC 1939` with `STLS` and `CAPA`. No `APOP` server side beyond the basic challenge, no extensions beyond `TOP` and `UIDL`. |
+| SMTP is a submission server | No relay, no outbound delivery, no `VRFY`, no `DSN`. |
+| Interoperability is unproven until it is tested | No client has been connected yet. The milestone 5 acceptance criteria require Thunderbird, a Python IMAP client, Outlook desktop, iOS Mail and Outlook mobile. |
+
+## 5. Platform and deployment limits
+
+| Limitation | Detail |
+| --- | --- |
+| Headed browser in a Windows Service | Session 0 has no interactive desktop. Headless works. Interactive authentication needs a separate interactive session for the operator. |
+| Linux keyring | A headless `systemd` service usually has no unlocked keyring, so the master key falls back to a `0600` key file unless `systemd` credentials are used. The protection is then the file permissions alone. |
+| SQLite on network storage | WAL mode needs local disk and shared memory. A data directory on SMB or NFS misbehaves, and the service refuses to start on such a directory. |
+| ARM64 | Not a target for the first release. The managed code is architecture independent, but the browser bundle and the deployment are validated on x64 only. |
+| No Docker | Deliberate. Native Windows Service and systemd deployment only. |
+
+## 6. Product scope limits
+
+| Limitation | Detail |
+| --- | --- |
+| Single operator, own accounts | The product is a self-hosted tool for the operator's own accounts. It is not a hosted service for other people's mailboxes. |
+| Mail only | Contacts, calendars and the provider's other data are out of scope. The provider's own export features cover them. |
+| No provider rules, filters or aliases management | The bridge reads and writes mail. It does not manage the provider's rule engine. Aliases are read so that the envelope sender can be validated. |
+| Search is local, not server side | `SEARCH` runs against the local index. It is not the provider's search and does not have the provider's syntax. |
+| The original messages are never deleted remotely | By default and by design. A remote delete exists only as an explicit, separately authorised operator action. |
+| No quota circumvention | The bridge never extends the provider's storage timers, never auto-empties Trash or Spam, and never works around the attachment limits. |
+| The provider's own IMAP is preferred | Where the account has it, the protocol transport is used, because it is more faithful, more capable and less risky for the account. |
+
+## 7. What is not yet known
+
+These are open questions, not defects. Each has a way to settle it.
+
+| Question | Settled by |
+| --- | --- |
+| Does the webmail expose original RFC 822 source anywhere? | The live capture, checklist step 6 |
+| Does the `noscript` fallback path still serve a no-JavaScript webmail? | The live capture, checklist step 2a |
+| Does the provider's mobile JSON API work for a free-tier account, and is it worth a third transport? | The live capture, checklist step 12 |
+| What is the provider's actual rate limit threshold? | Observed responses during normal use. Not probed deliberately. |
+| What is the real session lifetime? | Measured from login to the first login redirect |
+| Does headless Chromium run reliably under a Windows Service session 0? | A deployment spike |
+| Which Windows service account identity runs the service? | A maintainer decision, it determines the DPAPI scope |
+
+## 8. Where to look for the reasoning
+
+| Topic | Document |
+| --- | --- |
+| Provider behaviour, quotas, terms | [research/mailcom.md](research/mailcom.md) |
+| Browser behaviour, detection, request budget | [research/browser-detection.md](research/browser-detection.md) |
+| Library evaluation and blocking risks | [research/dependency-evaluation.md](research/dependency-evaluation.md) |
+| Why the protocol servers are in house | [ADR-0005](decisions/ADR-0005-embedded-protocol-servers.md) |
+| Why the web transport exists and what it is allowed to do | [ADR-0008](decisions/ADR-0008-compliance-posture.md), [ADR-0010](decisions/ADR-0010-browser-posture.md) |
+| Fidelity and transports | [ADR-0007](decisions/ADR-0007-transport-fidelity.md) |
+| Storage and data preservation | [ADR-0003](decisions/ADR-0003-storage-split.md) |

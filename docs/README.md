@@ -44,6 +44,7 @@ says so explicitly. Documents are labelled with their status:
 | [architecture/security.md](architecture/security.md) | Threat model, trust boundaries, credential handling, network exposure, the deliberate refusals |
 | [architecture/testing.md](architecture/testing.md) | Test projects, what is tested by category, fixtures, failure injection, architecture tests |
 | [provider-development.md](provider-development.md) | How to add a webmail provider: contracts, transports, capturing the provider's real behaviour, testing |
+| [known-limitations.md](known-limitations.md) | The consolidated list of what MailBridge cannot do or cannot do well, with the reason and what would change it |
 
 ### Decisions
 
