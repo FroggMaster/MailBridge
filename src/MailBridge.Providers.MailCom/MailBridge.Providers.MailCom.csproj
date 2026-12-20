@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>MailBridge.Providers.MailCom</RootNamespace>
+    <AssemblyName>MailBridge.Providers.MailCom</AssemblyName>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\MailBridge.Core\MailBridge.Core.csproj" />
+    <ProjectReference Include="..\MailBridge.Browser\MailBridge.Browser.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="MailKit" />
+    <PackageReference Include="MimeKit" />
+  </ItemGroup>
+
+</Project>
