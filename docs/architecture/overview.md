@@ -30,17 +30,27 @@ why.
      |                  |                   |         |
      +------------------+-------------------+         |
                         |                             |
-                  MailBridge.Core  <----------------+
-                        |
-        +---------------+----------------+
-        |               |                |
-   Storage          Sync            Browser
-   (SQLite+EML)   (engine)      (Playwright)
-                        |                |
-                        +----------------+
-                                 |
-                          Providers.MailCom
-                                 |
+                MailBridge.Application               |
+                (application services)               |
+                        |                             |
+                        +-------> MailBridge.Core <---+
+                                         ^
+                   +---------+-----------+-----------+
+                   |         |           |           |
+                Storage   Sync       Protocols  Forwarding
+             (SQLite+EML) (engine)   (IMAP/POP3/  (rules and
+                   |         |        SMTP)       delivery)
+                   |         |           |           |
+                   |         |           +-----+-----+
+                   |         |                 |
+                   |         |           MailBridge.Migration
+                   |         |                 |
+                   +---------+---------+---------+
+                             |
+                      MailBridge.Browser
+                             |
+                      Providers.MailCom
+                             |
                         mail.com webmail
 ```
 
@@ -51,24 +61,33 @@ them bind to loopback by default.
 
 ## 2. Projects
 
-The specification proposed fifteen projects. They are consolidated to eleven,
+The specification proposed fifteen projects. They are consolidated to twelve,
 because two of the proposed splits create dependency problems and one adds a
 project that cannot exist standalone. The consolidation is recorded in
-[ADR-0004](../decisions/ADR-0004-provider-boundary.md).
+[ADR-0004](../decisions/ADR-0004-provider-boundary.md) and the authoritative
+graph, which an independent review found had to be corrected before it could
+compile, is in
+[ADR-0012](../decisions/ADR-0012-layering-and-project-graph.md).
 
 | Project | Responsibility | References |
 | --- | --- | --- |
-| `MailBridge.Core` | Domain model, provider contracts, storage contracts, configuration, logging format, security primitives, shared MIME builder | BCL, `Microsoft.Extensions.*` only |
+| `MailBridge.Core` | Domain model, provider contracts, storage contracts, configuration, logging format, security primitives, shared MIME builder | BCL, `Microsoft.Extensions.*`, MimeKit |
+| `MailBridge.Application` | The application service layer: every business rule that is not provider specific or protocol specific | Core, Storage, Sync, Protocols, Forwarding, Migration |
 | `MailBridge.Browser` | Chromium lifecycle, isolated persistent profiles, crash detection and recovery, concurrency limiting, pluggable browser engine, diagnostics | Core, Playwright |
 | `MailBridge.Providers.MailCom` | Mail.com adapter: browser transport against the webmail application, official IMAP and SMTP transport, session validation, message reconstruction | Core, Browser, MailKit |
-| `MailBridge.Storage` | SQLite metadata store, raw EML payload store, migrations, integrity verification | Core, `Microsoft.Data.Sqlite` |
-| `MailBridge.Sync` | Per account synchronisation engine, cursors, conflict resolution, tombstones | Core |
-| `MailBridge.Protocols` | IMAP, POP3 and SMTP servers, shared socket and TLS plumbing, local credential authentication | Core, Storage |
+| `MailBridge.Storage` | SQLite metadata store, raw EML payload store, migrations, integrity verification, search index, blob housekeeping | Core, `Microsoft.Data.Sqlite` |
+| `MailBridge.Sync` | Per account synchronisation engine, cursors, ingest states, conflict resolution, tombstones | Core |
+| `MailBridge.Protocols` | IMAP, POP3 and SMTP servers, shared socket and TLS plumbing, local credential authentication, the per-folder change bus | Core, Storage |
 | `MailBridge.Forwarding` | Rule engine, matching, format rendering, delivery to provider or external relay, loop detection | Core, Storage, MimeKit, MailKit |
 | `MailBridge.Migration` | IMAP destination client, append based copy, resumable jobs, continuous mode | Core, Storage, MailKit |
-| `MailBridge.Service` | Generic Host, worker services, dependency injection composition root, management API host | all runtime projects |
-| `MailBridge.Dashboard` | Blazor management UI and the management API it calls | Core, Service |
-| `MailBridge.Cli` | Administration command line | Core (shared contracts only) |
+| `MailBridge.Service` | Generic Host, worker services, dependency injection composition root, Kestrel hosting | all of the above |
+| `MailBridge.Dashboard` | A Razor Class Library: the Blazor components and the management API endpoints, both thin adapters over the application services | Core, Application |
+| `MailBridge.Cli` | Administration command line, and the read only offline query path | Core, Application, Storage |
+
+The dashboard is a class library that the service hosts, not a project that
+references the service, because that would be a cycle. The CLI may reference
+the storage layer for its read only offline path, because a restore, an
+export and a configuration check have to work when the service is down.
 
 Test projects: `MailBridge.UnitTests`, `MailBridge.IntegrationTests`,
 `MailBridge.ProviderTests`.
@@ -156,16 +175,20 @@ both original and reconstructed messages stays honest. See
 
 ### Message identity
 
-Three distinct identifiers, deliberately kept apart:
+The identity is local. Provider identifiers are lookup keys, not identity.
 
 | Identifier | Origin | Stability | Used for |
 | --- | --- | --- | --- |
-| Internal message id | MailBridge | permanent | storage path, cross references |
-| Provider message id | provider | stable per provider, may change on move | synchronisation matching |
-| Folder membership id | provider | per folder | UID mapping, read and flag state |
+| Local message id | MailBridge | permanent | storage path, cross references, the logical message |
+| Local UID | MailBridge | permanent per folder | IMAP and POP3 identifiers, assigned in one transaction that advances `uidnext` |
+| Provider key | provider | transport scoped, may change on a move | synchronisation lookup only |
 
 The `Message-ID` MIME header is stored and indexed but is never an identity
-key, because it can be absent and can collide.
+key, because it can be absent and can collide. A provider identifier is
+never an identity key either, because IMAP UIDs are per folder and change on
+a move, and the web surface's identifier is not stable. The full model is in
+[ADR-0003](../decisions/ADR-0003-storage-split.md) and
+[ADR-0007](../decisions/ADR-0007-transport-fidelity.md).
 
 ### Local deletion and remote deletion
 
@@ -221,16 +244,20 @@ timer or manual trigger
   -> storage.commitCursor()
 ```
 
-Cursors are committed only after the data they describe is durably stored, so
-an interrupted pass resumes rather than repeats. Partial passes are safe
-because blob writes are idempotent and message rows are upserted by
-`(account, provider message id, folder)`.
+A cursor never advances past a message that is not complete. Each message
+carries an ingest state, so an interrupted download resumes at the attachment
+that failed rather than restarting the message, and an incomplete message is
+never mistaken for a synchronised one. Blob writes are idempotent and message
+rows are keyed on the local identity, so a partial pass is safe to repeat.
 
 ### Submission
 
 ```text
 SMTP session -> authenticate local account -> parse MIME
   -> validate sender is an authorised identity of that account
+  -> validate the message against the transport's feature set, and reject an
+     unsupported feature at DATA time rather than accepting and failing later
+  -> apply the send caps; a message over a cap is queued, not dropped
   -> persist to outgoing_queue (state: Pending) -> commit
   -> respond 250 to the client      (acceptance, not delivery)
   -> queue worker picks up
@@ -245,10 +272,16 @@ The SMTP client receives a success response only once the message is durably
 in the queue. Provider acceptance is recorded separately and is never reported
 as delivery to the recipient.
 
+An uncertain submission is never retried automatically. Where the transport
+cannot preserve an identifier that survives the round trip, the guarantee is
+at most once, with the message left for the operator to resolve, because
+sending it twice is worse than asking.
+
 ### Forwarding
 
 ```text
-after a message is stored
+after a message is stored, and only if it was received after the rule's
+activation watermark
   -> for each enabled rule, in priority order:
        match against sender, domain, recipient, subject, headers, folder,
        attachments, size, date
@@ -256,13 +289,19 @@ after a message is stored
             -> render in the configured format
             -> persist to forwarding_deliveries (state Pending)
   -> delivery worker:
+       -> apply the shared send caps with direct sends
        -> provider submit, or external SMTP relay
        -> record outcome per destination independently
 ```
 
-Loop detection uses the RFC 5322 `Message-ID` of the generated message plus a
-MailBridge identifier in a custom header, and a set of configured account
-addresses.
+Forwarding applies to messages received after a rule was activated, never to
+the historical archive. Forwarding the archive is a separate operation with a
+preview, a hard cap and a stop control.
+
+Loop detection does not rely on a single header surviving the transport. It
+combines the configured account addresses, the recipient set, the
+`Message-ID` where the transport preserves it, and a token that is placed in
+a part the transport is known to keep.
 
 ### Migration
 

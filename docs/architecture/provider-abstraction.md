@@ -38,10 +38,32 @@ public interface IProviderTransport
 }
 ```
 
-A provider exposes one or more transports. Each transport declares its own
-capabilities and its own fidelity. The core asks the provider for its active
-transport, then asks that transport what it can do. Unsupported operations
-are reported by name, together with the transport that lacks them.
+**The capability interfaces are implemented by the transport, not by the
+provider.** A transport that cannot move a message does not expose a move
+operation at all, so the core cannot call a provider level method that the
+active transport does not support.
+
+```csharp
+public interface IProviderTransportSession
+{
+    IProviderAuthentication Authentication { get; }
+    IFolderProvider? Folders { get; }
+    IMessageLister? Messages { get; }
+    IMessageReader? Reader { get; }
+    IMessageStateWriter? State { get; }
+    IMessageOrganiser? Organiser { get; }
+    IDraftProvider? Drafts { get; }
+    ISentMessageProvider? Sent { get; }
+    IMessageSubmitter? Submitter { get; }
+    IProviderHealthProbe? Health { get; }
+}
+```
+
+The core obtains the active transport and asks it for a session. Every
+capability is then scoped to that transport, including authentication and
+session state, because a browser session and a protocol session have nothing
+in common beyond the mailbox they address. The provider object itself is a
+factory and a descriptor, and holds no transport state.
 
 Fidelity is recorded per stored message, because a transport switch, or a
 provider change partway through an archive, produces a mixed archive.
@@ -60,7 +82,8 @@ free account.
 ## 3. Contract set
 
 All contracts live in `MailBridge.Core`, in the namespace
-`MailBridge.Core.Providers`.
+`MailBridge.Core.Providers`. The capability interfaces below are implemented
+by a **transport**, and exposed through the transport session.
 
 ### 3.1 Descriptor
 
@@ -309,11 +332,14 @@ A new provider is added without touching the core, the storage layer, the
 synchronisation engine or the protocol servers.
 
 1. Create `MailBridge.Providers.<Name>` referencing `MailBridge.Core`.
-2. Implement the capability interfaces the provider actually supports.
+2. Implement the capability interfaces the provider actually supports, on
+   the transport that supports them. A transport that cannot move a message
+   does not implement `IMessageOrganiser`.
 3. Implement one or more `IProviderTransport` objects, each declaring its
-   capabilities and its fidelity. A provider with a single way of reaching
-   the mailbox still declares one transport, so that capability discovery has
-   a uniform shape.
+   capabilities and its fidelity, and each able to produce an
+   `IProviderTransportSession` that exposes only the services it implements.
+   A provider with a single way of reaching the mailbox still declares one
+   transport, so that capability discovery has a uniform shape.
 4. Implement `IProviderDescriptor` declaring exactly those transports.
 5. Register the provider in the registry in `MailBridge.Service`.
 6. Add a configuration section with the provider's own settings, including

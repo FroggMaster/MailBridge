@@ -1,6 +1,8 @@
 # ADR-0007: Provider transport abstraction and message fidelity contract
 
-- **Status:** Accepted
+- **Status:** Accepted. The identity model and the upgrade semantics were
+  corrected after review and are now specified together with
+  [ADR-0003](ADR-0003-storage-split.md).
 - **Date:** 2026-12-20
 - **Decision owners:** MailBridge maintainer
 
@@ -43,6 +45,12 @@ records the fidelity of every stored message.**
 
 ### Transport contract
 
+A transport is not only a label. It is the object that performs the
+operations, and it carries the capability interfaces with it. A transport
+that cannot move a message does not expose a move operation at all, so the
+core cannot call a provider level method that the active transport does not
+support.
+
 ```csharp
 public interface IProviderTransport
 {
@@ -51,10 +59,27 @@ public interface IProviderTransport
     IReadOnlyList<ProviderCapability> Capabilities { get; }
     Task<bool> IsAvailableAsync(AccountContext context, CancellationToken ct);
 }
+
+/// Every capability interface is implemented by the transport, not by the
+/// provider. A transport that supports moving messages implements
+/// IMessageOrganiser; a transport that does not, does not.
+public interface IProviderTransportSession
+{
+    IProviderAuthentication Authentication { get; }
+    IFolderProvider? Folders { get; }
+    IMessageLister? Messages { get; }
+    IMessageReader? Reader { get; }
+    IMessageStateWriter? State { get; }
+    IMessageOrganiser? Organiser { get; }
+    IDraftProvider? Drafts { get; }
+    ISentMessageProvider? Sent { get; }
+    IMessageSubmitter? Submitter { get; }
+    IProviderHealthProbe? Health { get; }
+}
 ```
 
-`IProviderDescriptor` is extended to expose the transports a provider offers
-rather than a single flat capability set:
+`IProviderDescriptor` exposes the transports a provider offers rather than a
+single flat capability set:
 
 ```csharp
 public interface IProviderDescriptor
@@ -65,6 +90,14 @@ public interface IProviderDescriptor
     ProviderConfigurationSchema ConfigurationSchema { get; }
 }
 ```
+
+The core obtains the active transport and asks it for a session. Every
+capability is then scoped to that transport, including authentication and
+session state, because a browser session and a protocol session have nothing
+in common beyond the mailbox they address. The provider object itself becomes
+a factory and a descriptor, and holds no transport state, which also removes
+the risk of a browser session and a protocol credential being mixed inside
+one object.
 
 ### Fidelity levels
 
@@ -125,16 +158,24 @@ stored and served byte for byte.
 
 ### Message identity across transports
 
-The provider message identifier is the synchronisation key, and it is the same
-key in both transports because both address the same mailbox. The archive
-records which transport produced each stored message, so that a transport
-switch does not cause the archive to be re-downloaded and does not produce
-two copies of the same message.
+There is no provider-wide message identifier, so there is no single key that
+works in both transports. IMAP exposes a UID that is scoped to a folder and
+changes when the message is moved or copied. The web surface's identifier is
+unknown and may change with the provider. The earlier version of this record
+assumed the identifier was stable across transports, which is not supportable
+and would have produced duplicate archives the first time a message moved.
 
-A message first stored as reconstructed and later obtained as original is
-stored once. The original replaces the reconstructed copy, the fidelity record
-is updated, and the change is logged. This is a content upgrade, not a
-duplicate.
+The identity model is therefore local first, with provider identifiers as
+lookup keys only. It is specified in
+[ADR-0003](ADR-0003-storage-split.md); the parts that matter here are:
+
+- `messages.id` is the permanent local identity of a message.
+- `provider_message_keys` maps a transport scoped key, such as a folder UID
+  pair for a protocol transport or whatever the web surface exposes for the
+  browser transport, to the local message id.
+- The transport that produced a message is recorded on the message, so a
+  transport switch is visible and does not cause the archive to be
+  re-downloaded.
 
 ### Transport selection
 
@@ -159,9 +200,15 @@ See ADR-0008 for the compliance posture that governs the web transport.
 
 A capability is answered relative to a transport. "Can this provider move a
 message?" becomes "can the active transport move a message?". The core asks
-the active transport. Unsupported operations are reported by name, including
-the transport that lacks them, so the operator can see why an action is
-disabled.
+the active transport for a session, and the session exposes the capability
+services that the transport actually implements. An operation the transport
+does not implement is not a method that throws `NotImplementedException`; it
+is absent, and the core reports it as unsupported, by name and with the
+transport that lacks it, so the operator can see why an action is disabled.
+
+The registry validates at startup that each declared transport's capability
+list matches the services its session actually exposes, and fails fast on a
+mismatch.
 
 ### Consequence for the protocol servers
 
@@ -170,6 +217,38 @@ reconstructed is served as reconstructed. The IMAP server does not attempt to
 upgrade fidelity on demand, because that would mean an implicit provider
 request on every fetch. Fidelity is visible to the client through the
 provenance headers of a reconstructed message.
+
+### Fidelity upgrade semantics
+
+A message first stored as reconstructed and later obtainable as original is
+one message, not two. But the upgrade must not corrupt a client's cache.
+
+An IMAP UID identifies immutable message data. A client caches by UID, and a
+client that has already fetched a message whose bytes then change may serve
+the old body, show a wrong attachment size, or hold a cached copy that no
+longer matches what `FETCH BODY[]` returns. Replacing bytes behind a stable
+UID is therefore not allowed.
+
+The rule is:
+
+- **The stored bytes behind an existing local UID never change.** The
+  reconstructed version stays as the content of that UID.
+- The original, when it becomes available, is stored as a **new version** of
+  the message, with a new blob reference and a recorded fidelity of
+  `OriginalMime`.
+- The message's fidelity record is a set of known versions, and the current
+  served version is explicit.
+- Which version is served is a decision with a stated default: the first
+  version, which is the one the client already has cached, unless the
+  operator asks for the upgrade to be applied. Applying the upgrade means
+  issuing a **new local UID** for the upgraded content, or bumping the
+  folder's `uidvalidity` and accepting the client resynchronisation.
+- Every upgrade is logged, and the dashboard shows both versions.
+
+This is deliberately conservative. The cost is that an archive upgraded from
+reconstructed to original holds two copies of the body until the operator
+chooses what to do with the old one. The benefit is that no mail client is
+ever served a message that contradicts what it already cached.
 
 ## Alternatives considered
 
@@ -233,3 +312,11 @@ themselves instead.
   `Authentication-Results` or `ARC-Seal` header.
 - A test asserts that an operation a transport does not support reports the
   capability and the transport by name.
+- A test asserts that a message moved on the provider, where the provider
+  identifier changed, results in one logical message and an updated folder
+  membership, and not in a duplicate.
+- A test asserts that a transport switch does not create a second copy of a
+  message already in the archive.
+- A test asserts that a fidelity upgrade does not change the bytes behind an
+  existing local UID, and that the upgrade is served under a new UID or
+  after a `uidvalidity` change, whichever the operator selected.

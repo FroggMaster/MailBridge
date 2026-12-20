@@ -3,6 +3,8 @@
 - **Status:** Accepted
 - **Date:** 2026-12-20
 - **Decision owners:** MailBridge maintainer
+- **Amended:** the `CAPABILITY` contract was corrected after review, and the
+  interoperability gate is now Thunderbird first
 
 ## Context
 
@@ -88,7 +90,7 @@ internal server abstraction so that a library can be substituted later.**
 | Protocol | Standard | Required command set |
 | --- | --- | --- |
 | IMAP | RFC 3501 (4rev1) baseline, RFC 9051 compatibility | `CAPABILITY`, `NOOP`, `LOGOUT`, `LOGIN`, `AUTHENTICATE` (PLAIN, LOGIN), `STARTTLS`, `LIST`, `LSUB`, `STATUS`, `SELECT`, `EXAMINE`, `CREATE`, `DELETE`, `RENAME`, `SUBSCRIBE`, `UNSUBSCRIBE`, `APPEND`, `FETCH`, `STORE`, `SEARCH`, `COPY`, `MOVE`, `EXPUNGE`, `CLOSE`, `CHECK`, `IDLE`, `NAMESPACE`, `ID`, `UID` variants of the state changing commands |
-| POP3 | RFC 1939, RFC 2595 (`STLS`), RFC 2449 (`CAPA`) | `USER`, `PASS`, `APOP`, `STAT`, `LIST`, `UIDL`, `RETR`, `TOP`, `DELE`, `RSET`, `NOOP`, `QUIT`, `STLS` |
+| POP3 | RFC 1939, RFC 2595 (`STLS`), RFC 2449 (`CAPA`) | `USER`, `PASS`, `STAT`, `LIST`, `UIDL`, `RETR`, `TOP`, `DELE`, `RSET`, `NOOP`, `QUIT`, `STLS` (plaintext listeners only; `APOP` is not implemented, see POP3 scope) |
 | SMTP | RFC 5321, RFC 6409 (submission), RFC 4954 (AUTH), RFC 1870 (`SIZE`), RFC 6531 (`SMTPUTF8`) | `EHLO`, `HELO`, `STARTTLS`, `AUTH` (PLAIN, LOGIN), `MAIL FROM`, `RCPT TO`, `DATA`, `RSET`, `NOOP`, `VRFY` (rejected), `QUIT` |
 
 ### The `CAPABILITY` contract
@@ -96,31 +98,104 @@ internal server abstraction so that a library can be substituted later.**
 The server advertises only what it implements, and the advertised set is
 defined by code, not by configuration:
 
-- Advertised: `IMAP4rev1`, `UIDPLUS` (RFC 4315), `LITERAL+` (RFC 2088),
-  `IDLE` (RFC 2177), `NAMESPACE` (RFC 2342), `SPECIAL-USE` (RFC 6154),
-  `SASL-IR` (RFC 4959), `ENABLE` (RFC 5161), `MOVE` (RFC 6851), `UNSELECT`
-  (RFC 3691), `AUTH=PLAIN`, `AUTH=LOGIN`, `STARTTLS`.
+- Advertised: `IMAP4rev1`, `ID` (RFC 2971), `UIDPLUS` (RFC 4315), `LITERAL+`
+  (RFC 2088), `IDLE` (RFC 2177), `NAMESPACE` (RFC 2342), `SPECIAL-USE`
+  (RFC 6154), `SASL-IR` (RFC 4959), `MOVE` (RFC 6851), `UNSELECT` (RFC 3691),
+  `AUTH=PLAIN`, `AUTH=LOGIN`.
+- `STARTTLS` is advertised only when a plaintext listener is configured. The
+  default listeners are implicit TLS, so `STARTTLS` is not advertised by
+  default. A connection that is already encrypted does not advertise it
+  either.
+- `ENABLE` is not advertised. Nothing in the advertised set is an extension
+  that `ENABLE` could enable.
+- `UTF8=ACCEPT` is not advertised, so mailbox names are encoded in modified
+  UTF-7 as defined by RFC 3501. The folder mapping rejects or normalises names
+  that cannot be represented in modified UTF-7.
 - Not advertised, and therefore not implemented: `SORT`, `THREAD`,
   `CONDSTORE`, `QRESYNC`, `QUOTA`, `ACL`, `OBJECTID`.
+
+Capabilities are a function of the listener and the connection state, not one
+global string. A plaintext listener that offers `STARTTLS` advertises it until
+the upgrade; a connection that is already encrypted does not.
 
 A capability is advertised only when its implementation and its test exist.
 The `CAPABILITY` string is produced from the same registry that drives the
 conformance tests, so the two cannot drift.
 
+### POP3 scope
+
+POP3 is deferred until the IMAP interoperability gate in this record has
+passed. It is not removed from the product: the in-house POP3 server is built
+to the same storage and locking rules as IMAP when it is built.
+
+- POP3 exposes the account inbox only in the first release.
+- `UIDL` is derived from the local UID. It is stable for the lifetime of the
+  message and fits within the 70 character limit of RFC 1939.
+- `DELE` creates a local tombstone and never deletes anything on the provider.
+- Concurrent POP3 sessions take an exclusive maildrop lock during a
+  transaction and see a snapshot, so one session's deletions cannot silently
+  remove messages from another session's view.
+- `APOP` is not implemented, because the local credential is stored as a
+  salted hash and cannot produce the password-equivalent digest that `APOP`
+  requires.
+- `STLS` is offered only on a plaintext listener, by the same rule as IMAP
+  `STARTTLS`. The default POP3 listener is implicit TLS.
+
 ### Storage integration
 
 The protocol servers read from the archive, not from the provider.
 
-- The IMAP and POP3 servers map a folder to a set of local message rows with
-  a stable, persisted UID assignment and a persisted UIDVALIDITY. These live
-  in the metadata database, so they survive restarts and are shared with the
-  synchronisation engine.
+- A `folder_uid_state` table holds, per account and folder, the folder's
+  `uidvalidity` and `uidnext`.
+- The folder membership row, `message_folder_state` in
+  [ADR-0003](ADR-0003-storage-split.md), carries a `local_uid` column, with a
+  unique constraint on `(folder_id, local_uid)`.
+- Local UIDs are assigned through one storage transaction that increments
+  `uidnext` monotonically. A UID is never reused and never reassigned.
+- `uidvalidity` changes only when the folder is recreated, and that rule is
+  persisted with the folder state rather than left to the caller.
+- IMAP sequence numbers are computed per session from local UID order. They
+  are not stored.
+- POP3 `UIDL` is derived from the local UID.
 - Message bodies are streamed from the content addressed payload store.
   A `FETCH BODY[]` of a large message does not hold the message in memory
   beyond the write buffer.
 - The SMTP server writes the accepted message into the outgoing queue inside
   the same transaction that decides the response, and returns `250` only
   after that transaction commits.
+
+### The mailbox change bus
+
+IDLE sessions, the synchronisation engine, IMAP `STORE`, `APPEND` and
+`EXPUNGE`, POP3 sessions and the forwarding engine all mutate or observe the
+same folder, so a per-folder change bus is required. It lives in
+`MailBridge.Protocols` (see
+[ADR-0012](ADR-0012-layering-and-project-graph.md)) and is the single
+notification path for a folder:
+
+- It delivers unsolicited `EXISTS`, `FETCH` and `EXPUNGE` responses to idle
+  clients.
+- It renumbers sequence numbers consistently for every session on that
+  folder, so all sessions on the folder observe the same order after a change.
+
+Without the bus, an idle client never sees new mail, and a concurrent
+`EXPUNGE` renumbers sequence numbers under another session.
+
+### Hardening
+
+The protocol servers share a process with the dashboard and the synchronisation
+engine, so a parser defect is not contained to one listener. These rules are
+part of the decision, not an implementation detail:
+
+- Strict limits on command line length, literal length, and the number of
+  literals in one command.
+- An idle timeout and a maximum transaction lifetime per connection.
+- A per-connection memory bound.
+- Fuzzing of the command parser with malformed and hostile input.
+- The protocol servers bind to loopback only unless the operator explicitly
+  configures otherwise, because a parser defect in this single process takes
+  down the dashboard and the synchronisation engine as well as the protocol
+  listener.
 
 ### The server abstraction
 
@@ -144,8 +219,8 @@ revisited if the in-house server misses a client requirement.
 
 `LumiSoft.Net.dll` 10.8.0 is MIT, so it can be dropped in, or forked and
 maintained, without a licensing obstacle. If the in-house IMAP server fails
-to reach interop with a required client within its milestone, the fallback
-sequence is:
+to reach interop with a required client within the interop time-box, the
+fallback sequence is:
 
 1. Extend the in-house implementation with the missing command or extension.
 2. Wrap `LumiSoft.Net.dll` behind `IMailServerHost`, adapting its storage
@@ -157,6 +232,27 @@ sequence is:
 The `Rnwood.LumiSoft.Net` fork and the 4.x and 7.x packages are excluded:
 they carry a non-standard licence that conflicts with the MIT terms of the
 current package.
+
+### Interop gate
+
+The first release is validated against Thunderbird, which the maintainer
+uses. Outlook desktop, iOS Mail and Outlook mobile are validated later, in a
+later milestone: they are not required in the first release, but they remain
+on the roadmap.
+
+If the in-house IMAP server cannot reach Thunderbird interop within a bounded
+time-box, the fallback sequence in this record applies: extend the in-house
+implementation with the missing command, then wrap `LumiSoft.Net.dll` behind
+`IMailServerHost`, then evaluate a commercial component. The time-box is a
+scheduling decision the maintainer sets, not a fixed number of weeks.
+
+### Fidelity upgrades
+
+A fidelity upgrade never replaces message bytes behind an existing local UID.
+IMAP UIDs identify immutable message data, and a client caches by UID. An
+upgrade is therefore delivered as a new local UID, not as changed bytes under
+an existing UID. See [ADR-0007](ADR-0007-transport-fidelity.md) for the
+upgrade semantics.
 
 ## Alternatives considered
 
@@ -219,15 +315,35 @@ after wrapping LumiSoft.
   have provided them. That is a cost the project would have carried anyway.
 - The fallback path stays open because `IMailServerHost` exists and because
   the one viable candidate is MIT.
+- POP3 is deferred until the IMAP interoperability gate has passed, so the
+  first release ships IMAP and SMTP only. POP3 remains in the product.
+- The protocol servers share one process with the dashboard and the
+  synchronisation engine, so hardening and the loopback default are
+  correctness requirements rather than optional posture.
 
 ## Verification
 
 - A conformance test suite drives each protocol over a real TCP socket and
   asserts the `CAPABILITY` string matches the implemented command registry.
+- A test asserts that `STARTTLS` is absent from the capability list on an
+  implicit TLS listener and after the TLS upgrade, and present on a plaintext
+  listener before the upgrade.
+- A test asserts that `ENABLE`, `APOP` and `UTF8=ACCEPT` are never advertised,
+  and that a folder name that cannot be represented in modified UTF-7 is
+  rejected or normalised.
+- A test asserts that the change bus delivers `EXISTS`, `FETCH` and `EXPUNGE`
+  to an idle session on the affected folder, and that sequence numbers stay
+  consistent across two sessions on the same folder after a concurrent
+  `EXPUNGE`.
+- A test asserts that a command over the configured line, literal or literal
+  count limit is rejected without terminating the process.
 - Interoperability is verified with independent clients: Thunderbird, a
-  Python IMAP client, and a minimal hand written client for edge cases. The
-  four target clients in the specification are tested during milestone 10.
+  Python IMAP client, and a minimal hand written client for edge cases.
+  Thunderbird is the first release gate; Outlook desktop, iOS Mail and Outlook
+  mobile are tested in a later milestone.
 - A test asserts that UIDs and UIDVALIDITY survive a full process restart.
+- A test asserts that a fidelity upgrade assigns a new local UID and never
+  changes the bytes behind an existing UID.
 - A test asserts that the IMAP server serves a message larger than the
   configured buffer without loading it entirely into memory.
 - A test asserts that the SMTP server returns `250` only after the queue

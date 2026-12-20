@@ -3,6 +3,8 @@
 - **Status:** Accepted
 - **Date:** 2026-12-20
 - **Decision owners:** MailBridge maintainer
+- **Partially superseded by:** [ADR-0012](ADR-0012-layering-and-project-graph.md)
+  (the project graph and the project reference rules)
 
 ## Context
 
@@ -48,24 +50,51 @@ business logic and know nothing about HTTP, Blazor or command lines.
 ### Dashboard
 
 The dashboard is a Blazor application hosted by the service's Kestrel
-listener. Its components and the API endpoints behind them are thin adapters
-that call the application service layer directly. There is no internal HTTP
-hop for the dashboard.
+listener. The dashboard components call the application services in process.
+The `/api/v1` endpoints are a thin adapter over the same services and exist
+for the CLI and for operator automation. There is no internal HTTP hop between
+a page and the data it shows.
 
 ### Management API
 
-The same Kestrel listener also exposes `/api/*` endpoints. These are a thin
-adapter over the same application service layer and exist for two consumers:
-the CLI, and any automation the operator writes.
+The same Kestrel listener also exposes the `/api/v1` endpoints. These are a
+thin adapter over the same application service layer and exist for two
+consumers: the CLI, and any automation the operator writes.
 
 The API is authenticated with a bearer token that the service generates on
-first start and writes to a file readable only by the service account. It is
-accepted only from loopback. The listener binds to loopback by default; if an
-operator explicitly binds it to a routable interface, the API endpoints
-require TLS and the token.
+first start. The management API binds to loopback only, in every
+configuration. The dashboard listener may be exposed to a LAN or VPN, and the
+dashboard acts as the operator's proxy. If a future version wants a remote
+management API, that is a new decision record with its own threat analysis.
 
 The API is versioned under the path prefix (`/api/v1`), so that the CLI can
 detect a version mismatch and refuse clearly rather than misbehave.
+
+### Management token
+
+The CLI obtains the management token in this order of preference:
+
+1. from a file that only the service account can read,
+2. from an environment variable,
+3. from an operator prompt.
+
+The operator rotates the token, and the old value is invalidated. The token is
+never written to a log.
+
+### Dashboard authentication
+
+- A single administrator password per installation. It is stored with the same
+  hash as the local protocol credentials: PBKDF2-HMAC-SHA256 with the
+  parameters in
+  [ADR-0009](ADR-0009-credential-protection.md).
+- The session cookie is `HttpOnly`, `Secure` and `SameSite=Strict`.
+- CSRF protection on every state changing request.
+- Idle expiry and absolute expiry on every session.
+- Rate limiting on the authentication endpoint.
+- Re-authentication for destructive actions such as removing an account or
+  authorising a remote delete.
+- No bearer token is ever placed in browser JavaScript, and the management
+  token is not the dashboard credential.
 
 ### CLI modes
 
@@ -98,9 +127,10 @@ message if the service is running.
   implements a rule itself.
 - The CLI contains argument parsing, output formatting and exit code mapping.
   It contains no rules.
-- An architecture test asserts that the CLI project references only the
-  shared contract assembly and the API client, not the storage, sync,
-  forwarding or migration implementations.
+- An architecture test asserts the ADR-0012 rule: the CLI references `Core`,
+  `Application` and `Storage`, the last only for the read only offline path,
+  and does not reference `Sync`, `Forwarding`, `Migration`, `Browser`,
+  `Providers` or `Service`.
 
 ## Alternatives considered
 
@@ -126,13 +156,12 @@ the service is stopped.** Rejected. It makes the CLI useless for the routine
 operational tasks it exists for, such as triggering a synchronisation or
 retrying a queued message, while the service is running.
 
-**Remote access to the management API.** Not decided here. The specification
-requires the dashboard to be reachable over a LAN or VPN when explicitly
-configured. Whether the management API is exposed remotely alongside it is an
-open question, and the default is that it is not: see the security
-documentation. The recommendation is to expose only the dashboard remotely and
-keep the API loopback only, with the dashboard acting as the privileged
-proxy for the operator.
+**Remote access to the management API.** Rejected. The management API binds
+to loopback only. The specification requires the dashboard to be reachable
+over a LAN or VPN when explicitly configured, and the dashboard acts as the
+operator's proxy. A remote management API would be a second network surface
+with its own token handling, and it would have to be decided in a new decision
+record with its own threat analysis.
 
 ## Consequences
 
@@ -148,15 +177,31 @@ proxy for the operator.
 - The offline read only path duplicates a small amount of data access code
   outside the application services. It is constrained to read only queries
   and is explicitly enumerated, so the duplication is bounded and visible.
+- The management API is not reachable from another host. Remote
+  administration goes through the dashboard, which is the single remote
+  surface to harden.
 
 ## Verification
 
-- An architecture test asserts that the CLI project does not reference the
-  storage, sync, forwarding or migration projects.
+- An architecture test asserts that the CLI project references `Core`,
+  `Application` and `Storage`, the last only for the read only offline path,
+  and does not reference `Sync`, `Forwarding`, `Migration`, `Browser`,
+  `Providers` or `Service`.
+- A test asserts that the management API refuses a connection from a
+  non-loopback address in every configuration, including when the dashboard
+  listener is exposed to a LAN or VPN.
 - A test asserts that a mutating CLI command against a stopped service fails
   with a clear message rather than corrupting state.
 - A test asserts that a mutating CLI command against a running service is
   performed by the service, visible in the audit log with the operator
   identity.
 - A test asserts that the management API rejects an unauthenticated request
-  and a request with an invalid token.
+  and a request with an invalid token, and that a rotated token invalidates
+  the old value.
+- A test asserts that the dashboard session cookie is `HttpOnly`, `Secure` and
+  `SameSite=Strict`, that a state changing request without a CSRF token is
+  rejected, that an expired session is rejected, and that the authentication
+  endpoint is rate limited.
+- A test asserts that a destructive dashboard action requires
+  re-authentication, and that no bearer token appears in the served page
+  source.

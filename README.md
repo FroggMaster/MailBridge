@@ -10,24 +10,38 @@ The first supported provider is Mail.com. The architecture is provider
 agnostic: a second provider is added by implementing one adapter, without
 changing the storage layer, the synchronization engine or the protocol servers.
 
+## Terms of service note
+
+mail.com restricts automated access to its webmail service, and its official
+IMAP, POP3 and SMTP access is a paid Premium feature that free accounts do not
+have. MailBridge's web transport is used for the operator's own account, and
+the operator accepts the provider's terms risk for that account. A provider's
+terms can change at any time, so this position is re-reviewed at each release.
+The full posture is in
+[docs/decisions/ADR-0008-compliance-posture.md](docs/decisions/ADR-0008-compliance-posture.md).
+
 ## Current status
 
-**Milestone 1: Research and Feasibility is in progress. Nothing is implemented
-yet.**
+**Milestone 1: Research and Feasibility is complete, with the live capture
+gate outstanding. Application code has not started except for the provider
+probe tool.**
 
 | Area | Status |
 | --- | --- |
-| Dependency evaluation | In progress, see [docs/research/dependency-evaluation.md](docs/research/dependency-evaluation.md) |
-| Mail.com investigation | In progress, see [docs/research/mailcom.md](docs/research/mailcom.md) |
-| Provider probe harness | In progress, see [docs/research/probe-harness.md](docs/research/probe-harness.md) |
-| Architecture and roadmap | In progress, see [docs/architecture/](docs/architecture/) |
-| Application code | Not started |
+| Dependency evaluation | Complete, see [docs/research/dependency-evaluation.md](docs/research/dependency-evaluation.md) |
+| Mail.com investigation | Complete, see [docs/research/mailcom.md](docs/research/mailcom.md) |
+| Browser detection research | Complete, see [docs/research/browser-detection.md](docs/research/browser-detection.md) |
+| Provider probe harness | Complete, see [docs/research/probe-harness.md](docs/research/probe-harness.md) |
+| Architecture and roadmap | Complete for milestone 1, see [docs/architecture/](docs/architecture/) |
+| Application code | Not started, except the probe tool (`src/MailBridge.ProviderProbe`) |
 
-Milestone 1 deliberately produces no shipping features. The specification for
-this project is unusually long, and several of its assumptions are testable
-claims about a provider. Those claims are being checked before any of the
-downstream work is committed to, because a wrong assumption here invalidates
-the storage design, the protocol servers and the forwarding model at once.
+Milestone 1 deliberately produced no shipping features. The specification for
+this project is unusually long, and several of its assumptions were testable
+claims about a provider. Those claims were checked before any of the
+downstream work was committed to, because a wrong assumption there would
+invalidate the storage design, the protocol servers and the forwarding model
+at once. The live capture against the maintainer's own account is the
+remaining gate before milestone 2 closes.
 
 ## Requirements
 
@@ -83,4 +97,6 @@ The live capture procedure against a real account is documented in
 ## Licence
 
 To be decided. See the project specification: no licence has been chosen yet,
-and no third party code has been committed.
+and no third party source code has been vendored into the repository. The
+only third party dependency so far is `Microsoft.Playwright`, used by the
+provider probe tool.

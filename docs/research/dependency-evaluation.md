@@ -330,7 +330,7 @@ Verified facts:
 
 Assessment (INFERRED):
 
-- For a background sync workload with a handful of tables (accounts, folders, message metadata, sync state, UID map) and raw `.ML` files on disk, `Microsoft.Data.Sqlite` with hand-written SQL is the simplest fit: no change tracker, explicit transactions, no ORM surprises, and `PRAGMA` control at connection open (`journal_mode=WAL`, `busy_timeout`, `foreign_keys=ON`, `synchronous=NORMAL`).
+- For a background sync workload with a handful of tables (accounts, folders, message metadata, sync state, UID map) and raw `.ML` files on disk, `Microsoft.Data.Sqlite` with hand-written SQL is the simplest fit: no change tracker, explicit transactions, no ORM surprises, and `PRAGMA` control at connection open (`journal_mode=WAL`, `busy_timeout`, `foreign_keys=ON`, `synchronous=NORMAL`). ADR-0003 later refined the `synchronous` setting: it is `NORMAL` for bulk metadata and `FULL` for the queue, cursor and UID allocation writes, because those are the ones that must survive a power loss.
 - EF Core adds LINQ, change tracking, and migrations, at the cost of generated SQL and the migration limits above. It is a reasonable choice if the team prefers it; the SQLite provider is actively maintained on the same 10.0.x train.
 - Pick one owner of schema changes. Do not mix EF Core migrations and DbUp on the same database.
 - Migration strategy options: (a) EF Core migrations if using EF Core, (b) DbUp if you want versioned SQL scripts, (c) a small custom runner (`schema_version` table plus embedded SQL scripts applied in a transaction) which is about 100 lines and has no extra dependency.
@@ -438,6 +438,13 @@ Verdict: **USE xunit.v3 4.0.4 + xunit.runner.visualstudio 4.0.2 + Microsoft.NET.
 
 ## 9. Recommended dependency set (initial solution)
 
+> **Note:** This section records the recommended set as it stood before
+> [ADR-0005](../decisions/ADR-0005-embedded-protocol-servers.md) was decided.
+> ADR-0005 removes the embedded protocol server packages from this set: the
+> IMAP, POP3 and SMTP servers are implemented in house. Read ADR-0005 for the
+> current decision. The findings and evidence in the rest of this document
+> remain valid.
+
 All versions below were the latest stable on 2026-12-20 for the `net10.0` line.
 
 ### 9.1 Core runtime packages
@@ -495,9 +502,9 @@ Alternative test stack: `MSTest` 4.5.3, `Microsoft.Playwright.MSTest.v4` 1.66.1,
 
 | Package or approach | Decision | Reason |
 | --- | --- | --- |
-| In-house IMAP4rev1 server | Deferred | 6 to 12 weeks to credible interop plus months of hardening; only if LumiSoft fails the spike |
-| In-house POP3 server | Deferred, viable | Small protocol (1 to 2 weeks); reasonable alternative to LumiSoft POP3 |
-| In-house SMTP submission server | Deferred | SmtpServer covers it today |
+| In-house IMAP4rev1 server | Adopted (ADR-0005) | The in-house implementation is now the decision; `LumiSoft.Net.dll` 10.8.0 is retained as the fallback behind the internal server abstraction |
+| In-house POP3 server | Adopted (ADR-0005), deferred | The in-house implementation is the decision, deferred until the IMAP interop gate passes; `LumiSoft.Net.dll` 10.8.0 is retained as the fallback |
+| In-house SMTP submission server | Accepted | ADR-0005 implements it in house, so the three protocol servers share one socket, TLS and authentication layer and one transaction boundary for the queue write. `Nager.SmtpServerCore` 12.2.0 is the retained fallback |
 | Lakerfield.Pop3Server | Rejected | Author labels it a proof of concept, not recommended for internet-facing use, no commits in 12 months, no stable NuGet version |
 | Hermex | Rejected | Development mail-capture tool, 0 stars, partial IMAP without IDLE/TLS/UIDPLUS, no production track record |
 | Frimerki | Rejected | No license declared |

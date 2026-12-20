@@ -67,13 +67,31 @@ mature permissively licensed embedded IMAP server exists for modern .NET.
 | Limitation | Detail |
 | --- | --- |
 | IMAP4rev1 baseline, not rev2 | The server implements the rev1 command set. It does not implement `SORT`, `THREAD`, `CONDSTORE`, `QRESYNC`, `QUOTA`, `ACL` or `OBJECTID`, and does not advertise them. Clients that need them fall back to client-side behaviour. |
-| `ENABLE` is advertised but `UTF8=ACCEPT` is not | `UTF8=ACCEPT` is deliberately not advertised, because the message store is byte oriented and a UTF-8 mailbox name could not be represented faithfully. |
-| Outlook desktop is the least forgiving client | It sends `ID`, uses `LITERAL+`, `UIDPLUS` and `SPECIAL-USE`, and is the client most likely to expose an unimplemented corner. Interoperability with it is verified in milestone 10, not asserted here. |
-| POP3 is minimal | `RFC 1939` with `STLS` and `CAPA`. No `APOP` server side beyond the basic challenge, no extensions beyond `TOP` and `UIDL`. |
+| A precise capability list | Advertised: `IMAP4rev1`, `ID`, `UIDPLUS`, `LITERAL+`, `IDLE`, `NAMESPACE`, `SPECIAL-USE`, `SASL-IR`, `MOVE`, `UNSELECT`, `AUTH=PLAIN`, `AUTH=LOGIN`. `STARTTLS` is advertised only on a configured plaintext listener. `ENABLE` is not advertised, and `UTF8=ACCEPT` is not advertised, so mailbox names use modified UTF-7. |
+| First release is validated against Thunderbird only | Thunderbird is the client in use, and it is the most forgiving of the four. Outlook desktop, iOS Mail and Outlook mobile are validated in a later milestone, and they are the most likely source of interop pain. |
+| POP3 is deferred | POP3 is built after the IMAP interop gate passes. It is not removed from the product. Its scope is decided: inbox only, `UIDL` derived from the local UID, `DELE` creates a local tombstone and never deletes on the provider, and concurrent sessions take an exclusive maildrop lock. `APOP` is not implemented, because the local credential is a salted hash and cannot produce a password-equivalent digest. |
 | SMTP is a submission server | No relay, no outbound delivery, no `VRFY`, no `DSN`. |
-| Interoperability is unproven until it is tested | No client has been connected yet. The milestone 5 acceptance criteria require Thunderbird, a Python IMAP client, Outlook desktop, iOS Mail and Outlook mobile. |
+| A parser defect is a process defect | The protocol servers, the dashboard and the synchronisation engine share one process. The listeners bind to loopback only unless the operator explicitly configures otherwise, and the command parsers are fuzzed with strict line and literal limits. |
+| Interoperability is unproven until it is tested | No client has been connected yet. The milestone 5 acceptance criteria require Thunderbird; the other clients are a later gate. |
 
-## 5. Platform and deployment limits
+## 5. Account survival limits
+
+These are the deliberate constraints that keep the operator's account alive.
+They reduce what the bridge can do on its own, and they are the reason it is
+safe to run unattended.
+
+| Limitation | Detail |
+| --- | --- |
+| Login is interactive | The account has two-factor authentication, so the bridge cannot log in unattended. It enters a state that needs the operator, who completes the second factor in a headed browser. The session is then reused until the provider ends it. |
+| No automatic re-login after an expiry | A failed login stops the account. Repeated wrong passwords cause an IP block keyed to the address, so a retry loop reliably turns a recoverable session expiry into an outage. |
+| The initial archive is date-limited | The first synchronisation covers a configurable window, 12 months by default, and it is metadata-first with a paced body fetch. A full backfill is a separate, explicitly confirmed operation. |
+| Forwarding covers new mail only | A rule forwards messages received after it was activated. Forwarding the archive is a separate operation with a preview, a cap and a stop control. |
+| Sending is capped | At most 10 messages per hour and 50 per day per account, shared between direct sends and forwards. The excess is queued rather than dropped. |
+| No unattended bulk sending | There are no automatic replies and no unattended automated sending. The provider blocks accounts for detected spam or phishing, and the published free tier limit is unknown. |
+| The archive arrives slowly | A large mailbox backfills over days. A block costs hours to days, and an irregular activity block costs days plus a support-only recovery. |
+| The account's inactivity clock is tracked | The dashboard shows the last human login and warns at 150 and 180 days, because a free account that is not logged into for six months may be terminated with its data erased. |
+
+## 6. Platform and deployment limits
 
 | Limitation | Detail |
 | --- | --- |
@@ -83,7 +101,7 @@ mature permissively licensed embedded IMAP server exists for modern .NET.
 | ARM64 | Not a target for the first release. The managed code is architecture independent, but the browser bundle and the deployment are validated on x64 only. |
 | No Docker | Deliberate. Native Windows Service and systemd deployment only. |
 
-## 6. Product scope limits
+## 7. Product scope limits
 
 | Limitation | Detail |
 | --- | --- |
@@ -93,9 +111,11 @@ mature permissively licensed embedded IMAP server exists for modern .NET.
 | Search is local, not server side | `SEARCH` runs against the local index. It is not the provider's search and does not have the provider's syntax. |
 | The original messages are never deleted remotely | By default and by design. A remote delete exists only as an explicit, separately authorised operator action. |
 | No quota circumvention | The bridge never extends the provider's storage timers, never auto-empties Trash or Spam, and never works around the attachment limits. |
-| The provider's own IMAP is preferred | Where the account has it, the protocol transport is used, because it is more faithful, more capable and less risky for the account. |
+| The provider's own IMAP is preferred | Where the account has it, the protocol transport is used, because it is more faithful, more capable and less risky for the account. On a free tier account there is no such option, so the browser transport is the only one. |
+| No external relay is assumed | There is no external SMTP relay in the first release's design centre, so every outgoing message, direct or forwarded, is sent by the mail.com account itself. The send caps are therefore account survival controls rather than convenience settings. |
+| The first release is one account | Multi-account support is in the design and the storage model is keyed by account from the first commit, but the first release is deliberately scoped to one account so that the end to end path is proven before the isolation is exercised. |
 
-## 7. What is not yet known
+## 8. What is not yet known
 
 These are open questions, not defects. Each has a way to settle it.
 
@@ -109,7 +129,7 @@ These are open questions, not defects. Each has a way to settle it.
 | Does headless Chromium run reliably under a Windows Service session 0? | A deployment spike |
 | Which Windows service account identity runs the service? | A maintainer decision, it determines the DPAPI scope |
 
-## 8. Where to look for the reasoning
+## 9. Where to look for the reasoning
 
 | Topic | Document |
 | --- | --- |
@@ -118,5 +138,7 @@ These are open questions, not defects. Each has a way to settle it.
 | Library evaluation and blocking risks | [research/dependency-evaluation.md](research/dependency-evaluation.md) |
 | Why the protocol servers are in house | [ADR-0005](decisions/ADR-0005-embedded-protocol-servers.md) |
 | Why the web transport exists and what it is allowed to do | [ADR-0008](decisions/ADR-0008-compliance-posture.md), [ADR-0010](decisions/ADR-0010-browser-posture.md) |
+| Why the account is protected the way it is | [ADR-0011](decisions/ADR-0011-account-survival.md) |
+| How the projects fit together | [ADR-0012](decisions/ADR-0012-layering-and-project-graph.md) |
 | Fidelity and transports | [ADR-0007](decisions/ADR-0007-transport-fidelity.md) |
 | Storage and data preservation | [ADR-0003](decisions/ADR-0003-storage-split.md) |

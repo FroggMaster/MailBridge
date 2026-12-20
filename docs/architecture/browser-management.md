@@ -16,6 +16,13 @@ request returns the message list) lives in the provider, never here. The
 browser layer knows how to keep a Chromium process alive and how to talk to
 it. It does not know what a folder is.
 
+The browser layer does not notify mail clients of new mail. The per-folder
+change bus in `MailBridge.Protocols` (see
+[ADR-0012](../decisions/ADR-0012-layering-and-project-graph.md)) notifies
+idle clients, for example IMAP clients in `IDLE`, of new mail and other
+stored changes. The browser layer only produces stored messages; it does not
+implement the change bus.
+
 ## 2. Modes
 
 | Mode | Purpose | Browser visibility |
@@ -27,8 +34,9 @@ it. It does not know what a folder is.
 Interactive and diagnostic modes are entered per operation, not by
 reconfiguring the service. An operator asks for an interactive authentication
 session; the service opens a visible Chromium window with that account's
-profile, the operator completes the challenge, and the service continues in
-headless mode afterwards using the same profile directory.
+profile, the operator completes the challenge or the second factor, and the
+service continues in headless mode afterwards using the same profile
+directory. The two-factor authentication flow is described in section 8.
 
 The same profile directory is used in both modes. That is what makes the
 session survive the transition and survive restarts.
@@ -106,13 +114,13 @@ defences. The full table is in ADR-0010. The parts that belong here:
 
 | Control | Default |
 | --- | --- |
-| Steady-state request rate | at most 6 requests per minute, 1.5 to 4 s randomised delay between requests, at most 15 requests in any 30 s window |
-| Initial backfill | at most 1,000 requests per hour, a 30 to 60 s pause after every 50 to 100 requests |
+| Steady-state request rate | at most 6 requests per minute sustained, with a 1.5 to 4 s randomised delay between requests and at most 15 requests in any 30 s window |
+| Initial backfill | at most 1,000 requests per hour, with a 30 to 60 s pause after every 50 to 100 requests |
 | Inbox polling | 1 to 3 requests every 5 to 15 minutes, jittered, and not at all overnight |
 | Operations in flight per account | 1 |
 | Live browsers per account | 1 |
-| HTTP 429 | honour `Retry-After`, otherwise at least 15 minutes, doubling per consecutive 429, capped at 6 hours |
-| Consecutive failures | hard stop after 3, the account pauses until the operator resumes it |
+| HTTP 429 | honour `Retry-After`, otherwise at least 15 minutes, doubling per consecutive 429, capped at 6 hours; the account pauses after two consecutive 429s |
+| Consecutive failures | hard stop after 3 consecutive failures, the account is paused until the operator resumes it |
 
 A large historical mailbox therefore backfills over days rather than
 minutes. That is deliberate: a block costs hours to days of lost
@@ -120,7 +128,7 @@ synchronisation, and an "irregular activity" block costs days and a
 support-only recovery.
 
 
-## 3. Profile isolation
+## 4. Profile isolation
 
 Each account owns one directory:
 
@@ -138,7 +146,7 @@ Each account owns one directory:
 - The account identifier is a random identifier, not the email address, so
   that directory listings do not disclose the address.
 
-## 4. Lifecycle
+## 5. Lifecycle
 
 ```text
 Account enabled
@@ -195,7 +203,7 @@ Browsers are expensive. The rules are:
 - A startup sweep removes stale lock files in profile directories left by a
   previous crash.
 
-## 5. Concurrency and limits
+## 6. Concurrency and limits
 
 | Limit | Default | Scope |
 | --- | --- | --- |
@@ -210,7 +218,7 @@ Every operation takes a cancellation token and honours it. A cancelled
 operation aborts the in flight browser call rather than waiting for the
 timeout.
 
-## 6. Backoff
+## 7. Backoff
 
 Failures are classified:
 
@@ -226,27 +234,61 @@ Failures are classified:
 Backoff is exponential with jitter and a cap. There is no tight retry loop
 anywhere in this layer.
 
-## 7. Administrator assisted authentication
+## 8. Administrator assisted authentication
+
+### Two-factor authentication flow
+
+The account has two-factor authentication enabled, so the normal path is:
+
+1. A session ends or a login is needed, and the account enters the state that
+   needs an operator (`NeedsOperator`), with the reason shown in the
+   dashboard.
+2. The operator triggers an interactive authentication session from the
+   dashboard or the CLI.
+3. A headed Chromium window opens on that account's persistent profile
+   directory.
+4. The operator enters the provider password and completes the second
+   factor, for mail.com a six-digit code from an authenticator app, in the
+   window.
+5. The service detects the authenticated state by polling for a state
+   change, closes the headed window and continues headless on the same
+   profile directory.
+6. The session is reused until the provider ends it. A session ends on its
+   own, on a password change or from Manage Sessions, and at that point the
+   account returns to `NeedsOperator` and waits for the operator again; no
+   automatic re-login is attempted.
+
+The one-time-password shared secret is never stored, read or extracted by
+the service. The provider password is not stored by default, and storing it
+is refused for an account with two-factor authentication, because the
+password alone cannot complete the login. The state machine and the login
+rules are in [ADR-0011](../decisions/ADR-0011-account-survival.md).
 
 ### With a graphical session
 
 The operator triggers an interactive authentication from the dashboard or the
 CLI. The service opens a visible Chromium window on the account's profile. The
-operator completes MFA, CAPTCHA or device trust. The service detects the
+operator completes MFA, a CAPTCHA or device trust. The service detects the
 authenticated state by polling for a state change, then closes the window and
-continues headless.
+continues headless on the same profile directory.
 
 The service never attempts to solve or bypass a challenge. There is no
-captcha solver, no automated challenge handling and no fingerprint
-modification.
+captcha solver and no automated challenge handling.
 
 ### Without a graphical session
 
-A Linux server usually has no desktop. Options, in order of preference:
+A Windows Service runs in session 0, which has no interactive desktop, and a
+Linux server usually has no desktop. The first release targets both Windows
+and Linux, so headed operation for the interactive login needs a separate
+interactive session on Windows, and a forwarded desktop session or a virtual
+display on Linux. Options, in order of preference:
 
-1. **Remote browser through a separate desktop session.** An operator opens an
-   RDP, VNC or X11 forwarded session on the host and the interactive window
-   appears there. This is the recommended approach for a headless server.
+1. **A separate interactive session.** On Windows, the operator logs on to
+   the host interactively, locally or through Remote Desktop, and the headed
+   browser needs to run in that session. On Linux, an operator opens an RDP,
+   VNC or X11 forwarded desktop session and the interactive window appears
+   there. This is the recommended approach for a headless server or a Windows
+   service.
 2. **A local virtual display.** An Xvfb server is started for the
    interactive session. This is workable but the operator still needs to see
    the window, which means forwarding the display, so it solves the "no
@@ -261,7 +303,7 @@ for every operation except the interactive challenge itself. Where the
 platform provides no display at all, the interactive option is unavailable
 and the account waits for interactive authentication until one is possible.
 
-## 8. Diagnostics
+## 9. Diagnostics
 
 Diagnostic mode adds:
 
@@ -280,7 +322,7 @@ They are written outside the message store, are not included in ordinary
 backups, and are not served by the dashboard without an explicit operator
 action.
 
-## 9. Security rules
+## 10. Security rules
 
 - No remote debugging port is opened, ever.
 - Profile directories are created with restricted permissions and are treated
@@ -288,17 +330,21 @@ action.
 - The browser does not run with a shared or system profile.
 - The service never logs cookies, tokens, authorisation headers or passwords.
 - Page content from the provider is treated as untrusted input. It is never
-  rendered inside the privileged dashboard context. Email HTML is rendered
-  through a sanitising path, and provider supplied markup is never injected
-  into the dashboard as markup.
+  rendered inside the privileged dashboard context. The dashboard shows
+  message previews as plain text only in the first release; HTML preview is a
+  later decision with its own sandbox and sanitiser, recorded in
+  [security.md](security.md). Provider supplied markup is never injected into
+  the dashboard as markup.
 
-## 10. Known constraints
+## 11. Known constraints
 
-- Chromium under a Windows Service runs in session 0, which has no interactive
-  desktop. Headless operation works. Interactive operation for the
-  administrator assisted flow requires the interactive session to be
-  available, which means an operator cannot drive an interactive
-  authentication through the Windows SCM session alone. This is a real
+- The first release targets both Windows and Linux.
+- On Windows the service runs in session 0, which has no interactive desktop.
+  Headless operation works. Headed operation for the interactive login needs
+  a separate interactive session, so the operator cannot drive an interactive
+  authentication through the Windows Service session alone. This is a real
   limitation and is documented in the deployment guide.
-- A headed Chromium on a Linux server without a display server cannot start
-  unless a virtual display is provided.
+- On Linux, a headed Chromium on a server without a display server cannot
+  start unless a forwarded desktop session or a virtual display (Xvfb) is
+  provided for the interactive login. Headless operation works without
+  either.

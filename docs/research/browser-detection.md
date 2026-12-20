@@ -179,7 +179,7 @@ Concrete values and why:
 | Args | none | No `--disable-blink-features=AutomationControlled`, no `--no-sandbox`, no `--headless=new` (the channel option selects new headless; passing the flag in `Args` duplicates Playwright's own `--headless`). |
 | ChromiumSandbox | `true` if it launches; else default (`false` adds `--no-sandbox`) | Untrusted email HTML is rendered in this browser. |
 | IgnoreDefaultArgs | not used | `--enable-automation` is not in Playwright 1.66.1 defaults. |
-| Persistent profile | one absolute directory per account | Already specified in `docs/architecture/browser-management.md` section 3. |
+| Persistent profile | one absolute directory per account | Already specified in `docs/architecture/browser-management.md` section 4. |
 | Downloads | `AcceptDownloads = true`, per-account `DownloadsPath` | Playwright deletes downloaded files when the context closes; use `page.WaitForDownloadAsync()` + `download.SaveAsAsync(path)` (or `download.CreateReadStreamAsync()` to stream) before the context closes. |
 | Response interception | `page.OnResponse` for read-only capture; `page.RouteAsync` only where needed | `OnResponse` does not alter requests. `RouteAsync` adds latency and, under Patchright, shares the route pipeline with init-script injection. |
 
@@ -194,7 +194,7 @@ Neither variant changes request rate, IP reputation, 429 responses or account bl
 
 ### 4.3 What not to do
 
-- No CAPTCHA or second-factor automation of any kind. If a challenge appears, stop the automated flow and open a headed browser on the same profile for the human to complete it (this is the existing interactive mode in `docs/architecture/browser-management.md` section 7).
+- No CAPTCHA or second-factor automation of any kind. If a challenge appears, stop the automated flow and open a headed browser on the same profile for the human to complete it (this is the existing interactive mode in `docs/architecture/browser-management.md` section 8).
 - No `AddInitScriptAsync` overrides of `navigator.*` or `window.chrome`.
 - No User-Agent, client-hint or `Sec-` header overrides.
 - No `IgnoreAllDefaultArgs`, no `--no-sandbox` in `Args`, no `--disable-web-security`, no proxy rotation, no VPN.
@@ -317,7 +317,7 @@ The user's goal is a complete local archive and an account that stays alive. An 
 7. **Patchright .NET compatibility with MailBridge's exact workload** (persistent context + `RouteAsync`/`OnResponse` capture + `Download.SaveAsAsync` + long-running service) is untested here. Verify with a spike on a test account before adopting, including issue #9's `TargetClosedException`.
 8. **Patchright .NET 1.66.0 against Microsoft.Playwright 1.66.1 API**: the .NET package is one patch version behind. Verify that every API MailBridge uses exists in 1.66.0 or wait for 1.66.1 to reach NuGet.
 9. **Whether the `Runtime.enable` leak matters on the Chromium build Playwright 1.66.1 ships.** The classic `Error.stack` getter variant stopped firing after the May 2025 V8 change (CROSS-REFERENCE: Castle, cdpfleet); timing differences and other variants are reported. Verify against the actual bundled Chromium with a detector such as rebrowser-bot-detector if this becomes a decision input.
-10. **Whether a headed Chrome session can run under the deployment targets** (Windows Service Session 0, headless Linux). Headed needs a desktop session or a virtual display; the existing `browser-management.md` section 10 already flags this.
+10. **Whether a headed Chrome session can run under the deployment targets** (Windows Service Session 0, headless Linux). Headed needs a desktop session or a virtual display; the existing `browser-management.md` section 11 already flags this.
 11. **Whether CaptchaFox or reCAPTCHA is used by any other mail.com host** (for example `settings-cats.mail.com` or `oauth2.mail.com` beyond the pages probed). Not observed.
 
 ---

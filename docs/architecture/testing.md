@@ -54,6 +54,16 @@ towards coverage of straightforward code paths.
   supports it, and the direction is recorded.
 - A provider outage produces backoff, not a hot loop.
 
+### Identity and transport
+
+- A message moved on the provider, where the provider identifier changes,
+  results in one logical message with updated folder membership, not a
+  duplicate.
+- A transport switch does not duplicate a message.
+- The same message in two folders is listed in both folders.
+- A fidelity upgrade does not replace the bytes behind an existing local
+  UID.
+
 ### Protocol behaviour
 
 - IMAP, POP3 and SMTP are exercised over real TCP sockets with a real TLS
@@ -70,13 +80,46 @@ towards coverage of straightforward code paths.
 - POP3: transaction and update semantics; an interrupted session does not
   delete messages.
 
+Thunderbird is the interoperability gate for the first release. The
+following checklist is the acceptance suite for the Outlook desktop gate in
+a later milestone, and covers the specific behaviours minimal IMAP servers
+get wrong:
+
+- `ID`: the `ID` command is accepted and answered with a valid untagged `ID`
+  response.
+- `CAPABILITY`: the advertised set changes correctly after TLS and after
+  authentication, and `STARTTLS` is never advertised on an encrypted
+  connection.
+- `SELECT`: the response carries `UIDVALIDITY`, `UIDNEXT`, `FLAGS`,
+  `PERMANENTFLAGS`, `EXISTS` and `RECENT`.
+- `ENVELOPE` and `BODYSTRUCTURE`: strict grammar for multipart,
+  `message/rfc822`, RFC 2047 encoded words, attachments and malformed MIME.
+- `FETCH`: `BODY.PEEK[HEADER.FIELDS (...)]`, partial ranges such as
+  `<0.2048>`, multiple items in one fetch, and exact literal lengths.
+- `STORE`: `.SILENT` and flag lists are handled correctly.
+- `EXPUNGE`: untagged `EXPUNGE` responses and sequence number renumbering
+  are correct, and `CLOSE` emits no untagged `EXPUNGE`.
+- `UID EXPUNGE`: supported as advertised.
+- `MOVE`: returns `COPYUID` and untagged `EXPUNGE` responses in the correct
+  order.
+- `APPEND`: flags, internal date and `APPENDUID` are returned correctly.
+- `SEARCH`: date-only comparisons, `OR`, `NOT`, `HEADER`, `TEXT` and `BODY`.
+- `IDLE`: continuation, `DONE` and unsolicited updates.
+- Mailbox names and listing: modified UTF-7 mailbox names, case insensitive
+  `INBOX`, the hierarchy delimiter and `\Noselect`.
+- `UIDPLUS`: the responses are present whenever the capability is
+  advertised.
+
 ### Interoperability
 
 Compatibility is checked with independent client implementations, not only
-with our own code. The planned clients are Thunderbird (cross platform), a
-Python IMAP client, and a minimal hand written client for protocol edge
-cases. Where a commercial client cannot be automated, the check is performed
-manually and recorded in the milestone 10 verification notes.
+with our own code. The first release is validated against Thunderbird (cross
+platform). The other clients are validated later: Outlook desktop is the
+gate for the checklist above in a later milestone, mobile clients are checked
+in a later milestone, and a Python IMAP client and a minimal hand written
+client cover protocol edge cases. Where a commercial client cannot be
+automated, the check is performed manually and recorded in the milestone 10
+verification notes.
 
 ### Queue and submission
 
@@ -86,6 +129,12 @@ manually and recorded in the milestone 10 verification notes.
 - Reconciliation resolves an uncertain item by finding it in the provider sent
   folder.
 - A retry after a crash does not submit twice.
+- A crash before the provider accepts: on recovery the message is not sent
+  twice and ends in a state the operator can resolve.
+- A crash after the provider accepts but before the response is written: the
+  message is not sent twice and ends in a state the operator can resolve.
+- A crash during sent folder reconciliation: the message is not sent twice
+  and ends in a state the operator can resolve.
 
 ### Forwarding
 
@@ -115,10 +164,22 @@ manually and recorded in the milestone 10 verification notes.
 - Path traversal attempts against the payload store, export destinations and
   attachment identifiers are rejected.
 - Message size, part count and MIME depth limits are enforced.
-- The dashboard does not render unsanitised message or provider HTML.
+- The dashboard renders no message HTML at all in the first release, and
+  never renders provider supplied HTML as markup.
 - Logs and diagnostic exports contain no credential material.
 - The SMTP server cannot be used as an open relay.
 - Local protocol credentials are stored hashed and are not recoverable.
+
+### Account survival
+
+- An authentication failure produces exactly one login attempt, and the
+  account then enters the state that needs an operator (`NeedsOperator`).
+- An expired session never triggers a login.
+- An account with two-factor authentication never attempts a login without an
+  operator present.
+- A forwarding rule activated at a given time forwards a message received
+  after that time and does not forward one received before it.
+- The send cap queues the excess rather than dropping it.
 
 ### Recovery
 
@@ -130,25 +191,62 @@ manually and recorded in the milestone 10 verification notes.
 - Insufficient disk space during a write is handled as a temporary failure,
   not a corrupt archive.
 
+### Scale
+
+- With at least 100,000 metadata rows and a payload store of several thousand
+  messages, folder listing, a message fetch, a search and a synchronisation
+  pass stay within a stated time budget and do not load message bodies into
+  memory.
+
 ### Cross platform
 
 The same test suite runs on Windows and Linux. Platform specific behaviour
 (file permissions, service installation, path handling) has its own tests
 guarded by an operating system check.
 
-## 4. Architecture tests
+## 4. Fuzzing and hostile input
+
+The IMAP, POP3 and SMTP parsers accept untrusted input in the same process as
+the dashboard and the synchronisation engine, so a parser defect is a
+whole-process defect.
+
+- The IMAP, POP3 and SMTP command parsers are fuzzed with malformed,
+  truncated and hostile input, in addition to the deterministic corpus that
+  runs in the ordinary test suite.
+- The parsers enforce strict limits on command line length, literal length
+  and the number of literals per command.
+- An idle timeout and a maximum transaction lifetime are enforced per
+  connection.
+- A per connection memory bound is enforced.
+- A test runs the parser fuzz corpus in a separate process and asserts that
+  the service survives it, so a parser defect cannot take down the host.
+
+## 5. Architecture tests
 
 Automated checks that the layering holds, because layering is easy to break
-accidentally:
+accidentally. The project graph and the rules are in
+[ADR-0012](../decisions/ADR-0012-layering-and-project-graph.md):
 
-- `MailBridge.Core` references no project and no package outside the base
-  class library and `Microsoft.Extensions.*`.
-- No project except `MailBridge.Service` references `MailBridge.Providers.MailCom`.
-- `MailBridge.Cli` references the shared contracts and the API client only.
-- The storage layer is the only project that references `Microsoft.Data.Sqlite`.
-- The browser layer is the only project that references Playwright.
+- `MailBridge.Core` references no other MailBridge project. Its package
+  references are the base class library, `Microsoft.Extensions.*` and
+  MimeKit.
+- `MailBridge.Application`, `MailBridge.Protocols`, `MailBridge.Forwarding`
+  and `MailBridge.Migration` reference no provider implementation.
+- Only `MailBridge.Service` references `MailBridge.Providers.MailCom`.
+- `MailBridge.Dashboard` references `MailBridge.Core` and
+  `MailBridge.Application`, not `MailBridge.Service`.
+- `MailBridge.Cli` references `MailBridge.Core`, `MailBridge.Application` and
+  `MailBridge.Storage` for the offline read-only path, and none of
+  `MailBridge.Sync`, `MailBridge.Forwarding`, `MailBridge.Migration`,
+  `MailBridge.Browser`, `MailBridge.Providers.MailCom` or
+  `MailBridge.Service`.
+- Only `MailBridge.Storage` references `Microsoft.Data.Sqlite`.
+- Only `MailBridge.Browser` references Playwright.
+- The solution builds with these references and no reference cycle.
+- A test asserts that the CLI's offline read-only queries produce the same
+  archive results as the equivalent online command.
 
-## 5. Fixtures
+## 6. Fixtures
 
 - Synthetic mail corpus generated by a fixture builder: plain text, HTML,
   multipart alternative, multipart mixed with attachments, inline images,
@@ -162,7 +260,7 @@ accidentally:
   deterministic folders, messages, attachments, pagination and failure
   injection.
 
-## 6. Failure injection
+## 7. Failure injection
 
 Failure scenarios are not simulated by mocking the code under test. They are
 produced by breaking the environment:
@@ -176,7 +274,7 @@ produced by breaking the environment:
 - Serve a duplicate page.
 - Exceed the connection limit.
 
-## 7. Coverage
+## 8. Coverage
 
 Coverage percentage is not a target. The measure of test quality is the
 acceptance criteria list in the roadmap, which is checked item by item before

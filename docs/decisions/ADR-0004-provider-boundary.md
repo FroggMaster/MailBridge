@@ -3,6 +3,10 @@
 - **Status:** Accepted
 - **Date:** 2026-12-20
 - **Decision owners:** MailBridge maintainer
+- **Partially superseded by:** [ADR-0007](ADR-0007-transport-fidelity.md)
+  (capability discovery is now per transport) and
+  [ADR-0012](ADR-0012-layering-and-project-graph.md) (the project graph and
+  the `Core` dependency rule)
 
 ## Context
 
@@ -46,17 +50,18 @@ model.** There is no separate abstractions project.
 
 ### Dependency direction
 
-```text
-MailBridge.Core            domain model + provider contracts + storage contracts
-    ^          ^          ^
-    |          |          |
-Browser   Providers.MailCom   Storage
-```
+The project graph and every project reference rule are defined by
+[ADR-0012](ADR-0012-layering-and-project-graph.md), which supersedes the sketch
+previously drawn here. The invariant this record keeps is the one that
+protects the boundary: `MailBridge.Core` references no other MailBridge
+project.
 
 `MailBridge.Core` references nothing provider specific. It references no
-browser automation library, no mail library and no database library. Its only
-external dependencies are the .NET base class library and
-`Microsoft.Extensions.*` for logging, options and dependency injection.
+browser automation library and no database library. Its external dependencies
+are only the .NET base class library, `Microsoft.Extensions.*` for logging,
+options and dependency injection, and MimeKit. MimeKit is permitted in the
+core because the shared MIME builder is a domain concern; ADR-0012 records
+that decision and its reason.
 
 Concrete providers reference `MailBridge.Core` and whatever else they need
 (for example the browser automation library). Nothing references a concrete
@@ -97,6 +102,12 @@ and adapts:
   somewhere deep in the stack.
 - Capabilities are declared, not discovered by trial. A provider that can
   create folders says so.
+
+The flat capability set described in this section is superseded by
+[ADR-0007](ADR-0007-transport-fidelity.md). Capabilities belong to a transport,
+not to a provider, and the core asks the active transport for the capability it
+needs. Unsupported operations are still reported by name; they now also name
+the transport that lacks them.
 
 ### Provider instances
 
@@ -164,7 +175,8 @@ dynamic loading.
 - A test provider implementing only a subset of capabilities is registered and
   the core reports the unsupported operations rather than throwing at the call
   site.
-- An architecture test asserts that `MailBridge.Core` does not reference any
-  project other than the base class library and `Microsoft.Extensions.*`.
+- An architecture test asserts the ADR-0012 rule: `MailBridge.Core` references
+  no other MailBridge project, and its external dependencies are only the base
+  class library, `Microsoft.Extensions.*` and MimeKit.
 - An architecture test asserts that no project except the composition root
   references `MailBridge.Providers.MailCom`.

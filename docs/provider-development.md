@@ -61,10 +61,35 @@ Each capability is a separate interface:
 | `IMessageSubmitter` | send a message |
 | `IProviderHealthProbe` | report provider side health |
 
-Implement only what the provider genuinely supports. A missing interface is
-how the application learns that an operation is unsupported, and the
-dashboard and the CLI then say so explicitly instead of failing at the call
-site.
+**The capability interfaces are implemented by the transport, not by the
+provider.** A transport that cannot move a message does not implement
+`IMessageOrganiser`, and does not list that capability. The transport
+exposes them through a session:
+
+```csharp
+public interface IProviderTransportSession
+{
+    IProviderAuthentication Authentication { get; }
+    IFolderProvider? Folders { get; }
+    IMessageLister? Messages { get; }
+    IMessageReader? Reader { get; }
+    IMessageStateWriter? State { get; }
+    IMessageOrganiser? Organiser { get; }
+    IDraftProvider? Drafts { get; }
+    ISentMessageProvider? Sent { get; }
+    IMessageSubmitter? Submitter { get; }
+    IProviderHealthProbe? Health { get; }
+}
+```
+
+A capability the transport does not implement is a `null` service, not a
+method that throws. The core reports it as unsupported, by name and with
+the transport that lacks it, so the dashboard and the CLI can say so
+explicitly instead of failing at the call site.
+
+This also means a provider with two transports does not have to implement the
+union of every capability, and the two transports never share a session, a
+cookie jar or a credential.
 
 ## 4. Transports and fidelity
 
@@ -95,6 +120,31 @@ belongs in the provider.
 Never fabricate `Received`, `DKIM-Signature`, `ARC-Seal` or
 `Authentication-Results`. Those describe a transport path that did not happen,
 and a client that trusts them is being misled.
+
+### Identity is local, provider identifiers are only lookup keys
+
+There is no provider-wide message identifier, so a provider must not present
+one as if there were. The permanent identity of a message is local.
+
+- The provider exposes a key, and the core stores it in a transport scoped
+  lookup table that maps it to the local message id.
+- A protocol transport's key is the folder UID pair, scoped by the folder's
+  UID validity.
+- A web transport's key is whatever the surface exposes, and the shape is
+  recorded once the live capture establishes it.
+- When a message moves and the provider issues a new key, the provider
+  reports the move in a way the core can link to the existing message. Where
+  the provider offers `COPYUID` or `UIDPLUS`, use it. Where it does not, the
+  core reconciles, and the reconciliation must never rely on the
+  `Message-ID` header alone.
+
+### A fidelity upgrade is a new version, not a replacement
+
+If the provider later serves the original MIME for a message that was
+reconstructed, the bytes behind the existing local UID do not change.
+IMAP UIDs identify immutable data, and a client caches by UID. The original
+is stored as a new version, and applying it means a new local UID or a
+UID validity change, whichever the operator selects.
 
 ## 5. Working out what the provider actually does
 
@@ -162,12 +212,18 @@ What the provider must guarantee:
 - The traversal does not skip or duplicate a message when it is resumed.
 - A message that arrives during a traversal does not shift the window in a
   way that loses an older message.
+- **An invalid or expired token is reported as such**, not silently treated
+  as the end of the folder. The core then restarts the folder from the
+  beginning and relies on the storage layer's duplicate detection.
 
-The last point is the one that goes wrong in practice. If the provider
-orders by arrival time and the clock is the server's, a message that arrives
-late can be missed by a timestamp cursor. Where that is a risk, the provider
-compensates by overlapping the window and relying on the storage layer's
-duplicate detection.
+The last point in the previous list is the one that goes wrong in practice.
+If the provider orders by arrival time and the clock is the server's, a
+message that arrives late can be missed by a timestamp cursor. Where that is
+a risk, the provider compensates by overlapping the window and relying on
+the storage layer's duplicate detection. A page that comes back empty, or
+with a shape the provider does not recognise, must be an error rather than
+an empty page, because an empty page that advances the cursor loses mail
+silently.
 
 ## 7. Read state and flags
 
@@ -202,6 +258,35 @@ drops while the provider is deciding, the provider may or may not have
 accepted the message. Reporting `Accepted` risks a duplicate. Reporting
 `Rejected` risks a silent loss. Report `Uncertain` and let the
 reconciliation step resolve it against the provider's sent folder.
+
+### The reconciliation key
+
+Reconciliation needs something that survives the round trip. There are three
+cases, and the provider should say which one it is:
+
+1. **The transport preserves an explicit identifier.** The transport accepts
+   an `X-MailBridge-Submission-Id` header or an explicit `Message-ID`, and
+   echoes it into the sent folder. Reconciliation is an exact match.
+2. **The transport preserves a composite.** The recipient set, the subject,
+   the body hash and the attachment hashes come back. Reconciliation is a
+   bounded match on those, within a time window.
+3. **The transport preserves nothing identifiable.** Then the guarantee is
+   at most once: an uncertain submission is never retried automatically and
+   is left for the operator to resolve, because sending it twice is worse
+   than asking.
+
+Say which case applies. The core does not guess.
+
+### Feature support is checked before acceptance
+
+A transport that cannot represent a feature must reject the message before
+the SMTP client is told it was accepted, with a clear permanent failure
+reason. A submission that is accepted and then silently loses a Bcc, an
+inline image, a calendar part or a custom header is worse than a refusal,
+because the sender believes it was sent.
+
+The provider declares what it cannot represent, and the submission path
+validates against that declaration.
 
 ## 9. Rules
 

@@ -10,8 +10,11 @@ findings and operational procedures.
 
 ## Status
 
-The project is in **Milestone 1: Research and Feasibility**. Nothing described
-in the specification is implemented yet unless the corresponding document below
+**Milestone 1: Research and Feasibility is complete apart from the live
+capture gate.** The live capture against the maintainer's own account has not
+been run; it is the remaining gate before milestone 2 closes. Application code
+has not started except for the provider probe tool. Nothing else described in
+the specification is implemented yet unless the corresponding document below
 says so explicitly. Documents are labelled with their status:
 
 | Label | Meaning |
@@ -50,6 +53,8 @@ says so explicitly. Documents are labelled with their status:
 
 Architecture decision records live in [decisions/](decisions/). Each record is
 immutable once accepted; a later record supersedes it rather than editing it.
+The ADR index, including resolved and open questions, is
+[decisions/README.md](decisions/README.md).
 
 | ID | Title |
 | --- | --- |
@@ -62,6 +67,9 @@ immutable once accepted; a later record supersedes it rather than editing it.
 | ADR-0007 | Provider transport abstraction and message fidelity contract |
 | ADR-0008 | Compliance posture for automated webmail access |
 | ADR-0009 | Protection of recoverable secrets at rest |
+| ADR-0010 | Browser automation posture and request budget |
+| ADR-0011 | Account survival policy |
+| ADR-0012 | Layering and project graph |
 
 ### Operations
 

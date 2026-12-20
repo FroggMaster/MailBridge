@@ -13,6 +13,7 @@ MailBridge holds several categories of secret:
 | Provider account password | sometimes | needed to re-authenticate a session automatically rather than demanding a human every time |
 | Browser session state | not as a value | the browser profile directory holds live session material |
 | Local protocol credentials | not | verified against a salted hash, as they are one-way by design |
+| Administrator password | not | verified against a salted hash, one-way by design |
 | SMTP relay credentials | yes | needed to authenticate to an external relay |
 | Management API token | yes | needed by the CLI |
 | MailBridge master key | yes | protects the recoverable secrets above |
@@ -73,8 +74,13 @@ master key
 | Platform | Primary | Fallback | Notes |
 | --- | --- | --- | --- |
 | Windows | DPAPI, `CurrentUser` scope, so the key is readable only by the service account | DPAPI `LocalMachine` scope, chosen at install time when the service runs as a local system account | The scope is decided once at installation and recorded, so a later run cannot silently change it |
-| Linux with a `systemd` credential | `systemd` `LoadCredential`, supplying the key from a file the administrator controls, or from `LoadCredentialEncrypted` | none | The strongest option, because the key never exists in the service's own data directory |
-| Linux without either | a key file with `0600` permissions in the data directory, owned by the service account | none | The service logs a warning at startup that the key protection is equivalent to file permissions alone |
+| Linux | a `systemd` `LoadCredential` or `LoadCredentialEncrypted` supplied credential, from a file the administrator controls | a key file with `0600` permissions in the data directory, owned by the service account | The kernel keyring is not used, because a headless service normally has no unlocked keyring |
+
+The kernel keyring is not relied on. A headless `systemd` service normally has
+no unlocked keyring, so relying on it would leave the primary deployment with
+no way to protect the master key. When no `systemd` credential is supplied,
+the service falls back to the key file and logs a warning at startup that the
+key protection is equivalent to file permissions alone.
 
 The fallback is not an accident of the implementation. It is the documented
 behaviour of a self-hosted service on a machine where the operator is the
@@ -84,17 +90,42 @@ administrator, and it is stated in the deployment guide in those words.
 
 `Meziantou.Framework.Win32.CredentialManager` is used, when present, to
 store the master key under a service-account-scoped generic credential rather
-than in the data directory. This is an optional hardening step on Windows.
-It is not required for correctness, because DPAPI already binds the key to
-the account.
+than in the data directory. This is an optional hardening step on Windows
+only. It has no Linux equivalent in this design, and the Linux path is the
+`systemd` credential or the key file. It is not required for correctness,
+because DPAPI already binds the key to the account.
 
-### Local protocol credentials
+### Local protocol credentials and the administrator password
 
-These are never recoverable. They are stored as a salted hash using Argon2id,
-with PBKDF2-HMAC-SHA256 as the portable fallback. The parameters, the salt
-and the hash are stored together; the plaintext is never written anywhere.
+These are never recoverable. In the first release they are hashed with
+PBKDF2-HMAC-SHA256, with explicit parameters:
 
-Per account, so one account's local password does not unlock another.
+- at least 600,000 iterations,
+- a 32 byte cryptographically random salt per credential,
+- a 32 byte derived key,
+- a constant time comparison.
+
+The parameters, the salt and the hash are stored alongside the hash, so the
+hash format can be upgraded without a migration of every credential. The
+plaintext is never written anywhere.
+
+PBKDF2-HMAC-SHA256 is chosen for the first release because the dependency
+evaluation found no vetted Argon2 package for .NET in the evaluated set.
+PBKDF2-HMAC-SHA256 requires no new dependency and is acceptable to
+FIPS-constrained environments. Argon2id is the intended later upgrade, when a
+vetted package has been evaluated.
+
+Per account, so one account's local password does not unlock another. The
+administrator password is a separate credential, hashed with the same
+algorithm and parameters.
+
+### Management API token and administrator password
+
+The management API token is a recoverable secret. It is stored with the same
+envelope encryption as the provider password and the SMTP relay password. The
+administrator password is not recoverable: it is stored as a hash with the
+same algorithm and parameters as the local protocol credentials, and the
+plaintext is never written anywhere.
 
 ### Browser session state
 
@@ -132,6 +163,13 @@ with every category of secret configured contains none of them.
 is unavailable in the primary Linux deployment, which is a headless
 `systemd` service, so the application would have no way to store a provider
 password at all on the platform that matters most.
+
+**Use Argon2id as the first release password hash.** Deferred, not rejected.
+The dependency evaluation found no vetted Argon2 package for .NET in the
+evaluated set, while PBKDF2-HMAC-SHA256 requires no new dependency and is
+acceptable to FIPS-constrained environments. Argon2id is the intended later
+upgrade, and because the parameters are stored alongside the hash, the change
+does not require a migration of every credential.
 
 **Store secrets unencrypted and rely on filesystem permissions.** Rejected.
 It is the same protection as the file-based key fallback, applied to every
@@ -182,3 +220,8 @@ would be encryption without a key.
   secrets.
 - A test asserts that changing the master key re-encrypts every record and
   leaves the old ciphertext unreadable.
+- A test asserts that a stored local protocol credential and the administrator
+  password record the algorithm, iteration count, 32 byte salt and 32 byte
+  derived key, and that a wrong password fails verification.
+- A test asserts that the management API token is stored encrypted and is
+  absent from the metadata database as plaintext.

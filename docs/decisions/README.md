@@ -15,6 +15,8 @@ One file per decision. Format and rules are defined in
 | [ADR-0008](ADR-0008-compliance-posture.md) | Compliance posture for automated webmail access | Accepted | 2026-12-20 |
 | [ADR-0009](ADR-0009-credential-protection.md) | Protection of recoverable secrets at rest | Accepted | 2026-12-20 |
 | [ADR-0010](ADR-0010-browser-posture.md) | Browser automation posture and request budget | Accepted | 2026-12-20 |
+| [ADR-0011](ADR-0011-account-survival.md) | Account survival policy | Accepted | 2026-12-20 |
+| [ADR-0012](ADR-0012-layering-and-project-graph.md) | Layering and project graph | Accepted | 2026-12-20 |
 
 ## Resolved questions
 
@@ -40,3 +42,6 @@ downstream, so they are surfaced rather than decided silently.
 | OQ-09 | What is the request budget for the web transport, in requests per minute and messages per hour, and what is the stop-after-N-failures threshold? | Resolved in ADR-0010. See the resolved questions table above. |
 | OQ-10 | Does `navigator-lxa.mail.com/login/lightmailer_fallback` still serve a no-JavaScript webmail? The SPA login page carries a `<noscript>` fallback to that path, and the old `lightmailer.mail.com` host it resembles no longer resolves. If it works, it is a far more robust transport than DOM automation. | Provider transport set, milestone 2 | Maintainer, via the live capture |
 | OQ-11 | Does mail.com ever present a CAPTCHA on the password login form, and does the authenticated application load one for specific actions such as sending? No CAPTCHA was found on any login surface, and the content security policies of the login hosts do not currently allow the CaptchaFox or reCAPTCHA script hosts. | Challenge handling in the web transport | Maintainer, via the live capture |
+| OQ-12 | How large is the mailbox in practice, and how much of it does the operator actually need in the first release? The initial synchronisation is date-limited by default, and the window is configurable, so this sets the default and the expected duration of the first archive. | Milestone 4 scope and duration | Maintainer |
+| OQ-13 | Is the mailbox address itself being retired by the provider, or only the free tier features? If the address is going, the priority order changes: forward and migrate first, and treat the local archive as the fallback rather than the deliverable. | Product priority order | Maintainer |
+| OQ-14 | Which Windows service account identity runs the service? It determines the DPAPI scope, and therefore whether the master key survives a change of account. | Milestone 10 deployment packaging | Maintainer |
