@@ -9,8 +9,20 @@ One file per decision. Format and rules are defined in
 | [ADR-0002](ADR-0002-runtime-composition.md) | Runtime composition and process topology | Accepted | 2026-12-20 |
 | [ADR-0003](ADR-0003-storage-split.md) | Metadata store and raw message storage split | Accepted | 2026-12-20 |
 | [ADR-0004](ADR-0004-provider-boundary.md) | Provider abstraction boundary | Accepted | 2026-12-20 |
-| [ADR-0005](ADR-0005-embedded-protocol-servers.md) | Implementation strategy for the embedded IMAP, POP3 and SMTP servers | Proposed | 2026-12-20 |
+| [ADR-0005](ADR-0005-embedded-protocol-servers.md) | Implementation strategy for the embedded IMAP, POP3 and SMTP servers | Accepted | 2026-12-20 |
 | [ADR-0006](ADR-0006-control-plane.md) | Control plane: dashboard and CLI over one service | Accepted | 2026-12-20 |
+| [ADR-0007](ADR-0007-transport-fidelity.md) | Provider transport abstraction and message fidelity contract | Accepted | 2026-12-20 |
+| [ADR-0008](ADR-0008-compliance-posture.md) | Compliance posture for automated webmail access | Accepted | 2026-12-20 |
+| [ADR-0009](ADR-0009-credential-protection.md) | Protection of recoverable secrets at rest | Accepted | 2026-12-20 |
+
+## Resolved questions
+
+| ID | Question | Resolution | Decided in |
+| --- | --- | --- | --- |
+| OQ-01 | Does Mail.com need the browser transport at all, given that it publishes official IMAP, POP3 and SMTP servers? | Yes, and decisively. Official protocol access is a **Premium-only** feature, so free accounts have no protocol access whatsoever. Both transports are built: the protocol transport where it exists, the web transport where it does not. | ADR-0007, ADR-0008 |
+| OQ-02 | Is a permissively licensed, maintained embedded IMAP server available for modern .NET? | No. The only permissive candidate is `LumiSoft.Net.dll` 10.8.0, a single-maintainer, three-star project whose IMAP server was rewritten two months before the evaluation, with no published client interop. The protocol servers are implemented in house, with LumiSoft retained as the documented fallback behind an internal server abstraction. | ADR-0005 |
+| OQ-03 | Are provider messages retrievable as original RFC 822 source, or only reconstructed? | Per transport, and recorded per message. The protocol transport returns original MIME. The web transport returns a reconstructed MIME document that preserves the body bytes, the attachments and a documented subset of headers, and declares itself with provenance headers. Fidelity is stored per message so a transport upgrade is visible. | ADR-0007 |
+| OQ-04 | Which credential protection mechanism is the default on Linux, where a headless service usually has no unlocked keyring? | A file-based master key with restrictive permissions and AES-GCM, with the platform keyring and `systemd` `LoadCredential` used where they are actually available. DPAPI on Windows, scoped to the service account. | ADR-0009 |
 
 ## Open questions
 
@@ -19,7 +31,8 @@ downstream, so they are surfaced rather than decided silently.
 
 | ID | Question | Blocks | Owner |
 | --- | --- | --- | --- |
-| OQ-01 | Does Mail.com need the browser transport at all, given that it publishes official IMAP, POP3 and SMTP servers? If the browser transport is only needed for archival beyond quota or for provider outages, that is a materially different product. | ADR-0005 scope, milestone 4 scope | Maintainer |
-| OQ-02 | Is a permissively licensed, maintained embedded IMAP server available for modern .NET? If not, the protocol servers are implemented in house and milestone 5 grows accordingly. | ADR-0005 | Maintainer |
-| OQ-03 | Are provider messages retrievable as original RFC 822 source, or only as rendered content plus separate attachments? The answer determines whether the archive is byte faithful or reconstructed. | Storage fidelity, forwarding formats, migration | Maintainer |
-| OQ-04 | Which credential protection mechanism is the default on Linux, given that a headless service has no session keyring in most deployments? | ADR-0007 (not yet written) | Maintainer |
+| OQ-05 | Does the mail.com webmail expose original RFC 822 source anywhere (a "show original", "download .eml" or equivalent API field)? If it does, the web transport's fidelity becomes `OriginalMime` rather than `Reconstructed`. | ADR-0007 fidelity level for the web transport, milestone 2 | Maintainer, via the live capture |
+| OQ-06 | Is the mail.com mobile "Trinity" JSON API usable by a free-tier account, and is it a viable third transport? It is documented only by an unofficial SDK and needs the provider's own app client identity. | Milestone 2 scope, provider transport set | Maintainer, via the live capture |
+| OQ-07 | Which Windows service account identity runs the service? It determines the DPAPI scope, the Credential Manager visibility and the filesystem permissions for the browser cache and the account profiles. | Milestone 10 deployment packaging | Maintainer |
+| OQ-08 | Does headless Chromium run reliably under a Windows Service session 0 on x64? Publicly this is not documented as supported, and the only related issue was closed as not planned. A failure here changes the deployment model for the browser worker. | Milestone 3 browser layer, milestone 10 Windows deployment | Maintainer, via a spike |
+| OQ-09 | What is the request budget for the web transport, in requests per minute and messages per hour, and what is the stop-after-N-failures threshold? | Milestone 4 synchronisation rates | Maintainer, informed by research/browser-detection.md |

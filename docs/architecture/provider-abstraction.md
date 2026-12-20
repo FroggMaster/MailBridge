@@ -3,7 +3,9 @@
 Status: **Milestone 1, working design.** The contract set described here is
 the design that will be implemented in milestone 3 and 4. See
 [ADR-0004](../decisions/ADR-0004-provider-boundary.md) for the decision and
-its rationale.
+its rationale, and
+[ADR-0007](../decisions/ADR-0007-transport-fidelity.md) for the transport
+dimension and the fidelity contract that this document now includes.
 
 ## 1. Purpose
 
@@ -17,29 +19,68 @@ The abstraction hides that difference behind a small set of capabilities, so
 that the synchronisation engine, the storage layer, the protocol servers, the
 forwarding engine and the migration engine are written once.
 
-## 2. Contract set
+## 2. The transport dimension
+
+A provider may be able to reach the same mailbox through more than one
+mechanism, and those mechanisms are not equivalent. For mail.com, the
+official IMAP and SMTP servers exist only on a paid Premium tier, while the
+webmail surface is available to every account but returns reconstructed
+messages and a reduced command set. ADR-0007 therefore makes the transport a
+first-class part of the contract:
+
+```csharp
+public interface IProviderTransport
+{
+    string TransportId { get; }                    // stable slug, for example "imap", "web"
+    TransportFidelity Fidelity { get; }            // OriginalMime or Reconstructed
+    IReadOnlyList<ProviderCapability> Capabilities { get; }
+    Task<bool> IsAvailableAsync(AccountContext context, CancellationToken ct);
+}
+```
+
+A provider exposes one or more transports. Each transport declares its own
+capabilities and its own fidelity. The core asks the provider for its active
+transport, then asks that transport what it can do. Unsupported operations
+are reported by name, together with the transport that lacks them.
+
+Fidelity is recorded per stored message, because a transport switch, or a
+provider change partway through an archive, produces a mixed archive.
+
+For mail.com the transport set is expected to be:
+
+| Transport | Availability | Fidelity | Used for |
+| --- | --- | --- | --- |
+| `imap` | Premium accounts with POP3 and IMAP enabled | `OriginalMime` | Preferred. Byte-exact messages, bidirectional flags and moves |
+| `web` | Every account, when enabled | `Reconstructed` | Free accounts, and accounts whose protocol access is switched off |
+
+A third candidate, the provider's mobile JSON API, is evaluated during
+milestone 2 (OQ-06) and added only if the live capture shows it works for a
+free account.
+
+## 3. Contract set
 
 All contracts live in `MailBridge.Core`, in the namespace
 `MailBridge.Core.Providers`.
 
-### 2.1 Descriptor
+### 3.1 Descriptor
 
 ```csharp
 public interface IProviderDescriptor
 {
     string ProviderId { get; }            // stable slug, for example "mailcom"
     string DisplayName { get; }
-    ProviderCapabilities Capabilities { get; }
+    IReadOnlyList<IProviderTransport> Transports { get; }
     ProviderConfigurationSchema ConfigurationSchema { get; }
 }
 ```
 
 `ProviderCapabilities` is an immutable set of flags plus an optional
-description per capability. The registry validates at startup that the
-descriptor's declared capabilities match the interfaces the concrete provider
-actually implements, and fails fast on a mismatch.
+description per capability, and it is owned by a transport rather than by the
+provider. The registry validates at startup that the transports a provider
+declares match the interfaces it actually implements, and fails fast on a
+mismatch.
 
-### 2.2 Authentication
+### 3.2 Authentication
 
 ```csharp
 public interface IProviderAuthentication
@@ -65,7 +106,7 @@ public sealed record SessionState(
 to defeat a challenge. It surfaces the account as "needs authentication" in
 the dashboard, and the operator completes the challenge in a headed browser.
 
-### 2.3 Folders
+### 3.3 Folders
 
 ```csharp
 public interface IFolderProvider
@@ -82,7 +123,7 @@ Folders carry a stable provider identifier, a display path, a parent
 identifier and a flag set. Whether a folder is provider backed or local only
 is recorded in storage, not inferred from the provider.
 
-### 2.4 Message listing
+### 3.4 Message listing
 
 ```csharp
 public interface IMessageLister
@@ -115,7 +156,7 @@ stores it verbatim and hands it back. This is what allows an incremental
 fetch to be provider agnostic without the core understanding the provider's
 ordering semantics.
 
-### 2.5 Message reading
+### 3.5 Message reading
 
 ```csharp
 public interface IMessageReader
@@ -136,10 +177,10 @@ This is the interface where the fidelity question lives. A provider that can
 return the original RFC 822 bytes returns them. A provider that can only
 return rendered content returns a reconstructed document and says so, so the
 loss is recorded rather than hidden. See
-[ADR-0008 (provider message fidelity)](../decisions/) for the treatment once
+[ADR-0007 (transport and fidelity contract)](../decisions/ADR-0007-transport-fidelity.md) for the treatment once
 the mail.com investigation result is known.
 
-### 2.6 State changes
+### 3.6 State changes
 
 ```csharp
 public interface IMessageStateWriter
@@ -155,7 +196,7 @@ public interface IMessageStateWriter
 Bulk operations, because a single message round trip per state change is
 unusably slow against a web provider. The provider decides whether to batch.
 
-### 2.7 Organisation
+### 3.7 Organisation
 
 ```csharp
 public interface IMessageOrganiser
@@ -172,7 +213,7 @@ public interface IMessageOrganiser
 the dashboard offers an explicitly authorised remote delete, and the
 authorisation is recorded in the audit log.
 
-### 2.8 Drafts and sent messages
+### 3.8 Drafts and sent messages
 
 ```csharp
 public interface IDraftProvider
@@ -195,7 +236,7 @@ evidence of what actually happened. The reconciliation step compares the
 outgoing queue against the provider sent folder to resolve the
 "submission uncertain" state.
 
-### 2.9 Submission
+### 3.9 Submission
 
 ```csharp
 public interface IMessageSubmitter
@@ -220,7 +261,7 @@ message. Reporting `Accepted` would risk a duplicate, reporting `Rejected`
 would risk a silent loss. The core marks the queue item uncertain and
 reconciles.
 
-### 2.10 Health
+### 3.10 Health
 
 ```csharp
 public interface IProviderHealthProbe
@@ -232,7 +273,7 @@ public interface IProviderHealthProbe
 Returns reachability, rate limit state, session validity and the provider's
 last observed error, if the provider exposes one.
 
-## 3. Account context
+## 4. Account context
 
 ```csharp
 public sealed record AccountContext(
@@ -248,7 +289,7 @@ The context is the provider's entire view of the world. It has no reference
 to the database, to the protocol servers, or to another account. The provider
 returns domain objects; persistence happens in the core.
 
-## 4. Error model
+## 5. Error model
 
 | Exception | Meaning | Core reaction |
 | --- | --- | --- |
@@ -262,25 +303,31 @@ returns domain objects; persistence happens in the core.
 Every provider exception carries the provider id and the operation name, so
 that errors are attributable without stack inspection.
 
-## 5. Adding a provider
+## 6. Adding a provider
 
 A new provider is added without touching the core, the storage layer, the
 synchronisation engine or the protocol servers.
 
 1. Create `MailBridge.Providers.<Name>` referencing `MailBridge.Core`.
 2. Implement the capability interfaces the provider actually supports.
-3. Implement `IProviderDescriptor` declaring exactly those capabilities.
-4. Register the provider in the registry in `MailBridge.Service`.
-5. Add a configuration section with the provider's own settings.
-6. Write a provider test that drives the provider against sanitised fixtures
+3. Implement one or more `IProviderTransport` objects, each declaring its
+   capabilities and its fidelity. A provider with a single way of reaching
+   the mailbox still declares one transport, so that capability discovery has
+   a uniform shape.
+4. Implement `IProviderDescriptor` declaring exactly those transports.
+5. Register the provider in the registry in `MailBridge.Service`.
+6. Add a configuration section with the provider's own settings, including
+   the transport preference and per transport options.
+7. Write a provider test that drives the provider against sanitised fixtures
    or a recorded, redacted session.
 
 The provider development guide in `docs/` describes the same steps with the
 detail: how to write a fixture based test, how to record a sanitised session
-for replay, how to handle pagination and rate limits, and how to declare
-capabilities honestly.
+for replay, how to handle pagination and rate limits, how to declare
+capabilities honestly, and how to reconstruct MIME when the provider does not
+serve the original source.
 
-## 6. Rules a provider must follow
+## 7. Rules a provider must follow
 
 - **No shared state.** A provider instance belongs to one account. No static
   mutable state, no shared caches across accounts.
@@ -288,15 +335,17 @@ capabilities honestly.
 - **No invented behaviour.** If a capability cannot be implemented reliably,
   it is not declared. An honest "not supported" beats a flaky implementation.
 - **No challenge circumvention.** A provider never attempts to defeat a
-  CAPTCHA or MFA. It reports the requirement and waits.
+  CAPTCHA or MFA. It reports the requirement and waits for the operator.
 - **Bounded work.** Every call takes a cancellation token and honours it.
 - **Bounded concurrency.** The provider respects the browser manager's
   concurrency limits and the account's rate limits.
 - **Idempotency.** Read operations are safe to retry. Submission is not, which
   is why it has an explicit uncertain outcome.
+- **Honest fidelity.** A transport declares whether it serves the original
+  message or a reconstruction, and never claims more fidelity than it has.
 
-## 7. Current status
+## 8. Current status
 
-| Provider | Capabilities confirmed | Evidence |
-| --- | --- | --- |
-| Mail.com | Under investigation | [research/mailcom.md](../research/mailcom.md) |
+| Provider | Transports | Capabilities confirmed | Evidence |
+| --- | --- | --- | --- |
+| Mail.com | `web` (expected `Reconstructed`), `imap` (expected `OriginalMime`, Premium only), mobile JSON API under evaluation | Under investigation, live capture pending | [research/mailcom.md](../research/mailcom.md) |

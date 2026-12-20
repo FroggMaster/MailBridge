@@ -1,0 +1,235 @@
+# ADR-0007: Provider transport abstraction and message fidelity contract
+
+- **Status:** Accepted
+- **Date:** 2026-12-20
+- **Decision owners:** MailBridge maintainer
+
+## Context
+
+The mail.com investigation produced three findings that the original provider
+abstraction in ADR-0004 did not account for.
+
+1. **Official protocol access exists but is a paid feature.** mail.com states
+   that "the use of POP, IMAP and SMTP are mail.com Premium features only"
+   (VERIFIED: support.mail.com/pop-imap/imap/imap.html). Free accounts have
+   no IMAP, POP3 or SMTP at all. For the primary target account type, there
+   is no official protocol transport to fall back on.
+2. **The webmail surface is undocumented.** The logged-in application is a
+   single page application on `navigator-lxa.mail.com`. No public source
+   documents its JSON endpoints. The two open-source projects that targeted
+   the older `lightmailer.mail.com` HTML surface are built on a host that no
+   longer resolves (VERIFIED NXDOMAIN on 2026-12-20, both system DNS and
+   Cloudflare DNS over HTTPS).
+3. **Message fidelity is not uniform.** No raw RFC 822 source field was found
+   in any web or mobile surface (CROSS-REFERENCE). An IMAP transport returns
+   the genuine original message. A web transport can only return rendered
+   content plus separately fetched attachments, which has to be reassembled
+   into a MIME document with a stated loss list.
+
+A single provider therefore has to be able to reach the same mailbox through
+two mechanisms with materially different capabilities and materially different
+fidelity, and the rest of the application has to work with whichever one is in
+use without caring which.
+
+ADR-0004 modelled a provider as one set of capabilities. That model cannot
+express "read folders and messages, but not move them, and the messages are
+reconstructed" versus "read and move, with original MIME".
+
+## Decision
+
+**A provider exposes one or more transports. Each transport declares its own
+capabilities and its own fidelity level. The core selects a transport and
+records the fidelity of every stored message.**
+
+### Transport contract
+
+```csharp
+public interface IProviderTransport
+{
+    string TransportId { get; }                    // stable slug, for example "imap", "web"
+    TransportFidelity Fidelity { get; }            // declared, see below
+    IReadOnlyList<ProviderCapability> Capabilities { get; }
+    Task<bool> IsAvailableAsync(AccountContext context, CancellationToken ct);
+}
+```
+
+`IProviderDescriptor` is extended to expose the transports a provider offers
+rather than a single flat capability set:
+
+```csharp
+public interface IProviderDescriptor
+{
+    string ProviderId { get; }
+    string DisplayName { get; }
+    IReadOnlyList<IProviderTransport> Transports { get; }
+    ProviderConfigurationSchema ConfigurationSchema { get; }
+}
+```
+
+### Fidelity levels
+
+```csharp
+public enum TransportFidelity
+{
+    /// The provider returns the genuine RFC 822 source bytes.
+    OriginalMime,
+
+    /// The provider returns a document reassembled from the provider surface.
+    /// Original headers, authentication results and MIME structure are lost.
+    Reconstructed
+}
+```
+
+Fidelity is a property of the transport, and it is recorded per stored
+message, not per account. A transport switch, or a mid-archive provider
+change, produces a mixed archive and the record has to reflect that.
+
+- For `OriginalMime`, the stored bytes are exactly what the provider returned.
+  MailBridge does not add anything to them.
+- For `Reconstructed`, the message is a valid MIME document that preserves
+  the original body bytes, the attachments, the provider message identifier
+  and a documented subset of headers, and it carries explicit provenance
+  headers so that any downstream tool can tell it apart from an original.
+
+### Where reconstruction lives
+
+**MIME assembly helpers live in the core, because building a valid MIME
+document is not provider specific. The decision of what to put in it is
+provider specific, so the reconstruction policy lives in the provider.**
+
+- `MailBridge.Core` provides a MIME builder on top of MimeKit that assembles
+  a multipart document from an abstract description (body alternatives,
+  attachments, headers). It is provider agnostic and has its own tests.
+- `MailBridge.Providers.MailCom` decides what goes into that description from
+  the mail.com surface, and which headers are safe to carry across.
+
+The core never synthesises a `Received`, `DKIM-Signature`, `ARC-Seal` or
+`Authentication-Results` header. Those describe the original transport path
+and fabricating them would create a false provenance claim. The same applies
+to `Return-Path` and to any header the provider did not actually supply.
+
+### Provenance headers
+
+A reconstructed message carries:
+
+| Header | Purpose |
+| --- | --- |
+| `X-MailBridge-Fidelity` | `reconstructed`, so the origin is visible to the reader and to downstream tooling |
+| `X-MailBridge-Provider` | the provider id |
+| `X-MailBridge-Provider-Message-Id` | the provider's own identifier, for reconciliation |
+| `X-MailBridge-Captured-At` | when the content was captured, in UTC |
+| `X-MailBridge-Source` | the transport id that produced the content |
+
+These headers are added only to reconstructed messages. An original message is
+stored and served byte for byte.
+
+### Message identity across transports
+
+The provider message identifier is the synchronisation key, and it is the same
+key in both transports because both address the same mailbox. The archive
+records which transport produced each stored message, so that a transport
+switch does not cause the archive to be re-downloaded and does not produce
+two copies of the same message.
+
+A message first stored as reconstructed and later obtained as original is
+stored once. The original replaces the reconstructed copy, the fidelity record
+is updated, and the change is logged. This is a content upgrade, not a
+duplicate.
+
+### Transport selection
+
+Selection is the provider's business, because only the provider knows what it
+can reach. The core provides the account configuration and asks the provider
+for its active transport.
+
+The default policy, which the core does not enforce but the provider
+implements:
+
+1. If the account configuration names a transport, use it.
+2. Otherwise use the provider's preferred transport that is currently
+   available.
+3. If the preferred transport becomes unavailable, fall back to the next
+   transport, and record the change so the dashboard shows it.
+
+For mail.com this means official IMAP and SMTP are preferred when the account
+is Premium with POP3/IMAP enabled, and the web transport is used otherwise.
+See ADR-0008 for the compliance posture that governs the web transport.
+
+### Capability discovery is now per transport
+
+A capability is answered relative to a transport. "Can this provider move a
+message?" becomes "can the active transport move a message?". The core asks
+the active transport. Unsupported operations are reported by name, including
+the transport that lacks them, so the operator can see why an action is
+disabled.
+
+### Consequence for the protocol servers
+
+The protocol servers serve the archive, not the provider. A message stored as
+reconstructed is served as reconstructed. The IMAP server does not attempt to
+upgrade fidelity on demand, because that would mean an implicit provider
+request on every fetch. Fidelity is visible to the client through the
+provenance headers of a reconstructed message.
+
+## Alternatives considered
+
+**Keep one flat capability set per provider and treat the transport as an
+implementation detail.** Rejected. The two mail.com transports differ in
+ways the core has to reason about: one can move and flag messages and the
+other cannot, one returns original MIME and the other does not, one is
+subject to a paid feature gate and the other is not. Hiding that behind one
+capability list would make the core guess, and the guesses would be wrong in
+exactly the cases that matter.
+
+**Make the transport a core concept rather than a provider concept.** Rejected
+for now. If a second provider needs the same split, the shared abstraction
+can be promoted later. Keeping it inside the provider avoids putting
+transport knowledge into the core before two providers need it.
+
+**Reconstruct MIME in the core so every provider benefits.** Rejected.
+Reconstruction policy depends entirely on what the provider surface exposes.
+A shared MIME builder in the core is reused; the policy is not.
+
+**Offer only the web transport for mail.com, on the grounds that it works for
+free accounts.** Rejected. It would discard full fidelity, bidirectional flag
+and move support, and the more robust transport, for every account that has
+access to it. The web transport remains necessary; it does not need to be the
+only one.
+
+**Fabricate authentication headers to preserve the look of an original
+message.** Refused outright. A forged `DKIM-Signature` or `Received` chain
+is a false statement about the provenance of a message, and a mail client that
+sees it may make trust decisions on it. Reconstructed messages declare
+themselves instead.
+
+## Consequences
+
+- The provider abstraction has one more dimension. The core asks a provider
+  for its active transport, and then asks that transport for capabilities.
+- Fidelity is a first class, recorded property of every stored message. It
+  surfaces in the dashboard, in exports, and in the provenance headers.
+- The mail.com provider contains two substantial transports, which makes it
+  the largest adapter in the system.
+- A transport switch is a supported event, not an error. It does not
+  duplicate messages and it does not lose fidelity silently.
+- The MIME builder in the core is a real component with real tests. A message
+  that MailBridge synthesises must be indistinguishable in structure from one
+  that arrived whole.
+- Clients that rely on DKIM, ARC or S/MIME signatures will not verify
+  reconstructed messages. This is stated in the user documentation, not
+  hidden.
+
+## Verification
+
+- A test asserts that a message stored through a reconstructing transport is
+  marked reconstructed and carries the provenance headers, and that a message
+  stored through an original transport is byte identical to what the
+  provider returned and carries no MailBridge headers.
+- A test asserts that switching a provider from one transport to another does
+  not create a second copy of a message already in the archive.
+- A test asserts that a reconstructed message parses as a valid MIME
+  document, that its attachments are byte identical to the fetched attachment
+  bytes, and that it contains no `DKIM-Signature`, `Received`,
+  `Authentication-Results` or `ARC-Seal` header.
+- A test asserts that an operation a transport does not support reports the
+  capability and the transport by name.

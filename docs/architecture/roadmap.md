@@ -16,11 +16,11 @@ them can change the size of a milestone by an order of magnitude.
 
 | # | Milestone | Depends on | Size | Status |
 | --- | --- | --- | --- | --- |
-| 1 | Research and feasibility | none | M | In progress |
+| 1 | Research and feasibility | none | M | In progress, research complete |
 | 2 | Provider proof of concept | 1 | L | Not started |
 | 3 | Core storage and account management | 2 | L | Not started |
 | 4 | Synchronisation | 3 | XL | Not started |
-| 5 | Embedded mail protocols | 3 | XL, see OQ-02 | Not started |
+| 5 | Embedded mail protocols | 3 | XL, in house | Not started |
 | 6 | Outgoing mail | 2, 3 | L | Not started |
 | 7 | Automatic forwarding | 6 | L | Not started |
 | 8 | Migration and export | 3, 5 | L | Not started |
@@ -30,6 +30,17 @@ them can change the size of a milestone by an order of magnitude.
 Milestones 5, 6, 7 and 8 are partially parallelisable. Milestone 9 is the
 integration point and cannot start meaningfully before the services it
 exposes exist.
+
+### What the research changed
+
+The milestone 1 research produced four decisions that reshape the plan.
+
+| Finding | Decision | Effect on the plan |
+| --- | --- | --- |
+| Official IMAP, POP3 and SMTP are a **Premium-only** feature on mail.com, so free accounts have no protocol access at all | ADR-0007, ADR-0008 | The browser transport is not a convenience layer, it is the only local protocol path for the target account tier. Both transports are built. |
+| No mature, permissively licensed embedded IMAP server exists for modern .NET | ADR-0005 | The IMAP, POP3 and SMTP servers are implemented in house. Milestone 5 is the schedule risk of the project and is not allowed to overlap with milestone 9. |
+| The webmail surface is undocumented, and the older HTML surface it replaced no longer resolves | ADR-0007 | The provider adapter must discover and validate the live endpoints, fail loudly when the provider changes, and never guess. A live capture with an authorized account is a milestone 2 gate. |
+| No raw RFC 822 source was found in any web or mobile surface | ADR-0007 | Messages from the web transport are reconstructed and labelled as such. Fidelity is recorded per message, so a transport that later serves the original upgrades the archive rather than duplicating it. |
 
 ---
 
@@ -90,6 +101,16 @@ lists, against a real account, with a real browser.
 - Submission of a test message.
 - Expired authentication detection.
 - Recovery from ordinary network and browser failures.
+- The live capture that establishes the provider's real endpoints, using the
+  provider probe harness, against a free tier account owned by the
+  maintainer. The capture procedure is the twelve step checklist in
+  [research/mailcom.md](../research/mailcom.md).
+- Two transports for the mail.com provider: the browser transport against the
+  webmail application, and the official IMAP and SMTP transport. The browser
+  transport is proven against the free tier account first, because that is
+  the case where it is the only option. The protocol transport is exercised
+  against a Premium account if one is available, and its behaviour is
+  otherwise taken from the published server settings.
 
 **Acceptance criteria.**
 
@@ -109,6 +130,14 @@ lists, against a real account, with a real browser.
    within one polling cycle and reported, not silently retried.
 8. Killing the browser process mid operation results in a clean restart of the
    browser and a bounded retry, with no orphaned processes.
+9. The endpoint inventory produced by the live capture is recorded, with the
+   confidence of each entry, and the provider adapter is written against the
+   verified entries only.
+10. The verdict on original RFC 822 source availability is recorded, and the
+    fidelity contract in ADR-0007 is confirmed or amended.
+11. The verdict on whether the provider's mobile JSON API is usable by a
+    free tier account is recorded, and a decision is taken on whether it
+    becomes a third transport.
 
 **Exit criteria.** The capability matrix is confirmed against a live account
 and the provider implementation for the confirmed capabilities is agreed.
@@ -191,18 +220,22 @@ credential protection.
 
 **Goal.** Local IMAP, POP3 and SMTP that ordinary clients accept.
 
-**Scope.** Depends on OQ-02: use a permissively licensed library if one
-exists, otherwise implement the protocol subset in house.
+**Scope.** The protocol servers are implemented in house, per
+[ADR-0005](../decisions/ADR-0005-embedded-protocol-servers.md), because the
+dependency evaluation found no mature, permissively licensed embedded IMAP
+server for modern .NET and no usable POP3 server at all.
 
 - IMAP4rev1 baseline: authentication, TLS, select, list, search, fetch
   (envelope, body, body structure, flags), store, copy, move, expunge, append,
-  UID commands, UIDVALIDITY, IDLE, noop, logout.
+  UID commands, UIDVALIDITY, IDLE, noop, logout. Only capabilities that are
+  implemented and tested are advertised.
 - POP3: user, pass, APOP optional, stat, list, uidl, retr, dele, rset, top,
   quit, transaction and update semantics.
 - SMTP: EHLO, STARTTLS, AUTH PLAIN and LOGIN, MAIL FROM with AUTH
   parameter, RCPT TO, DATA, SIZE, 8BITMIME, UTF8, message submission.
 - Local credential authentication, independent of provider credentials.
 - Connection limits, timeouts, graceful drain.
+- A protocol conformance suite that drives every command over a real socket.
 
 **Acceptance criteria.**
 

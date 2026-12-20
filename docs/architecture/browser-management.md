@@ -33,6 +33,64 @@ headless mode afterwards using the same profile directory.
 The same profile directory is used in both modes. That is what makes the
 session survive the transition and survive restarts.
 
+## 3. Browser engine
+
+The browser engine is pluggable. The layer depends on an interface, not on a
+concrete driver:
+
+```csharp
+internal interface IBrowserEngine
+{
+    string EngineId { get; }             // "playwright", "patchright"
+    Task<IBrowserSession> LaunchAsync(BrowserLaunchOptions options, CancellationToken ct);
+}
+```
+
+| Engine | Status | Role |
+| --- | --- | --- |
+| Microsoft Playwright for .NET 1.66.1 | default | the engine used in production and in tests |
+| Patchright | optional, configured per account | a patched driver that reduces the automation signals a browser-based bot check looks for |
+
+The reasoning and the exact configuration are in
+[research/browser-detection.md](../research/browser-detection.md). The short
+version:
+
+- Patchright's core difference from stock Playwright is that it avoids
+  leaving the automation markers that the CDP connection would otherwise
+  expose. Whether that matters for a given provider is an empirical
+  question, and the answer is recorded per provider.
+- The same effect can be approached from stock Playwright by removing the
+  automation switches at launch and by overriding the standard properties in
+  an init script. This is implemented in the default engine and is the
+  baseline that the optional engine has to beat.
+- Both engines use the same persistent profile layout, the same session
+  lifecycle and the same recovery logic. Switching engines is a
+  configuration change, not a code change.
+
+The engine choice is per account, so a provider that is happy with stock
+Playwright does not pay for anything, and one that is not can be adjusted
+without redeploying.
+
+### Detection-avoidance configuration
+
+The default engine applies the following, all configurable per account:
+
+- `--disable-blink-features=AutomationControlled`, and the corresponding
+  `navigator.webdriver` override, applied as an init script before any page
+  script runs.
+- The `chromium` channel with the new headless mode where the installed
+  browser supports it, because the bundled headless shell is distinguishable
+  from an ordinary desktop browser by its binary name and its feature set.
+- A consistent locale, time zone and user agent, so that the environment
+  does not contradict itself.
+- No randomised or spoofed user agent strings. An inconsistent user agent is
+  a stronger signal than an honest one.
+
+Everything above is about reliability: the goal is a session that behaves like
+an ordinary one and is not interrupted, because an interrupted session risks
+the account rather than just the synchronisation.
+
+
 ## 3. Profile isolation
 
 Each account owns one directory:
