@@ -1,0 +1,282 @@
+# Architecture overview
+
+Status: **Milestone 1, working design.** This document describes the intended
+architecture. Nothing described here is implemented yet unless a milestone
+document says otherwise.
+
+Decisions that are binding live in [../decisions/](../decisions/). This
+document explains how the pieces fit together; the decision records explain
+why.
+
+## 1. System context
+
+```text
+                     operator
+                        |
+        +---------------+---------------+
+        |                               |
+   dashboard (HTTP)              CLI (HTTP or in process)
+   127.0.0.1:8080                 127.0.0.1:8080
+        |                               |
+        +---------------+---------------+
+                        |
+                  MailBridge.Service
+             (single .NET Generic Host process)
+                        |
+     +--------+---------+---------+---------+---------+
+     |                  |                   |         |
+  IMAP :993         POP3 :995          SMTP :587   Workers
+  (raw TCP+TLS)     (raw TCP+TLS)      (raw TCP+TLS)  |
+     |                  |                   |         |
+     +------------------+-------------------+         |
+                        |                             |
+                  MailBridge.Core  <----------------+
+                        |
+        +---------------+----------------+
+        |               |                |
+   Storage          Sync            Browser
+   (SQLite+EML)   (engine)      (Playwright)
+                        |                |
+                        +----------------+
+                                 |
+                          Providers.MailCom
+                                 |
+                        mail.com webmail
+```
+
+Email clients (Thunderbird, Outlook, iOS Mail) speak IMAP, POP3 and SMTP to
+the local protocol servers. The dashboard and CLI are administration surfaces.
+Only the protocol servers and the dashboard open network sockets, and all of
+them bind to loopback by default.
+
+## 2. Projects
+
+The specification proposed fifteen projects. They are consolidated to eleven,
+because two of the proposed splits create dependency problems and one adds a
+project that cannot exist standalone. The consolidation is recorded in
+[ADR-0004](../decisions/ADR-0004-provider-boundary.md).
+
+| Project | Responsibility | References |
+| --- | --- | --- |
+| `MailBridge.Core` | Domain model, provider contracts, storage contracts, configuration, logging format, security primitives | BCL, `Microsoft.Extensions.*` only |
+| `MailBridge.Browser` | Chromium lifecycle, isolated persistent profiles, crash detection and recovery, concurrency limiting, diagnostics | Core, Playwright |
+| `MailBridge.Providers.MailCom` | Mail.com adapter: authentication, session validation, folder and message operations, submission | Core, Browser |
+| `MailBridge.Storage` | SQLite metadata store, raw EML payload store, migrations, integrity verification | Core, `Microsoft.Data.Sqlite` |
+| `MailBridge.Sync` | Per account synchronisation engine, cursors, conflict resolution, tombstones | Core |
+| `MailBridge.Protocols` | IMAP, POP3 and SMTP servers, shared socket and TLS plumbing, local credential authentication | Core, Storage |
+| `MailBridge.Forwarding` | Rule engine, matching, format rendering, delivery to provider or external relay, loop detection | Core, Storage, MimeKit, MailKit |
+| `MailBridge.Migration` | IMAP destination client, append based copy, resumable jobs, continuous mode | Core, Storage, MailKit |
+| `MailBridge.Service` | Generic Host, worker services, dependency injection composition root, management API host | all runtime projects |
+| `MailBridge.Dashboard` | Blazor management UI and the management API it calls | Core, Service |
+| `MailBridge.Cli` | Administration command line | Core (shared contracts only) |
+
+Test projects: `MailBridge.UnitTests`, `MailBridge.IntegrationTests`,
+`MailBridge.ProviderTests`.
+
+### Why `MailBridge.Security` was not kept as a project
+
+Credential protection, redaction, path validation, MIME hardening and header
+generation are small, cohesive concerns that are used by nearly every other
+project. As a separate project they would need to be referenced everywhere
+and would form a hub. As a namespace inside `MailBridge.Core` they stay
+visible and testable without becoming a dependency magnet.
+
+### Why the three protocol projects were merged
+
+`Protocols.IMAP`, `Protocols.POP3` and `Protocols.SMTP` share accept loops, TLS
+negotiation, connection limits, local credential validation, session timeouts
+and graceful drain. Splitting them means either duplicating that plumbing
+three times or inventing a shared project that they all depend on, which
+returns to the same consolidation problem. They are now one project with three
+namespaced areas plus a shared plumbing area. The protocol specific code is
+still isolated by folder and by namespace.
+
+## 3. Core concepts
+
+### Account
+
+An account is the unit of isolation. It owns an identifier, provider
+configuration, an isolated browser profile directory, local protocol
+credentials, synchronisation settings, folder mappings, forwarding rules,
+migration settings, its own slice of the payload store, and its own queues.
+Everything keyed by account. No shared mutable state between accounts.
+
+### Provider
+
+A provider adapter implements a set of capability interfaces (see
+[ADR-0004](../decisions/ADR-0004-provider-boundary.md)). One instance per
+account. The core never knows which provider it is talking to, only which
+capabilities it declares.
+
+### Message identity
+
+Three distinct identifiers, deliberately kept apart:
+
+| Identifier | Origin | Stability | Used for |
+| --- | --- | --- | --- |
+| Internal message id | MailBridge | permanent | storage path, cross references |
+| Provider message id | provider | stable per provider, may change on move | synchronisation matching |
+| Folder membership id | provider | per folder | UID mapping, read and flag state |
+
+The `Message-ID` MIME header is stored and indexed but is never an identity
+key, because it can be absent and can collide.
+
+### Local deletion and remote deletion
+
+Separate concepts with separate representations:
+
+| Concept | Representation | Default |
+| --- | --- | --- |
+| Local deletion | tombstone in `message_folder_state` | user action, hides from protocol servers |
+| Remote deletion | explicit provider call | never automatic, requires authorisation |
+| Remote move | membership row update | normal provider capability |
+| Move to provider trash | provider move to the trash folder | never automatic |
+| Local only folder | folder row with no provider binding | supported |
+
+## 4. Runtime composition
+
+One process. See [ADR-0002](../decisions/ADR-0002-runtime-composition.md) for
+the decision and its alternatives.
+
+The host starts in this order:
+
+1. Configuration load and validation. Invalid configuration is a startup
+   failure with an actionable message, never a silent fallback.
+2. Logging initialisation, so that configuration errors are logged.
+3. SQLite open, migrations applied, integrity check on startup.
+4. Provider registry built, provider descriptors validated.
+5. Browser manager started, but no browser launched. Browsers are launched
+   lazily per account and reused.
+6. Protocol listeners bound.
+7. Dashboard bound.
+8. Per account workers started for enabled accounts.
+9. Global workers started: outgoing queue, forwarding, migration.
+
+Shutdown reverses this: drain protocol connections, stop accepting new work,
+cancel workers with a bounded grace period, release browsers, close the
+database.
+
+## 5. Data flows
+
+### Synchronisation
+
+```text
+timer or manual trigger
+  -> per account semaphore (no overlap)
+  -> provider.validateSession()
+      -> if expired: provider.authentication.required event, worker idles
+  -> for each folder in sync scope:
+       provider.listFolders / listMessages(cursor)
+         -> new messages:  provider.getMessage() -> raw bytes
+              -> storage.writeBlob(hash) -> atomic
+              -> storage.upsertMessage() -> transaction
+         -> existing messages: compare provider flags and read state
+              -> storage.updateFolderState()
+  -> storage.commitCursor()
+```
+
+Cursors are committed only after the data they describe is durably stored, so
+an interrupted pass resumes rather than repeats. Partial passes are safe
+because blob writes are idempotent and message rows are upserted by
+`(account, provider message id, folder)`.
+
+### Submission
+
+```text
+SMTP session -> authenticate local account -> parse MIME
+  -> validate sender is an authorised identity of that account
+  -> persist to outgoing_queue (state: Pending) -> commit
+  -> respond 250 to the client      (acceptance, not delivery)
+  -> queue worker picks up
+       -> provider.submit(message)
+            -> success: state Submitted, reconcile against provider sent folder
+            -> auth error: state AuthenticationRequired
+            -> uncertain (network died mid submit): state SubmissionUncertain
+            -> permanent failure: state PermanentlyFailed, notify
+```
+
+The SMTP client receives a success response only once the message is durably
+in the queue. Provider acceptance is recorded separately and is never reported
+as delivery to the recipient.
+
+### Forwarding
+
+```text
+after a message is stored
+  -> for each enabled rule, in priority order:
+       match against sender, domain, recipient, subject, headers, folder,
+       attachments, size, date
+       -> if matched, and not already delivered for (message, rule, destination):
+            -> render in the configured format
+            -> persist to forwarding_deliveries (state Pending)
+  -> delivery worker:
+       -> provider submit, or external SMTP relay
+       -> record outcome per destination independently
+```
+
+Loop detection uses the RFC 5322 `Message-ID` of the generated message plus a
+MailBridge identifier in a custom header, and a set of configured account
+addresses.
+
+### Migration
+
+```text
+migration job (account, destination, scope)
+  -> source: read from local storage (not from the provider)
+  -> destination: MailKit IMAP client, APPEND with INTERNALDATE
+  -> record per message progress so the job is resumable
+  -> verification pass compares counts and content hashes
+```
+
+Migration reads from the local archive, so it can migrate messages that the
+provider has already discarded, and it never deletes from the source.
+
+## 6. Cross cutting concerns
+
+### Configuration
+
+JSON file plus a SQLite backed runtime store for values that change while
+running. Sections: `Application`, `Storage`, `Database`, `Browser`,
+`Synchronization`, `IMAP`, `POP3`, `SMTP`, `Dashboard`, `Forwarding`,
+`Migration`, `Security`, `Logging`. Configuration is bound to strongly typed
+options objects and validated at startup.
+
+### Logging
+
+Single structured pipeline, `Microsoft.Extensions.Logging`, with a custom
+console formatter producing the specified line format:
+
+```text
+yyyy-MM-dd HH:mm:ss.fff [PID:TID] [LEVEL] [Category] Message
+```
+
+File sink with rotation and retention. Sensitive values are redacted by the
+logging pipeline itself, not by each call site.
+
+### Security
+
+See the security section of the specification. The architectural points are:
+local protocol credentials are independent of provider credentials and are
+stored as a salted hash; recoverable provider secrets and SMTP relay secrets
+are encrypted at rest with a key that is itself protected by the operating
+system where possible; browser profiles are treated as credentials; all
+listeners bind to loopback unless explicitly configured otherwise.
+
+### Metrics
+
+An in process metrics collector exposed through the management API and the CLI:
+synchronisation duration, messages retrieved, bytes downloaded, queue depth,
+forwarding throughput, migration throughput, browser resource usage, error and
+retry counts, last successful operation per account.
+
+## 7. What the architecture deliberately does not do
+
+- It does not implement a general purpose mail server. Only the subset of
+  IMAP, POP3 and SMTP that ordinary clients need is in scope, and only
+  capabilities that are implemented are advertised.
+- It does not delete provider messages automatically.
+- It does not solve CAPTCHA or MFA. Those are completed by a human in a headed
+  browser, or the account waits.
+- It does not share browser profiles or cookies between accounts.
+- It does not attempt to circumvent provider quotas, rate limits or account
+  protections.
