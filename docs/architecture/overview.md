@@ -58,9 +58,9 @@ project that cannot exist standalone. The consolidation is recorded in
 
 | Project | Responsibility | References |
 | --- | --- | --- |
-| `MailBridge.Core` | Domain model, provider contracts, storage contracts, configuration, logging format, security primitives | BCL, `Microsoft.Extensions.*` only |
-| `MailBridge.Browser` | Chromium lifecycle, isolated persistent profiles, crash detection and recovery, concurrency limiting, diagnostics | Core, Playwright |
-| `MailBridge.Providers.MailCom` | Mail.com adapter: authentication, session validation, folder and message operations, submission | Core, Browser |
+| `MailBridge.Core` | Domain model, provider contracts, storage contracts, configuration, logging format, security primitives, shared MIME builder | BCL, `Microsoft.Extensions.*` only |
+| `MailBridge.Browser` | Chromium lifecycle, isolated persistent profiles, crash detection and recovery, concurrency limiting, pluggable browser engine, diagnostics | Core, Playwright |
+| `MailBridge.Providers.MailCom` | Mail.com adapter: browser transport against the webmail application, official IMAP and SMTP transport, session validation, message reconstruction | Core, Browser, MailKit |
 | `MailBridge.Storage` | SQLite metadata store, raw EML payload store, migrations, integrity verification | Core, `Microsoft.Data.Sqlite` |
 | `MailBridge.Sync` | Per account synchronisation engine, cursors, conflict resolution, tombstones | Core |
 | `MailBridge.Protocols` | IMAP, POP3 and SMTP servers, shared socket and TLS plumbing, local credential authentication | Core, Storage |
@@ -91,6 +91,34 @@ returns to the same consolidation problem. They are now one project with three
 namespaced areas plus a shared plumbing area. The protocol specific code is
 still isolated by folder and by namespace.
 
+### The protocol servers are implemented in house
+
+The dependency evaluation found no mature, permissively licensed embedded
+IMAP server for modern .NET and no usable POP3 server at all, so the three
+protocol servers are implemented in this project rather than taken from a
+library. The reasoning, the alternatives and the retained fallback are in
+[ADR-0005](../decisions/ADR-0005-embedded-protocol-servers.md).
+
+### Dependency set
+
+The evaluated and recommended package set, with licences, versions,
+maintenance evidence and verdicts, is in
+[research/dependency-evaluation.md](../research/dependency-evaluation.md).
+The short version:
+
+| Purpose | Package | Version | Licence |
+| --- | --- | --- | --- |
+| MIME parsing and the IMAP and SMTP clients | MailKit, MimeKit | 5.1.1 | MIT |
+| Browser automation | Microsoft.Playwright | 1.66.1 | MIT |
+| Metadata store | Microsoft.Data.Sqlite | 10.0.16 | MIT |
+| Host and service lifetimes | Microsoft.Extensions.Hosting, .WindowsServices, .Systemd | 10.0.16 | MIT |
+| Secret protection | System.Security.Cryptography.ProtectedData, Microsoft.AspNetCore.DataProtection | 10.0.16 | MIT |
+| CLI parsing | System.CommandLine | 2.0.16 | MIT |
+| Structured logging | Serilog and its hosting, configuration, console and file sinks | 4.4.2 / 10.x | Apache-2.0 |
+| Tests | xunit.v3, Microsoft.NET.Test.Sdk, Microsoft.Playwright.Xunit.v3 | 4.0.4 / 18.13.0 / 1.66.1 | Apache-2.0 / MIT |
+
+No embedded mail protocol server is in that list, for the reason above.
+
 ## 3. Core concepts
 
 ### Account
@@ -107,6 +135,24 @@ A provider adapter implements a set of capability interfaces (see
 [ADR-0004](../decisions/ADR-0004-provider-boundary.md)). One instance per
 account. The core never knows which provider it is talking to, only which
 capabilities it declares.
+
+### Transport
+
+A provider may reach the same mailbox through more than one route. For
+mail.com, the official IMAP and SMTP servers serve original MIME but exist
+only on a paid tier, while the browser route works for every account and
+serves reconstructed messages.
+
+A transport therefore declares its own capabilities and its own fidelity, and
+the core asks the provider for its active transport before asking it what it
+can do. Fidelity is recorded per stored message, so an archive that contains
+both original and reconstructed messages stays honest. See
+[ADR-0007](../decisions/ADR-0007-transport-fidelity.md).
+
+| Provider | Transports | Fidelity |
+| --- | --- | --- |
+| Mail.com | browser transport against the webmail application | `Reconstructed` |
+| Mail.com | official IMAP and SMTP, where the account has them | `OriginalMime` |
 
 ### Message identity
 

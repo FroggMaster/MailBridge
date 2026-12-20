@@ -41,7 +41,9 @@ the storage design, the protocol servers and the forwarding model at once.
 
 ```text
 MailBridge/
+  MailBridge.sln
   src/                  Application projects (see docs/architecture/overview.md)
+    MailBridge.ProviderProbe/  Live provider observation tool (milestone 1 and 2)
   tests/                Unit, integration and provider test projects
   deployment/           Windows service and Linux systemd packaging
   docs/                 Architecture, research, decisions and operations
@@ -62,6 +64,21 @@ dotnet test
 ## Documentation
 
 Start at [docs/README.md](docs/README.md).
+
+## The provider probe
+
+`src/MailBridge.ProviderProbe` is a standalone tool that drives Chromium
+against a webmail provider and records what it actually does, so that the
+provider adapter is written against observed behaviour rather than guesses.
+It has a self test that runs against a local fake webmail and needs no
+account:
+
+```powershell
+dotnet run --project src/MailBridge.ProviderProbe -- selftest --out "$env:TEMP\probe-selftest"
+```
+
+The live capture procedure against a real account is documented in
+[docs/research/probe-harness.md](docs/research/probe-harness.md).
 
 ## Licence
 

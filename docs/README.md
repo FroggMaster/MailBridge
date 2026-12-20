@@ -43,6 +43,7 @@ says so explicitly. Documents are labelled with their status:
 | [architecture/browser-management.md](architecture/browser-management.md) | Browser lifecycle, profile isolation, engine choice, crash recovery, administrator assisted authentication |
 | [architecture/security.md](architecture/security.md) | Threat model, trust boundaries, credential handling, network exposure, the deliberate refusals |
 | [architecture/testing.md](architecture/testing.md) | Test projects, what is tested by category, fixtures, failure injection, architecture tests |
+| [provider-development.md](provider-development.md) | How to add a webmail provider: contracts, transports, capturing the provider's real behaviour, testing |
 
 ### Decisions
 
