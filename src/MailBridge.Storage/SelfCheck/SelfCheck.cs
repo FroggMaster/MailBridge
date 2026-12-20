@@ -1,0 +1,622 @@
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using MailBridge.Core.Abstractions;
+using MailBridge.Core.Domain;
+using Microsoft.Data.Sqlite;
+
+namespace MailBridge.Storage;
+
+/// <summary>Runs the storage layer self check against a temporary directory.</summary>
+internal static class SelfCheck
+{
+    /// <summary>Runs every storage assertion and returns a process exit code.</summary>
+    /// <param name="cancellationToken">Cancels the self check.</param>
+    /// <returns>Zero when every assertion passed, otherwise one.</returns>
+    internal static async Task<int> RunAsync(CancellationToken cancellationToken)
+    {
+        string root = Path.Combine(Path.GetTempPath(), "mailbridge-storage-selftest-" + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture));
+        Directory.CreateDirectory(root);
+        int total = 0;
+        int failed = 0;
+
+        void Check(string description, bool condition)
+        {
+            total++;
+            if (condition)
+            {
+                Console.WriteLine("PASS  " + description);
+            }
+            else
+            {
+                failed++;
+                Console.WriteLine("FAIL  " + description);
+            }
+        }
+
+        try
+        {
+            string databasePath = Path.Combine(root, "mailbridge.db");
+            string blobRoot = Path.Combine(root, "messages");
+            SqliteMailStore store = new(databasePath, blobRoot);
+            BlobStore blobs = new(blobRoot);
+            IBlobStore blobInterface = blobs;
+
+            await store.InitializeAsync(cancellationToken).ConfigureAwait(false);
+            Check("initialize creates the database file", File.Exists(databasePath));
+
+            await store.InitializeAsync(cancellationToken).ConfigureAwait(false);
+            Check(
+                "second initialize is a no-op that records one migration",
+                Convert.ToInt64(
+                    await QueryScalarAsync(databasePath, "SELECT COUNT(*) FROM schema_version;", cancellationToken).ConfigureAwait(false),
+                    CultureInfo.InvariantCulture) == 1);
+            Check(
+                "fresh store has no accounts",
+                (await store.ListAccountsAsync(cancellationToken).ConfigureAwait(false)).Count == 0);
+
+            DateTimeOffset created = new(2026, 12, 20, 10, 30, 0, TimeSpan.Zero);
+            Account account = new(
+                Guid.NewGuid(),
+                "Self Check",
+                "selftest@example.com",
+                "mailcom",
+                true,
+                false,
+                created,
+                null,
+                null,
+                null,
+                600000);
+            Account added = await store.AddAccountAsync(account, cancellationToken).ConfigureAwait(false);
+            Check(
+                "account is added",
+                added.Id == account.Id && added.Address == account.Address && added.Enabled && !added.Paused);
+            Account? byAddress = await store.FindAccountByAddressAsync("SELFTEST@example.com", cancellationToken).ConfigureAwait(false);
+            Check("account is found by address case insensitively", byAddress is not null && byAddress.Id == account.Id);
+            Account? byId = await store.GetAccountAsync(account.Id, cancellationToken).ConfigureAwait(false);
+            Check("account round trips through the store", byId == account);
+
+            Account updatedAccount = account with { DisplayName = "Self Check Updated", Paused = true };
+            await store.UpdateAccountAsync(updatedAccount, cancellationToken).ConfigureAwait(false);
+            Account? reloadedAccount = await store.GetAccountAsync(account.Id, cancellationToken).ConfigureAwait(false);
+            Check("account update is persisted", reloadedAccount == updatedAccount);
+            Check(
+                "account list is ordered and complete",
+                (await store.ListAccountsAsync(cancellationToken).ConfigureAwait(false)) is [var only] && only.Id == account.Id);
+
+            Folder inbox = new(
+                Guid.NewGuid(),
+                account.Id,
+                "f-inbox",
+                "Inbox",
+                "INBOX",
+                "INBOX",
+                ["\\HasNoChildren"],
+                true,
+                true,
+                false,
+                null,
+                1,
+                1);
+            Folder archive = new(
+                Guid.NewGuid(),
+                account.Id,
+                "f-archive",
+                "Archive",
+                "Archive",
+                "USER_DEFINED",
+                [],
+                false,
+                false,
+                false,
+                null,
+                7,
+                500);
+            Folder storedInbox = await store.UpsertFolderAsync(inbox, cancellationToken).ConfigureAwait(false);
+            Folder storedArchive = await store.UpsertFolderAsync(archive, cancellationToken).ConfigureAwait(false);
+            Check(
+                "folders are upserted with their fields",
+                storedInbox.Id == inbox.Id
+                && storedInbox.Flags.Count == 1
+                && storedInbox.Flags[0] == "\\HasNoChildren"
+                && storedInbox.SystemFolder
+                && storedArchive.UidNext == 500
+                && storedArchive.UidValidity == 7);
+            IReadOnlyList<Folder> folders = await store.ListFoldersAsync(account.Id, cancellationToken).ConfigureAwait(false);
+            Check(
+                "folders are listed by full name",
+                folders.Count == 2
+                && folders[0].FullName == "Archive"
+                && folders[1].FullName == "INBOX");
+            Folder upsertedInbox = await store.UpsertFolderAsync(inbox with { Name = "Inbox Renamed" }, cancellationToken).ConfigureAwait(false);
+            Check(
+                "folder upsert updates the known row",
+                upsertedInbox.Id == inbox.Id && upsertedInbox.Name == "Inbox Renamed");
+            Folder? foundFolder = await store.FindFolderByProviderIdAsync(account.Id, "f-archive", cancellationToken).ConfigureAwait(false);
+            Check("folder is found by provider id", foundFolder is not null && foundFolder.Id == archive.Id);
+
+            const int perTask = 25;
+            Task<uint[]> firstTask = Task.Run(
+                async () =>
+                {
+                    uint[] values = new uint[perTask];
+                    for (int index = 0; index < perTask; index++)
+                    {
+                        values[index] = await store.AllocateUidAsync(inbox.Id, cancellationToken).ConfigureAwait(false);
+                    }
+
+                    return values;
+                },
+                cancellationToken);
+            Task<uint[]> secondTask = Task.Run(
+                async () =>
+                {
+                    uint[] values = new uint[perTask];
+                    for (int index = 0; index < perTask; index++)
+                    {
+                        values[index] = await store.AllocateUidAsync(inbox.Id, cancellationToken).ConfigureAwait(false);
+                    }
+
+                    return values;
+                },
+                cancellationToken);
+            uint[][] both = await Task.WhenAll(firstTask, secondTask).ConfigureAwait(false);
+            uint[] allUids = [.. both[0], .. both[1]];
+            uint[] sortedUids = [.. allUids];
+            Array.Sort(sortedUids);
+            Check("concurrent uid allocation returns distinct uids", allUids.Distinct().Count() == allUids.Length);
+            Check(
+                "concurrent uid allocation covers 1 to 50 without reuse",
+                sortedUids.Length == perTask * 2 && sortedUids[0] == 1 && sortedUids[^1] == (uint)(perTask * 2));
+            Check(
+                "each allocation task received increasing uids",
+                IsStrictlyIncreasing(both[0]) && IsStrictlyIncreasing(both[1]));
+            Folder? afterAllocation = await store.FindFolderByProviderIdAsync(account.Id, "f-inbox", cancellationToken).ConfigureAwait(false);
+            Check("uid_next is persisted after allocation", afterAllocation is not null && afterAllocation.UidNext == 51);
+            Folder regressedFolder = await store.UpsertFolderAsync(inbox with { UidNext = 3 }, cancellationToken).ConfigureAwait(false);
+            Check("folder upsert never lowers uid_next", regressedFolder.UidNext == 51);
+
+            byte[] content = Encoding.UTF8.GetBytes(
+                "From: sender@example.com\r\n"
+                + "To: selfcheck@example.com\r\n"
+                + "Subject: Self check message\r\n"
+                + "Message-ID: <selftest@example.com>\r\n"
+                + "\r\n"
+                + "Hello from the storage self check.\r\n");
+            string contentHash = await blobs.WriteAsync(account.Id, content, cancellationToken).ConfigureAwait(false);
+            Check(
+                "blob write returns the lowercase SHA-256 of the content",
+                contentHash == Convert.ToHexStringLower(SHA256.HashData(content)));
+            string expectedBlobPath = Path.Combine(
+                blobRoot,
+                account.Id.ToString("D", CultureInfo.InvariantCulture),
+                contentHash[..2],
+                contentHash[2..4],
+                contentHash + ".eml");
+            Check("blob is stored at the content addressed path", File.Exists(expectedBlobPath));
+            Check(
+                "blob write is idempotent",
+                await blobs.WriteAsync(account.Id, content, cancellationToken).ConfigureAwait(false) == contentHash);
+            Check(
+                "blob exists reports true through IBlobStore",
+                await blobInterface.ExistsAsync(account.Id, contentHash, cancellationToken).ConfigureAwait(false));
+            await using (Stream blobStream = await blobs.OpenReadAsync(account.Id, contentHash, cancellationToken).ConfigureAwait(false))
+            {
+                byte[] roundTripped = await ReadAllBytesAsync(blobStream, cancellationToken).ConfigureAwait(false);
+                Check("blob read returns the exact bytes", roundTripped.AsSpan().SequenceEqual(content));
+            }
+
+            DateTimeOffset date = new(2026, 12, 19, 8, 15, 30, TimeSpan.Zero);
+            DateTimeOffset seen = new(2026, 12, 20, 10, 31, 0, TimeSpan.Zero);
+            Message message = new(
+                Guid.NewGuid(),
+                account.Id,
+                archive.Id,
+                "provider-message-1",
+                0,
+                "Self check message",
+                "sender@example.com",
+                ["selfcheck@example.com"],
+                [],
+                [],
+                "sender@example.com",
+                "<selftest@example.com>",
+                date,
+                date,
+                content.LongLength,
+                false,
+                false,
+                null,
+                null,
+                IngestState.Pending,
+                MessageFidelity.OriginalMime,
+                contentHash,
+                "{}",
+                "{}",
+                false,
+                seen,
+                seen);
+            Message stored = await store.UpsertMessageAsync(message, cancellationToken).ConfigureAwait(false);
+            Check("message upsert allocates the next local uid", stored.LocalUid == 500);
+            Check(
+                "message upsert stores the message fields",
+                stored.Id == message.Id
+                && stored.Subject == "Self check message"
+                && stored.From == "sender@example.com"
+                && stored.To.Count == 1
+                && stored.DateUtc == date
+                && stored.ContentHash == contentHash
+                && stored.Ingest == IngestState.Pending
+                && stored.Fidelity == MessageFidelity.OriginalMime
+                && stored.PendingRead is null
+                && !stored.IsLocallyDeleted);
+
+            IReadOnlyList<Message> listed = await store.ListMessagesAsync(archive.Id, cancellationToken).ConfigureAwait(false);
+            Check(
+                "message is listed by local uid",
+                listed.Count == 1 && listed[0].Id == stored.Id && listed[0].LocalUid == 500);
+            Check(
+                "message count agrees with the listing",
+                await store.CountMessagesAsync(archive.Id, cancellationToken).ConfigureAwait(false) == 1);
+            Check(
+                "unread count agrees with the listing",
+                await store.CountUnreadMessagesAsync(archive.Id, cancellationToken).ConfigureAwait(false) == 1);
+            Message? byProvider = await store.FindMessageAsync(archive.Id, "provider-message-1", cancellationToken).ConfigureAwait(false);
+            Check("message is found by provider id", byProvider is not null && byProvider.Id == stored.Id);
+            Message? byUid = await store.FindMessageByUidAsync(archive.Id, 500, cancellationToken).ConfigureAwait(false);
+            Check("message is found by local uid", byUid is not null && byUid.Id == stored.Id);
+
+            Message reUpserted = await store.UpsertMessageAsync(
+                message with { LocalUid = 0, Subject = "Self check message updated" },
+                cancellationToken).ConfigureAwait(false);
+            Check(
+                "message re-upsert keeps its identity and local uid",
+                reUpserted.Id == stored.Id && reUpserted.LocalUid == 500 && reUpserted.Subject == "Self check message updated");
+            Check(
+                "message re-upsert does not add a second row",
+                await store.CountMessagesAsync(archive.Id, cancellationToken).ConfigureAwait(false) == 1);
+
+            Message readMessage = reUpserted with { IsRead = true, PendingRead = true };
+            await store.UpdateMessageAsync(readMessage, cancellationToken).ConfigureAwait(false);
+            Message? reloaded = await store.FindMessageAsync(archive.Id, "provider-message-1", cancellationToken).ConfigureAwait(false);
+            Check(
+                "message update persists read state and the pending flag",
+                reloaded is not null
+                && reloaded.IsRead
+                && reloaded.PendingRead == true
+                && reloaded.PendingFlagged is null
+                && reloaded.LocalUid == 500
+                && reloaded.Subject == "Self check message updated");
+            Check(
+                "read state change lowers the unread count",
+                await store.CountUnreadMessagesAsync(archive.Id, cancellationToken).ConfigureAwait(false) == 0);
+            await using (Stream messageStream = await store.OpenMessageContentAsync(readMessage, cancellationToken).ConfigureAwait(false))
+            {
+                byte[] roundTripped = await ReadAllBytesAsync(messageStream, cancellationToken).ConfigureAwait(false);
+                Check(
+                    "stored message content reads back through the store",
+                    roundTripped.AsSpan().SequenceEqual(content));
+            }
+
+            Message deletedMessage = message with
+            {
+                Id = Guid.NewGuid(),
+                ProviderMessageId = "provider-message-2",
+                LocalUid = 0,
+                Subject = "Deleted locally",
+                ContentHash = string.Empty,
+                IsLocallyDeleted = true,
+            };
+            Message storedDeleted = await store.UpsertMessageAsync(deletedMessage, cancellationToken).ConfigureAwait(false);
+            Check("locally deleted message allocates its own uid", storedDeleted.LocalUid == 501);
+            Check(
+                "locally deleted message is excluded from the list",
+                (await store.ListMessagesAsync(archive.Id, cancellationToken).ConfigureAwait(false)).Count == 1);
+            Check(
+                "locally deleted message is excluded from the counts",
+                await store.CountMessagesAsync(archive.Id, cancellationToken).ConfigureAwait(false) == 1);
+            Message? foundDeleted = await store.FindMessageAsync(archive.Id, "provider-message-2", cancellationToken).ConfigureAwait(false);
+            Check(
+                "locally deleted message is still findable by provider id",
+                foundDeleted is not null && foundDeleted.IsLocallyDeleted);
+
+            Attachment attachment = new(
+                Guid.NewGuid(),
+                stored.Id,
+                "att-1",
+                "file.pdf",
+                "application/pdf",
+                1234,
+                "<cid-1>",
+                false,
+                contentHash);
+            Attachment storedAttachment = await store.UpsertAttachmentAsync(attachment, cancellationToken).ConfigureAwait(false);
+            IReadOnlyList<Attachment> attachments = await store.ListAttachmentsAsync(stored.Id, cancellationToken).ConfigureAwait(false);
+            Check(
+                "attachment upsert and list round trip",
+                storedAttachment.Id == attachment.Id
+                && storedAttachment.SizeBytes == 1234
+                && attachments.Count == 1
+                && attachments[0].ContentHash == contentHash
+                && !attachments[0].IsInline);
+
+            Guid ruleId = Guid.NewGuid();
+            Guid destinationId = Guid.NewGuid();
+            ForwardingRule rule = new(
+                ruleId,
+                account.Id,
+                "Self check rule",
+                true,
+                10,
+                created,
+                new ForwardingMatch(
+                    ["sender@example.com"],
+                    ["example.com"],
+                    [],
+                    ["Self check"],
+                    new Dictionary<string, string> { ["X-Test"] = "yes" },
+                    [],
+                    true,
+                    10,
+                    10000,
+                    created.AddDays(-1),
+                    null),
+                new ForwardingMatch([], [], [], [], new Dictionary<string, string>(), [], null, null, null, null, null),
+                [new ForwardingDestination(destinationId, ruleId, "dest@example.com", ForwardingFormat.AttachedEml, null)]);
+            ForwardingRule storedRule = await store.UpsertForwardingRuleAsync(rule, cancellationToken).ConfigureAwait(false);
+            IReadOnlyList<ForwardingRule> rules = await store.ListForwardingRulesAsync(account.Id, cancellationToken).ConfigureAwait(false);
+            Check(
+                "forwarding rule round trips through JSON",
+                rules.Count == 1
+                && storedRule.Id == ruleId
+                && storedRule.Enabled
+                && storedRule.Priority == 10
+                && storedRule.Match.SenderAddresses.Count == 1
+                && storedRule.Match.HeaderContains.TryGetValue("X-Test", out string? headerValue)
+                && headerValue == "yes"
+                && storedRule.Match.HasAttachments == true
+                && storedRule.Match.MinimumSizeBytes == 10
+                && storedRule.Match.ReceivedBefore is null
+                && storedRule.Exclude.HeaderContains.Count == 0
+                && storedRule.Destinations.Count == 1
+                && storedRule.Destinations[0].Id == destinationId
+                && storedRule.Destinations[0].Format == ForwardingFormat.AttachedEml);
+            await store.RecordForwardDeliveryAsync(stored.Id, ruleId, destinationId, "Delivered", cancellationToken).ConfigureAwait(false);
+            Check(
+                "forwarding delivery is recorded",
+                Convert.ToInt64(
+                    await QueryScalarAsync(databasePath, "SELECT COUNT(*) FROM forwarding_deliveries;", cancellationToken).ConfigureAwait(false),
+                    CultureInfo.InvariantCulture) == 1);
+
+            byte[] outgoingContent = Encoding.UTF8.GetBytes(
+                "From: selftest@example.com\r\n"
+                + "To: friend@example.com\r\n"
+                + "Subject: Outgoing self check\r\n"
+                + "\r\n"
+                + "Outgoing body.\r\n");
+            string outgoingHash = await blobs.WriteAsync(account.Id, outgoingContent, cancellationToken).ConfigureAwait(false);
+            DateTimeOffset outgoingCreated = created.AddMinutes(5);
+            OutgoingMessage outgoing = new(
+                Guid.NewGuid(),
+                account.Id,
+                "selftest@example.com",
+                ["friend@example.com"],
+                [],
+                [],
+                "Outgoing self check",
+                outgoingHash,
+                outgoingContent.LongLength,
+                OutgoingState.Pending,
+                0,
+                null,
+                outgoingCreated,
+                null,
+                "sub-1");
+            OutgoingMessage enqueued = await store.EnqueueOutgoingAsync(outgoing, cancellationToken).ConfigureAwait(false);
+            Check(
+                "outgoing message is enqueued as pending",
+                enqueued.Id == outgoing.Id
+                && enqueued.State == OutgoingState.Pending
+                && enqueued.CreatedUtc == outgoingCreated
+                && enqueued.To.Count == 1
+                && enqueued.SubmissionId == "sub-1"
+                && enqueued.Attempts == 0);
+            OutgoingMessage secondOutgoing = outgoing with
+            {
+                Id = Guid.NewGuid(),
+                Subject = "Second outgoing",
+                CreatedUtc = created.AddMinutes(10),
+                SubmissionId = "sub-2",
+            };
+            await store.EnqueueOutgoingAsync(secondOutgoing, cancellationToken).ConfigureAwait(false);
+            IReadOnlyList<OutgoingMessage> pending = await store.ListOutgoingAsync(OutgoingState.Pending, 10, cancellationToken).ConfigureAwait(false);
+            Check(
+                "outgoing queue lists pending messages by created time",
+                pending.Count == 2 && pending[0].Id == outgoing.Id && pending[1].Id == secondOutgoing.Id);
+
+            OutgoingMessage processing = enqueued with
+            {
+                State = OutgoingState.Processing,
+                Attempts = 1,
+                NextAttemptUtc = outgoingCreated.AddSeconds(30),
+            };
+            await store.UpdateOutgoingAsync(processing, cancellationToken).ConfigureAwait(false);
+            IReadOnlyList<OutgoingMessage> stillPending = await store.ListOutgoingAsync(OutgoingState.Pending, 10, cancellationToken).ConfigureAwait(false);
+            IReadOnlyList<OutgoingMessage> inProcessing = await store.ListOutgoingAsync(OutgoingState.Processing, 10, cancellationToken).ConfigureAwait(false);
+            Check(
+                "outgoing state update moves the message between states",
+                stillPending.Count == 1
+                && stillPending[0].Id == secondOutgoing.Id
+                && inProcessing.Count == 1
+                && inProcessing[0].Id == outgoing.Id
+                && inProcessing[0].Attempts == 1
+                && inProcessing[0].NextAttemptUtc == outgoingCreated.AddSeconds(30));
+            IReadOnlyList<OutgoingMessage> allOutgoing = await store.ListOutgoingAsync(null, 10, cancellationToken).ConfigureAwait(false);
+            Check(
+                "outgoing queue lists all states when state is null and honours the limit",
+                allOutgoing.Count == 2
+                && allOutgoing[0].Id == outgoing.Id
+                && (await store.ListOutgoingAsync(null, 1, cancellationToken).ConfigureAwait(false)).Count == 1);
+            await using (Stream outgoingStream = await store.OpenOutgoingContentAsync(processing, cancellationToken).ConfigureAwait(false))
+            {
+                byte[] roundTripped = await ReadAllBytesAsync(outgoingStream, cancellationToken).ConfigureAwait(false);
+                Check("outgoing content reads back through the store", roundTripped.AsSpan().SequenceEqual(outgoingContent));
+            }
+
+            byte[] disposable = Encoding.UTF8.GetBytes("temporary payload for delete");
+            string disposableHash = await blobs.WriteAsync(account.Id, disposable, cancellationToken).ConfigureAwait(false);
+            bool existedBeforeDelete = await blobs.ExistsAsync(account.Id, disposableHash, cancellationToken).ConfigureAwait(false);
+            await blobs.DeleteAsync(account.Id, disposableHash, cancellationToken).ConfigureAwait(false);
+            Check(
+                "blob delete removes the payload",
+                existedBeforeDelete && !await blobs.ExistsAsync(account.Id, disposableHash, cancellationToken).ConfigureAwait(false));
+
+            bool escapeRejected = false;
+            try
+            {
+                await blobs.OpenReadAsync(account.Id, "../../escape", cancellationToken).ConfigureAwait(false);
+            }
+            catch (MailStoreException)
+            {
+                escapeRejected = true;
+            }
+
+            Check("blob path rejects a hash that is not a valid SHA-256", escapeRejected);
+            bool missingRejected = false;
+            try
+            {
+                await blobs.OpenReadAsync(account.Id, new string('0', 64), cancellationToken).ConfigureAwait(false);
+            }
+            catch (MailStoreException)
+            {
+                missingRejected = true;
+            }
+
+            Check("blob open throws a MailStoreException when the payload is missing", missingRejected);
+
+            await store.RemoveAccountAsync(account.Id, cancellationToken).ConfigureAwait(false);
+            Check(
+                "removing the account removes the account row",
+                await store.GetAccountAsync(account.Id, cancellationToken).ConfigureAwait(false) is null);
+            Check(
+                "removing the account keeps the stored mail",
+                await store.CountMessagesAsync(archive.Id, cancellationToken).ConfigureAwait(false) == 1);
+            Check(
+                "removing the account keeps the folders",
+                (await store.ListFoldersAsync(account.Id, cancellationToken).ConfigureAwait(false)).Count == 2);
+
+            await ExecuteSqlAsync(databasePath, "UPDATE schema_version SET checksum = 'tampered';", cancellationToken).ConfigureAwait(false);
+            bool mismatchRejected = false;
+            try
+            {
+                await store.InitializeAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (MailStoreException)
+            {
+                mismatchRejected = true;
+            }
+
+            Check("a changed migration checksum is rejected, not ignored", mismatchRejected);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            failed++;
+            Console.WriteLine("FAIL  unexpected " + ex.GetType().Name + ": " + ex.Message);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            bool removed = TryDeleteDirectory(root);
+            total++;
+            if (removed)
+            {
+                Console.WriteLine("PASS  temporary directory is removed");
+            }
+            else
+            {
+                failed++;
+                Console.WriteLine("FAIL  temporary directory is removed");
+            }
+        }
+
+        Console.WriteLine(
+            "SelfCheck: " + total.ToString(CultureInfo.InvariantCulture) + " assertions, "
+            + failed.ToString(CultureInfo.InvariantCulture) + " failed.");
+        return failed == 0 ? 0 : 1;
+    }
+
+    private static bool IsStrictlyIncreasing(uint[] values)
+    {
+        for (int index = 1; index < values.Length; index++)
+        {
+            if (values[index] <= values[index - 1])
+            {
+                return false;
+            }
+        }
+
+        return values.Length > 0;
+    }
+
+    private static async Task<byte[]> ReadAllBytesAsync(Stream stream, CancellationToken cancellationToken)
+    {
+        using MemoryStream buffer = new();
+        await stream.CopyToAsync(buffer, cancellationToken).ConfigureAwait(false);
+        return buffer.ToArray();
+    }
+
+    private static async Task<object?> QueryScalarAsync(string databasePath, string sql, CancellationToken cancellationToken)
+    {
+        await using SqliteConnection connection = await OpenRawAsync(databasePath, cancellationToken).ConfigureAwait(false);
+        await using SqliteCommand command = connection.CreateCommand();
+        command.CommandText = sql;
+        return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task ExecuteSqlAsync(string databasePath, string sql, CancellationToken cancellationToken)
+    {
+        await using SqliteConnection connection = await OpenRawAsync(databasePath, cancellationToken).ConfigureAwait(false);
+        await using SqliteCommand command = connection.CreateCommand();
+        command.CommandText = sql;
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<SqliteConnection> OpenRawAsync(string databasePath, CancellationToken cancellationToken)
+    {
+        SqliteConnectionStringBuilder builder = new()
+        {
+            DataSource = databasePath,
+            Cache = SqliteCacheMode.Shared,
+        };
+        SqliteConnection connection = new(builder.ToString());
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        return connection;
+    }
+
+    private static bool TryDeleteDirectory(string path)
+    {
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            try
+            {
+                if (Directory.Exists(path))
+                {
+                    Directory.Delete(path, recursive: true);
+                }
+
+                return !Directory.Exists(path);
+            }
+            catch (IOException)
+            {
+                Thread.Sleep(100);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                Thread.Sleep(100);
+            }
+        }
+
+        return !Directory.Exists(path);
+    }
+}
