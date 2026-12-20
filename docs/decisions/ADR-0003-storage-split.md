@@ -245,6 +245,46 @@ state records where it got to.
 - An interrupted download resumes from the attachment that failed rather than
   restarting the message.
 
+### Flag and read state changes
+
+A read or flag state can be changed in three places: the provider changes it
+and the synchronisation sees it, the operator changes it in a mail client and
+the synchronisation pushes it, and the bridge changes it on the operator's
+behalf. Without a model for the second case, a change made in Thunderbird is
+overwritten by the next synchronisation pass before it ever reaches the
+provider, and the operator's client and the provider disagree.
+
+Each membership row therefore keeps three values per state:
+
+| Value | Meaning |
+| --- | --- |
+| provider state | what the provider last reported |
+| local state | what the operator's client has asked for |
+| pending state | the local change that has not yet been acknowledged by the provider |
+
+The rules:
+
+- A change made by a client sets the local state and the pending state. It is
+  pushed on the next synchronisation pass.
+- A change reported by the provider is applied only when there is no pending
+  local change for the same field. When there is, the local change wins
+  until the provider has acknowledged it, and the acknowledgement clears the
+  pending state.
+- The bridge never echoes its own write back as if it were a provider change.
+- The provider's own echo of a change it has accepted is what clears the
+  pending state, not the write itself.
+- A pending change that the provider rejects is reverted to the provider
+  state and the rejection is reported, rather than being retried for ever.
+- Where the provider marks a message read as a side effect of a read, the
+  provider state is updated and the change is recorded as provider originated.
+  For the mail.com web transport the body fetch does not have this side
+  effect, because the read state is driven by a separate call, so a backfill
+  that fetches bodies leaves the mailbox alone.
+
+Every pending change carries a timestamp, so that a change that has been
+pending for longer than a configured window is surfaced to the operator
+rather than waiting for ever.
+
 ### Duplicate detection
 
 Duplicates are decided by the local identity plus the transport scoped key.
