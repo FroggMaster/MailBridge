@@ -6,28 +6,48 @@ implementation of the capture and profile handling described here.
 
 ## 1. Purpose
 
-MailBridge talks to webmail providers through a browser. The browser layer is
-responsible for everything about the browser that is not provider specific:
-process lifecycle, isolated persistent profiles, session reuse, crash
-detection and recovery, concurrency limits, timeouts and diagnostics.
+MailBridge uses a real browser to establish and renew authenticated sessions
+with webmail providers. The browser layer is responsible for everything about
+the browser that is not provider specific: process lifecycle, isolated
+persistent profiles, session establishment and renewal, crash detection and
+recovery, concurrency limits, timeouts and diagnostics.
 
-Provider specific knowledge (which selector opens the folder list, which
-request returns the message list) lives in the provider, never here. The
-browser layer knows how to keep a Chromium process alive and how to talk to
-it. It does not know what a folder is.
+The browser is not in the data path. It establishes or renews a session and
+produces a credential for the transport, and it is closed as soon as it has
+done so. The mail.com web transport then retrieves folders and messages over
+plain HTTP with a bearer token. The decision and its evidence are in
+[ADR-0013](../decisions/ADR-0013-browser-role.md) and
+[research/mailcom-live-observations.md](../research/mailcom-live-observations.md).
+
+Provider specific knowledge (which page completes the login, which request
+returns the bearer token) lives in the provider, never here. The browser layer
+knows how to launch a Chromium profile, drive it through a session
+establishment and close it. It does not know what a folder is.
+
+### Steady state
+
+A running MailBridge with an authenticated account normally has no Chromium
+process at all. The browser is launched only when:
+
+- an account synchronises for the first time and holds no token;
+- a token cannot be refreshed, and a new session has to be established;
+- the provider's second factor has to be completed by the operator.
+
+Each launch ends with the browser closed again once it has produced a token.
+The transport's HTTP data path runs with no browser process present.
 
 The browser layer does not notify mail clients of new mail. The per-folder
 change bus in `MailBridge.Protocols` (see
 [ADR-0012](../decisions/ADR-0012-layering-and-project-graph.md)) notifies
 idle clients, for example IMAP clients in `IDLE`, of new mail and other
-stored changes. The browser layer only produces stored messages; it does not
-implement the change bus.
+stored changes. The browser layer only produces a credential; the transport
+produces stored messages; it does not implement the change bus.
 
 ## 2. Modes
 
 | Mode | Purpose | Browser visibility |
 | --- | --- | --- |
-| Headless | the default, continuous operation | none |
+| Headless | the default, session establishment and renewal without intervention | none |
 | Interactive | an operator completes MFA, CAPTCHA or device trust | visible window |
 | Diagnostic | troubleshooting, verbose capture | visible window, optional |
 
@@ -35,11 +55,12 @@ Interactive and diagnostic modes are entered per operation, not by
 reconfiguring the service. An operator asks for an interactive authentication
 session; the service opens a visible Chromium window with that account's
 profile, the operator completes the challenge or the second factor, and the
-service continues in headless mode afterwards using the same profile
-directory. The two-factor authentication flow is described in section 8.
+service obtains the token and closes the window. The two-factor
+authentication flow is described in section 8.
 
 The same profile directory is used in both modes. That is what makes the
-session survive the transition and survive restarts.
+session survive the transition and survive restarts, and what lets a later
+renewal reuse the provider's session without the password.
 
 ## 3. Browser engine
 
@@ -97,8 +118,8 @@ var context = await playwright.Chromium.LaunchPersistentContextAsync(
   and is not applied by default. The evidence is that mail.com does not
   evaluate fingerprints, so applying it everywhere would be a claim the
   project cannot support.
-- `ChromiumSandbox` is `true` where it works, because this browser renders
-  untrusted email content.
+- `ChromiumSandbox` is `true` where it works, because this browser navigates
+  the provider's untrusted pages during the login flow.
 
 The evidence behind these choices, the mechanism of Patchright, and the
 cases where a fingerprint based challenge would justify switching engines
@@ -110,7 +131,10 @@ decision is in
 
 The request budget is enforced in the provider adapter, not left to the call
 pattern, because it is the control that matches the provider's documented
-defences. The full table is in ADR-0010. The parts that belong here:
+defences. The full table is in ADR-0010. It applies to the transport's HTTP
+data requests and to the occasional session establishment alike, because it
+is about what the account can absorb, not about how the requests are made.
+The parts that belong here:
 
 | Control | Default |
 | --- | --- |
@@ -151,11 +175,14 @@ Each account owns one directory:
 ```text
 Account enabled
   -> worker needs the provider
+  -> transport needs a token (none held, or expired and not refreshable)
   -> browser manager checks for a live context for this account
        -> if none, and the concurrency budget allows, launch one
-  -> provider performs the operation
-  -> on idle timeout, keep the context alive for a configurable period
-  -> on account disable or host shutdown, close the context
+  -> provider completes authentication and obtains a bearer token
+  -> browser closed once the token is in hand
+  -> transport performs data operations over HTTP with the token
+  -> on token expiry: refresh where the provider allows, otherwise request a session again
+  -> on account disable or host shutdown, close any context
 ```
 
 ### Launch
@@ -168,26 +195,31 @@ Account enabled
 - The browser is launched with a dedicated, isolated operating system context
   where the platform offers one, so that a crashed browser cannot take down
   the service.
+- The browser is closed as soon as it has produced a token, or as soon as the
+  attempt has failed and been classified.
 
-### Idle management
+### Session lifetime
 
-Browsers are expensive. The rules are:
+The rules are:
 
-- One browser per account, reused across operations. A browser is not
-  relaunched per operation.
-- A browser idle for longer than the configured idle timeout is closed, unless
-  an operation is in flight.
+- One browser per account at a time. A browser is launched when a session has
+  to be established or renewed, and closed as soon as it has produced a
+  token.
+- No browser is kept alive between sessions. In steady state there is no
+  browser for an account and therefore no idle browser to time out.
 - A browser is never closed and relaunched in order to "fix" a problem.
   Recovery is a crash response, not a routine action.
 - The total number of live browsers is capped by a global concurrency limit
-  and a per account limit of one.
+  and a per account limit of one, because several accounts can need their
+  first session at the same time after a host restart.
 
 ### Crash detection and recovery
 
 - The Playwright connection is monitored. A browser process exit that was not
   requested is a crash.
-- On crash, the in flight operation is failed with a temporary error, the
-  browser is marked dead, and the account's worker backs off before relaunching.
+- On crash, the in flight authentication is failed with a temporary error,
+  the browser is marked dead, and the account's worker backs off before
+  relaunching.
 - A crash loop is detected: if the same account crashes more than a configured
   number of times within a window, the account is paused and the operator is
   notified through the dashboard. The service itself keeps running.
@@ -211,7 +243,6 @@ Browsers are expensive. The rules are:
 | Operations per browser | 1 | per account |
 | Navigation timeout | 30 s | per operation |
 | Operation timeout | 120 s | per operation |
-| Idle browser timeout | 15 min | per account |
 | Launch retry | 3, exponential backoff | per account |
 
 Every operation takes a cancellation token and honours it. A cancelled
@@ -240,9 +271,9 @@ anywhere in this layer.
 
 The account has two-factor authentication enabled, so the normal path is:
 
-1. A session ends or a login is needed, and the account enters the state that
-   needs an operator (`NeedsOperator`), with the reason shown in the
-   dashboard.
+1. A session ends or a renewal needs the operator, and the account enters
+   the state that needs an operator (`NeedsOperator`), with the reason shown
+   in the dashboard.
 2. The operator triggers an interactive authentication session from the
    dashboard or the CLI.
 3. A headed Chromium window opens on that account's persistent profile
@@ -251,12 +282,13 @@ The account has two-factor authentication enabled, so the normal path is:
    factor, for mail.com a six-digit code from an authenticator app, in the
    window.
 5. The service detects the authenticated state by polling for a state
-   change, closes the headed window and continues headless on the same
-   profile directory.
-6. The session is reused until the provider ends it. A session ends on its
-   own, on a password change or from Manage Sessions, and at that point the
-   account returns to `NeedsOperator` and waits for the operator again; no
-   automatic re-login is attempted.
+   change, obtains a bearer token from the provider, closes the headed window,
+   and hands the token to the transport. The transport continues on HTTP with
+   no browser running.
+6. The provider session in the profile is reused for later renewals until the
+   provider ends it. A session ends on its own, on a password change or from
+   Manage Sessions, and at that point the account returns to `NeedsOperator`
+   and waits for the operator again; no automatic re-login is attempted.
 
 The one-time-password shared secret is never stored, read or extracted by
 the service. The provider password is not stored by default, and storing it
@@ -269,8 +301,8 @@ rules are in [ADR-0011](../decisions/ADR-0011-account-survival.md).
 The operator triggers an interactive authentication from the dashboard or the
 CLI. The service opens a visible Chromium window on the account's profile. The
 operator completes MFA, a CAPTCHA or device trust. The service detects the
-authenticated state by polling for a state change, then closes the window and
-continues headless on the same profile directory.
+authenticated state by polling for a state change, obtains the bearer token,
+then closes the window and hands the token to the transport.
 
 The service never attempts to solve or bypass a challenge. There is no
 captcha solver and no automated challenge handling.
@@ -302,6 +334,8 @@ The service must remain fully functional in headless mode without a display
 for every operation except the interactive challenge itself. Where the
 platform provides no display at all, the interactive option is unavailable
 and the account waits for interactive authentication until one is possible.
+The transport's HTTP data path is unaffected: an account whose token can be
+renewed from the profile needs neither a display nor an operator.
 
 ## 9. Diagnostics
 
@@ -338,6 +372,11 @@ action.
 
 ## 11. Known constraints
 
+- The browser is needed only occasionally: at first synchronisation, when a
+  token cannot be refreshed, and when the second factor has to be completed
+  by the operator. A failure to launch the browser blocks those events only;
+  an account that holds a valid token continues to synchronise over HTTP
+  without a browser.
 - The first release targets both Windows and Linux.
 - On Windows the service runs in session 0, which has no interactive desktop.
   Headless operation works. Headed operation for the interactive login needs

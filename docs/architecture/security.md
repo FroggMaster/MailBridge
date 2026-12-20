@@ -111,8 +111,15 @@ Every boundary has an explicit validation step:
 
 ### Browser authentication state
 
+- The browser profile is consulted only when a session has to be established
+  or renewed, but it is still a credential, and it is still a credential at
+  rest. The browser is closed as soon as it has produced a token.
 - The browser profile directory is the credential. It contains live session
-  material.
+  material, including the provider's own session state.
+- That provider session material is the reason a stored token can be renewed
+  without a password: the browser reuses the provider's session instead of
+  replaying the login. The profile is therefore as sensitive as the token
+  itself.
 - A persistent Chromium profile also holds cache, service workers, local
   storage, downloaded content and crash dumps, any of which may contain
   message bodies and attachments. The whole directory is treated as
@@ -123,6 +130,20 @@ Every boundary has an explicit validation step:
   cache directories are removed when an account is removed.
 - MailBridge does not encrypt the profile directory. Its protection is the
   operating system account boundary and filesystem permissions.
+
+### Provider session token
+
+- The bearer token returned by the provider's API is a recoverable secret. It
+  is stored under the envelope encryption in
+  [ADR-0009](../decisions/ADR-0009-credential-protection.md), like a provider
+  credential, never in plaintext.
+- It must never appear in logs, diagnostic exports or the metadata database.
+  The logging pipeline's pattern based redaction and the diagnostic capture
+  redaction cover it, and storage keeps it only in the encrypted secret store.
+- An expired token is not a licence to log in again. Renewal goes through the
+  browser layer, and a failed renewal returns the account to the state that
+  needs an operator, as in
+  [ADR-0011](../decisions/ADR-0011-account-survival.md).
 
 ## 4. Network exposure
 

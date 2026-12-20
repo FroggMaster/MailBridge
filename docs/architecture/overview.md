@@ -73,8 +73,8 @@ compile, is in
 | --- | --- | --- |
 | `MailBridge.Core` | Domain model, provider contracts, storage contracts, configuration, logging format, security primitives, shared MIME builder | BCL, `Microsoft.Extensions.*`, MimeKit |
 | `MailBridge.Application` | The application service layer: every business rule that is not provider specific or protocol specific | Core, Storage, Sync, Protocols, Forwarding, Migration |
-| `MailBridge.Browser` | Chromium lifecycle, isolated persistent profiles, crash detection and recovery, concurrency limiting, pluggable browser engine, diagnostics | Core, Playwright |
-| `MailBridge.Providers.MailCom` | Mail.com adapter: browser transport against the webmail application, official IMAP and SMTP transport, session validation, message reconstruction | Core, Browser, MailKit |
+| `MailBridge.Browser` | Browser assisted authentication and session renewal: Chromium lifecycle, isolated persistent profiles, crash detection and recovery, concurrency limiting, pluggable browser engine, diagnostics | Core, Playwright |
+| `MailBridge.Providers.MailCom` | Mail.com adapter: HTTP JSON web transport against the provider's API with browser assisted login, official IMAP and SMTP transport, session validation, message reconstruction | Core, Browser, MailKit |
 | `MailBridge.Storage` | SQLite metadata store, raw EML payload store, migrations, integrity verification, search index, blob housekeeping | Core, `Microsoft.Data.Sqlite` |
 | `MailBridge.Sync` | Per account synchronisation engine, cursors, ingest states, conflict resolution, tombstones | Core |
 | `MailBridge.Protocols` | IMAP, POP3 and SMTP servers, shared socket and TLS plumbing, local credential authentication, the per-folder change bus | Core, Storage |
@@ -159,8 +159,15 @@ capabilities it declares.
 
 A provider may reach the same mailbox through more than one route. For
 mail.com, the official IMAP and SMTP servers serve original MIME but exist
-only on a paid tier, while the browser route works for every account and
-serves reconstructed messages.
+only on a paid tier, while the web route works for every account and serves
+reconstructed messages.
+
+The web route was originally designed as a DOM scraper driving a browser
+through the webmail application. The authenticated live capture showed that
+the webmail is a thin single page application over the provider's own JSON
+API. The web transport is therefore an HTTP JSON client with a bearer token,
+and the browser is used only for authentication and session renewal. The
+decision is in [ADR-0013](../decisions/ADR-0013-browser-role.md).
 
 A transport therefore declares its own capabilities and its own fidelity, and
 the core asks the provider for its active transport before asking it what it
@@ -170,7 +177,7 @@ both original and reconstructed messages stays honest. See
 
 | Provider | Transports | Fidelity |
 | --- | --- | --- |
-| Mail.com | browser transport against the webmail application | `Reconstructed` |
+| Mail.com | web transport: HTTP JSON client with browser assisted login | `Reconstructed` |
 | Mail.com | official IMAP and SMTP, where the account has them | `OriginalMime` |
 
 ### Message identity
@@ -186,8 +193,8 @@ The identity is local. Provider identifiers are lookup keys, not identity.
 The `Message-ID` MIME header is stored and indexed but is never an identity
 key, because it can be absent and can collide. A provider identifier is
 never an identity key either, because IMAP UIDs are per folder and change on
-a move, and the web surface's identifier is not stable. The full model is in
-[ADR-0003](../decisions/ADR-0003-storage-split.md) and
+a move, and the web transport's message identifier is folder scoped. The full
+model is in [ADR-0003](../decisions/ADR-0003-storage-split.md) and
 [ADR-0007](../decisions/ADR-0007-transport-fidelity.md).
 
 ### Local deletion and remote deletion
@@ -214,8 +221,9 @@ The host starts in this order:
 2. Logging initialisation, so that configuration errors are logged.
 3. SQLite open, migrations applied, integrity check on startup.
 4. Provider registry built, provider descriptors validated.
-5. Browser manager started, but no browser launched. Browsers are launched
-   lazily per account and reused.
+5. Browser manager started, but no browser launched. A browser is launched
+   only when a session has to be established or renewed, and is closed once
+   it has produced a token.
 6. Protocol listeners bound.
 7. Dashboard bound.
 8. Per account workers started for enabled accounts.
@@ -233,16 +241,25 @@ database.
 timer or manual trigger
   -> per account semaphore (no overlap)
   -> provider.validateSession()
-      -> if expired: provider.authentication.required event, worker idles
+      -> no token, or token expired and not refreshable:
+           browser layer establishes a session and produces a bearer token
+             -> if the second factor is required, account waits for the operator
+             -> browser closes once the token is in hand
+      -> if the session is gone: provider.authentication.required event, worker idles
   -> for each folder in sync scope:
-       provider.listFolders / listMessages(cursor)
-         -> new messages:  provider.getMessage() -> raw bytes
+       provider.listFolders / listMessages(cursor)   HTTP GET/POST with bearer token
+         -> new messages:  provider.getMessage() -> raw bytes   HTTP with bearer token
               -> storage.writeBlob(hash) -> atomic
               -> storage.upsertMessage() -> transaction
          -> existing messages: compare provider flags and read state
               -> storage.updateFolderState()
   -> storage.commitCursor()
 ```
+
+Folder listing, message listing and message retrieval on the web transport are
+HTTP requests against the provider's API with the bearer token. No browser is
+involved in those calls, and none is kept running between them; the browser
+is launched only to establish or renew the session.
 
 A cursor never advances past a message that is not complete. Each message
 carries an ingest state, so an interrupted download resumes at the attachment
@@ -267,6 +284,11 @@ SMTP session -> authenticate local account -> parse MIME
             -> uncertain (network died mid submit): state SubmissionUncertain
             -> permanent failure: state PermanentlyFailed, notify
 ```
+
+On the web transport, submission is an HTTP call against the provider's API
+with the bearer token, on the same transport as retrieval and with no browser
+involved. The send flow's request shape is one of the items the next live
+capture has to answer.
 
 The SMTP client receives a success response only once the message is durably
 in the queue. Provider acceptance is recorded separately and is never reported

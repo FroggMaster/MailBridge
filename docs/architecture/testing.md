@@ -64,6 +64,29 @@ towards coverage of straightforward code paths.
 - A fidelity upgrade does not replace the bytes behind an existing local
   UID.
 
+### Provider API fixtures
+
+The web transport is an HTTP JSON client against the provider's own API, so
+the provider adapter is tested against recorded JSON responses rather than
+against rendered pages. This is a real gain: the adapter consumes typed data
+and a provider change surfaces as a schema mismatch.
+
+- Recorded provider API responses are replayed from JSON fixtures through a
+  stub HTTP handler. Each fixture pairs a recorded response with the typed
+  model it is expected to produce, and the test asserts that model field by
+  field.
+- A response with an unexpected shape, a missing required field or a changed
+  media type produces a provider changed error rather than an empty folder or
+  an empty message list. The test asserts the error, not an empty result.
+- The transport issues its data requests as HTTP calls against the provider's
+  endpoints. A test asserts that no data request is made through a browser
+  context, and that no browser is launched for folder listing, message listing
+  or message retrieval.
+- A token expiry results in a request to the browser layer for a new session,
+  not in an automatic credential replay.
+- The request budget from ADR-0010 and the send caps from ADR-0011 are
+  enforced on the HTTP path exactly as they would be on a browser driven one.
+
 ### Protocol behaviour
 
 - IMAP, POP3 and SMTP are exercised over real TCP sockets with a real TLS
@@ -183,7 +206,7 @@ verification notes.
 
 ### Recovery
 
-- Browser crash during an operation.
+- Browser crash during a session establishment.
 - Network disconnection during an operation.
 - Application crash during a synchronisation or a submission.
 - Expired provider authentication is detected and reported.
@@ -253,12 +276,15 @@ accidentally. The project graph and the rules are in
   non ASCII subjects and display names, internationalised addresses, very
   large attachments, malformed MIME, messages without `Message-ID`,
   messages with duplicate `Message-ID`, and messages with unusual encodings.
-- Recorded provider sessions, sanitised by the same redaction rules as the
-  probe harness, used for provider adapter tests. These are treated as
+- Recorded provider API responses as JSON fixtures, sanitised by the same
+  redaction rules as the probe harness, used for provider adapter tests. A
+  fixture is the provider's own response shape (folders, quota, account
+  settings, message list), not a rendered page, and it is paired with the
+  typed model the adapter must produce from it. These are treated as
   confidential review artefacts and are not committed with real content.
-- A fake webmail server, shared by the integration tests, providing
+- A fake provider API server, shared by the integration tests, providing
   deterministic folders, messages, attachments, pagination and failure
-  injection.
+  injection, including responses with an unexpected shape.
 
 ## 7. Failure injection
 
@@ -271,7 +297,7 @@ produced by breaking the environment:
 - Fill the disk (a bounded volume or a quota).
 - Serve an expired session.
 - Serve a truncated response.
-- Serve a duplicate page.
+- Serve a duplicate page of the message list.
 - Exceed the connection limit.
 
 ## 8. Coverage

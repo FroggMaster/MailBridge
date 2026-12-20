@@ -11,9 +11,10 @@ dimension and the fidelity contract that this document now includes.
 
 MailBridge must be able to talk to webmail providers that do not offer
 IMAP, POP3 or SMTP. The mechanism differs per provider: one provider may
-expose a JSON API behind its web front end, another may only be reachable
-through DOM automation, a third may require a specific sequence of browser
-actions to reach the same data.
+expose a JSON API with a bearer token and a browser assisted login, another
+may be reachable only through official IMAP and SMTP, and a third may combine
+both. The data path is always a provider API or a mail protocol; the browser
+is used only where authentication requires it.
 
 The abstraction hides that difference behind a small set of capabilities, so
 that the synchronisation engine, the storage layer, the protocol servers, the
@@ -68,16 +69,43 @@ factory and a descriptor, and holds no transport state.
 Fidelity is recorded per stored message, because a transport switch, or a
 provider change partway through an archive, produces a mixed archive.
 
+### HTTP data paths and browser assisted authentication
+
+A transport retrieves provider data by one of two broad mechanisms: an HTTP
+client talking to a provider API, or driving a browser. The distinction is
+not part of the contract. The capability interfaces and the transport session
+model are the same either way, and the core cannot tell which mechanism a
+transport uses.
+
+A single transport may combine the two. A browser assisted authentication
+step establishes the session and produces a credential for the transport, and
+the data path is then plain HTTP with that credential and no browser. The
+browser is launched only when a session has to be established or renewed, and
+is closed once it has produced the token. The mail.com `web` transport is the
+first example: the browser performs the login, and the transport is an HTTP
+JSON client against the provider's own API with a bearer token. The decision
+is in [ADR-0013](../decisions/ADR-0013-browser-role.md).
+
 For mail.com the transport set is expected to be:
 
-| Transport | Availability | Fidelity | Used for |
-| --- | --- | --- | --- |
-| `imap` | Premium accounts with POP3 and IMAP enabled | `OriginalMime` | Preferred. Byte-exact messages, bidirectional flags and moves |
-| `web` | Every account, when enabled | `Reconstructed` | Free accounts, and accounts whose protocol access is switched off |
+| Transport | Availability | Fidelity | Mechanism | Used for |
+| --- | --- | --- | --- | --- |
+| `imap` | Premium accounts with POP3 and IMAP enabled | `OriginalMime` | Official IMAP and SMTP via MailKit | Preferred. Byte-exact messages, bidirectional flags and moves |
+| `web` | Every account, when enabled | `Reconstructed` | HTTP JSON client with browser assisted login, bearer token | Free accounts, and accounts whose protocol access is switched off |
 
-A third candidate, the provider's mobile JSON API, is evaluated during
-milestone 2 (OQ-06) and added only if the live capture shows it works for a
-free account.
+The provider's mobile JSON API is not in the first release. It was evaluated
+as an opt-in fallback only, speaks the same API family as the web transport,
+and is recorded in ADR-0013.
+
+The provider identifiers returned by the API are folder scoped: the message
+identifier is scoped by the folder, which matches the identity model in
+ADR-0003 and ADR-0007, and the identifiers are the synchronisation key, not an
+identity. The header set the mail.com API exposes is limited: it has no
+`received`, `dkimSignature`, `authenticationResults`, `arcSeal`, `returnPath`,
+`inReplyTo` or `references` field. The reconstruction's fidelity is therefore
+stated exactly, as the fields the API returns and nothing more, rather than
+approximately. Threading data is not available from the API, and its absence
+is recorded rather than approximated.
 
 ## 3. Contract set
 
@@ -200,8 +228,8 @@ This is the interface where the fidelity question lives. A provider that can
 return the original RFC 822 bytes returns them. A provider that can only
 return rendered content returns a reconstructed document and says so, so the
 loss is recorded rather than hidden. See
-[ADR-0007 (transport and fidelity contract)](../decisions/ADR-0007-transport-fidelity.md) for the treatment once
-the mail.com investigation result is known.
+[ADR-0007 (transport and fidelity contract)](../decisions/ADR-0007-transport-fidelity.md) for the fidelity contract
+that governs the treatment.
 
 ### 3.6 State changes
 
@@ -278,11 +306,10 @@ public enum SubmissionOutcome
 }
 ```
 
-`Uncertain` is a first class outcome. When the browser dies or the network
-drops during submission, the provider may or may not have accepted the
-message. Reporting `Accepted` would risk a duplicate, reporting `Rejected`
-would risk a silent loss. The core marks the queue item uncertain and
-reconciles.
+`Uncertain` is a first class outcome. When the connection drops during
+submission, the provider may or may not have accepted the message. Reporting
+`Accepted` would risk a duplicate, reporting `Rejected` would risk a silent
+loss. The core marks the queue item uncertain and reconciles.
 
 ### 3.10 Health
 
@@ -344,8 +371,8 @@ synchronisation engine or the protocol servers.
 5. Register the provider in the registry in `MailBridge.Service`.
 6. Add a configuration section with the provider's own settings, including
    the transport preference and per transport options.
-7. Write a provider test that drives the provider against sanitised fixtures
-   or a recorded, redacted session.
+7. Write a provider test that drives the provider against sanitised JSON
+   fixtures or a recorded, redacted session.
 
 The provider development guide in `docs/` describes the same steps with the
 detail: how to write a fixture based test, how to record a sanitised session
@@ -374,4 +401,4 @@ serve the original source.
 
 | Provider | Transports | Capabilities confirmed | Evidence |
 | --- | --- | --- | --- |
-| Mail.com | `web` (expected `Reconstructed`), `imap` (expected `OriginalMime`, Premium only), mobile JSON API under evaluation | Under investigation, live capture pending | [research/mailcom.md](../research/mailcom.md) |
+| Mail.com | `web` (HTTP JSON client with browser assisted login, `Reconstructed`), `imap` (`OriginalMime`, Premium only), mobile JSON API not in the first release | API endpoints, folder list and message list response shapes observed; body resource, attachments and send flow pending | [research/mailcom-live-observations.md](../research/mailcom-live-observations.md), [ADR-0013](../decisions/ADR-0013-browser-role.md) |
