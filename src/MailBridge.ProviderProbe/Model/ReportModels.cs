@@ -96,6 +96,19 @@ public sealed record LoginAssistInfo(
     string Note);
 
 /// <summary>
+/// The authentication state that was observed, and the markers that produced it.
+/// </summary>
+/// <param name="LoggedIn">Whether the probe considered the session authenticated.</param>
+/// <param name="PasswordVisible">Whether a visible password field was on screen.</param>
+/// <param name="Url">The page URL at the time of the observation.</param>
+/// <param name="Markers">The individual markers that were matched, for example <c>strong:compose</c>.</param>
+public sealed record LoginStateSummary(
+    bool LoggedIn,
+    bool PasswordVisible,
+    string Url,
+    IReadOnlyList<string> Markers);
+
+/// <summary>
 /// Summary of the generic exploration actions performed after authentication.
 /// </summary>
 /// <param name="CandidateActionsVisited">Number of generic link or button clicks performed.</param>
@@ -198,6 +211,12 @@ public sealed class ProbeReportDocument
     /// Gets how credentials were handled during login.
     /// </summary>
     public LoginAssistInfo LoginAssist { get; init; } = new(false, false, false, false, "human", string.Empty);
+
+    /// <summary>
+    /// Gets the observed authentication state, with the markers that produced it, so that a capture can be
+    /// audited without re-running it.
+    /// </summary>
+    public LoginStateSummary? LoginState { get; init; }
 
     /// <summary>
     /// Gets a value indicating whether the session expired during the capture.

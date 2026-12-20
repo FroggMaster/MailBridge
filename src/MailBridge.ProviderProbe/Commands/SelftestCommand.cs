@@ -279,6 +279,38 @@ internal static class SelftestCommand
                 + " navigation candidates, opened a message row: " + exploration.MessageRowOpened.ToString(CultureInfo.InvariantCulture)
                 + ", clicked " + exploration.DetailActionsVisited.ToString(CultureInfo.InvariantCulture) + " detail controls.");
 
+            // Regression coverage for two defects that only showed up against a real provider. A public
+            // landing page mentions mail vocabulary and must not be mistaken for a mailbox, and a login form
+            // hidden in a collapsed layer must be found and opened rather than left to a blind click.
+            IPage landingPage = await context.NewPageAsync().ConfigureAwait(false);
+            await landingPage.GotoAsync(
+                baseUrl + "/landing",
+                new PageGotoOptions { WaitUntil = WaitUntilState.DOMContentLoaded, Timeout = 15000 }).ConfigureAwait(false);
+
+            LoginState landingState = await PageSignals.GetLoginStateAsync(landingPage, baseUrl + "/landing", cancellationToken).ConfigureAwait(false);
+            check(
+                "login.landing-not-authenticated",
+                !landingState.LoggedIn,
+                "A public landing page that mentions inbox, sent, drafts, spam and trash is not reported as authenticated (markers: "
+                + string.Join(", ", landingState.Markers) + ").");
+
+            CaptureCommand.LoginInteractionOutcome interaction = await CaptureCommand.RunLoginInteractionAsync(landingPage).ConfigureAwait(false);
+            check(
+                "login.hidden-form-revealed",
+                interaction.Email is not null
+                && string.Equals(interaction.Email.Id, "login-email", StringComparison.Ordinal)
+                && interaction.Password is not null,
+                "The login form hidden in a collapsed layer was opened and its fields found (email id '"
+                + (interaction.Email?.Id ?? "none") + "', password field found: " + (interaction.Password is not null).ToString(CultureInfo.InvariantCulture) + ").");
+
+            bool newsletterFilled = await landingPage.EvaluateAsync<bool>(
+                "() => { const el = document.querySelector('#newsletter-email'); return el !== null && el.value.length > 0; }").ConfigureAwait(false);
+            check(
+                "login.newsletter-not-selected",
+                !newsletterFilled,
+                "The unrelated newsletter field on the landing page was not chosen as the account field.");
+
+            await landingPage.CloseAsync().ConfigureAwait(false);
             ProbeLog.Info("Selftest", "Simulating an expired session with a 401 response.");
             _ = await page.EvaluateAsync<int>(
                 "async () => { const response = await fetch('/api/folders?simulate=401', { headers: { 'Authorization': 'Bearer ' + sessionStorage.getItem('fake_token') } }); await response.text(); return response.status; }")

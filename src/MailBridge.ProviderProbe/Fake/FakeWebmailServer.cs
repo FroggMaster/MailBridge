@@ -384,6 +384,11 @@ internal sealed class FakeWebmailServer : IAsyncDisposable
             return Html(FakeMail.AppPageHtml);
         }
 
+        if (method == "GET" && path == "/landing")
+        {
+            return Html(FakeMail.PublicLandingPageHtml);
+        }
+
         if (method == "POST" && path == "/api/login")
         {
             return HandleLogin(request);

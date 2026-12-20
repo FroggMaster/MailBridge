@@ -314,6 +314,67 @@ internal static class FakeMail
         </html>
         """;
 
+    /// <summary>
+    /// A public marketing page that mimics the shape of a real provider landing page: it mentions mail
+    /// vocabulary in its copy, it has a newsletter text input, and it hides the login form in a collapsed
+    /// layer behind a Log in control. It exists so the self test can prove that such a page is not
+    /// mistaken for an authenticated mailbox and that the hidden login form is found and opened.
+    /// </summary>
+    public const string PublicLandingPageHtml = """
+        <!doctype html>
+        <html lang="en">
+        <head>
+        <meta charset="utf-8">
+        <title>Fake Provider - Mail and News</title>
+        <link rel="icon" href="data:,">
+        </head>
+        <body>
+        <header>
+          <h1>Fake Provider</h1>
+          <nav>
+            <a href="/landing#news">News</a>
+            <a href="/landing#pricing">Pricing</a>
+            <a class="button button-login" href="/landing#navlogin" title="Login" aria-label="Login">Log in</a>
+            <a href="https://signup.example.invalid/">Sign up</a>
+          </nav>
+        </header>
+        <section class="marketing">
+          <h2>Your inbox, everywhere</h2>
+          <p>Read your inbox on the go. Sent and received mail is kept in sync, drafts are saved
+             automatically, every folder is available on every device, and spam is filtered so trash stays
+             empty.</p>
+          <form id="newsletter">
+            <label for="newsletter-email">Your email address</label>
+            <input id="newsletter-email" name="email" type="text" placeholder="Your email address">
+            <button type="submit">Subscribe</button>
+          </form>
+        </section>
+        <div class="login-layer" style="display:none">
+          <div class="login-box">
+            <form data-mod-name="loginform" action="/api/login" method="post">
+              <label for="login-email">Email address</label>
+              <input type="text" id="login-email" name="username" autocomplete="username" placeholder="Email address">
+              <label for="login-password">Password</label>
+              <input type="password" id="login-password" name="password" autocomplete="current-password" placeholder="Password">
+              <button type="submit" class="login-submit">Log in</button>
+            </form>
+          </div>
+        </div>
+        <script>
+        (function () {
+          const layer = document.querySelector('.login-layer');
+          const opener = document.querySelector('.button-login');
+          if (opener && layer) {
+            opener.addEventListener('click', function (event) {
+              event.preventDefault();
+              layer.style.display = 'block';
+            });
+          }
+        })();
+        </script>
+        </body>
+        </html>
+        """;
     public const string AppPageHtml = """
         <!doctype html>
         <html lang="en">

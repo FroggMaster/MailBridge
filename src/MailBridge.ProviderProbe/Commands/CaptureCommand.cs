@@ -55,6 +55,136 @@ internal static class CaptureCommand
         "[data-testid*=\"compose\" i]",
     ];
 
+    /// <summary>
+    /// Finds the login form's fields in the page and describes them, so that the driver can address them
+    /// without depending on the order of the elements. A provider's page usually contains several text
+    /// inputs, and only the one that belongs to the login form matters. The strongest signal is a text
+    /// field that sits in the same form as a password field.
+    /// </summary>
+    /// <summary>
+    /// Finds the provider's login form and, if the page hides it behind a control, opens it.
+    ///
+    /// The field is identified by scoring, not by guessing a selector. The strongest signal is a visible
+    /// text field that sits in the same form as a visible password field, because a provider's landing
+    /// page usually contains other text inputs that have nothing to do with signing in.
+    ///
+    /// The click happens inside the page on purpose. Resolving an element index from the driver and
+    /// clicking it afterwards is racy: the provider rebuilds its DOM during the consent flow, and a stale
+    /// index clicks whatever moved into that position, which on mail.com is the sign up call to action.
+    /// </summary>
+    private const string LoginInteractionScript = """
+        async () => {
+          const isVisible = (el) => {
+            if (!el) { return false; }
+            const rect = el.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) { return false; }
+            const style = window.getComputedStyle(el);
+            return style.visibility !== 'hidden' && style.display !== 'none' && style.opacity !== '0';
+          };
+          const describe = (el, score) => ({
+            score: score,
+            id: el.getAttribute('id') || '',
+            name: el.getAttribute('name') || '',
+            type: (el.getAttribute('type') || 'text').toLowerCase(),
+            autocomplete: (el.getAttribute('autocomplete') || '').toLowerCase(),
+            placeholder: (el.getAttribute('placeholder') || '').slice(0, 60),
+            hasPasswordSibling: score >= 20
+          });
+          const findFields = () => {
+            let bestEmail = null;
+            let bestPassword = null;
+            for (const el of document.querySelectorAll('input')) {
+              if (!isVisible(el) || el.disabled || el.readOnly) { continue; }
+              const type = (el.getAttribute('type') || 'text').toLowerCase();
+              const name = (el.getAttribute('name') || '').toLowerCase();
+              const id = (el.getAttribute('id') || '').toLowerCase();
+              const autocomplete = (el.getAttribute('autocomplete') || '').toLowerCase();
+              const placeholder = (el.getAttribute('placeholder') || '').toLowerCase();
+              const form = el.closest('form');
+              const hasPassword = form !== null
+                && Array.from(form.querySelectorAll('input[type="password"]')).some((p) => isVisible(p));
+              if (type === 'password') {
+                const passwordScore = hasPassword ? 10 : 1;
+                if (bestPassword === null || passwordScore > bestPassword.score) {
+                  bestPassword = describe(el, passwordScore);
+                }
+                continue;
+              }
+              // A candidate only qualifies if it looks like a login identity. A provider's landing page
+              // usually has other text inputs, such as a newsletter field, and filling one of those with
+              // the account address would be worse than not filling anything.
+              const loginNamed = id.includes('login') || name.includes('login') || id.includes('signin') || name.includes('signin');
+              const emailNamed = name.includes('email') || id.includes('email') || placeholder.includes('email') || placeholder.includes('e-mail');
+              const userNamed = placeholder.includes('user') || placeholder.includes('benutzer') || placeholder.includes('usuario');
+              const qualifies = hasPassword
+                || name === 'username'
+                || autocomplete === 'username'
+                || type === 'email'
+                || (loginNamed && (type === 'text' || type === 'email' || emailNamed))
+                || (userNamed && loginNamed);
+              if (!qualifies) { continue; }
+              let score = 0;
+              if (name === 'username' || autocomplete === 'username') { score += 10; }
+              if (type === 'email') { score += 8; }
+              if (emailNamed) { score += 6; }
+              if (userNamed) { score += 5; }
+              if (loginNamed) { score += 3; }
+              if (hasPassword) { score += 20; }
+              if (bestEmail === null || score > bestEmail.score) {
+                bestEmail = describe(el, score);
+              }
+            }
+            return { email: bestEmail, password: bestPassword };
+          };
+
+          let fields = findFields();
+          let clicked = { label: '', href: '' };
+          if (fields.email === null) {
+            const excluded = /premiumlogin|signup|sign-up|register|password|logout|signout|forgot|unsubscribe|privacy|imprint|contact|jobs|help|support|search/i;
+            const wanted = /(^|[^a-z])(log\s?in|login|sign\s?in|signin|anmelden|connexion|accedi)([^a-z]|$)/i;
+            const exact = /^(log\s?in|login|sign\s?in|signin|anmelden)$/i;
+            const query = 'a[href], button, [role="button"]';
+            const all = Array.from(document.querySelectorAll(query));
+            const startUrl = window.location.href;
+            const candidates = [];
+            all.forEach((el, index) => {
+              if (!isVisible(el) || el.disabled) { return; }
+              const tag = (el.tagName || '').toLowerCase();
+              if (tag === 'input') { return; }
+              const text = ((el.innerText || '') + '').replace(/\s+/g, ' ').trim();
+              const href = (el.getAttribute('href') || '').trim();
+              const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '')).trim();
+              if (!wanted.test(text + ' ' + label)) { return; }
+              if (excluded.test(href) || excluded.test(text)) { return; }
+              candidates.push({ index: index, href: href.slice(0, 120), text: text.slice(0, 60), label: label.slice(0, 60), exact: exact.test(label.trim()) || exact.test(text) });
+            });
+            candidates.sort((a, b) => (b.exact - a.exact));
+            for (const candidate of candidates) {
+              const el = all[candidate.index];
+              if (!el || !isVisible(el)) { continue; }
+              el.click();
+              await new Promise((resolve) => setTimeout(resolve, 900));
+              clicked = { label: candidate.label, href: candidate.href };
+              fields = findFields();
+              if (fields.email !== null) { break; }
+              if (window.location.href !== startUrl) {
+                return JSON.stringify({ email: null, password: null, opened: false, navigated: true, to: window.location.href, label: candidate.label, href: candidate.href });
+              }
+            }
+          }
+
+          return JSON.stringify({
+            email: fields.email,
+            password: fields.password,
+            opened: fields.email !== null,
+            navigated: false,
+            to: window.location.href,
+            label: clicked.label,
+            href: clicked.href
+          });
+        }
+        """;
+
     public static async Task<int> RunAsync(CaptureOptions options, CancellationToken cancellationToken)
     {
         DateTimeOffset startedAtUtc = DateTimeOffset.UtcNow;
@@ -105,6 +235,7 @@ internal static class CaptureCommand
         IReadOnlyList<SessionExpiryIndicator> pageExpiryIndicators = [];
         IReadOnlyList<SessionExpiryIndicator> expiryIndicators = [];
         bool sessionExpired = false;
+        LoginState observedLoginState = new(false, false, string.Empty, []);
 
         using IPlaywright playwright = await Playwright.CreateAsync().ConfigureAwait(false);
         IBrowserContext? context = null;
@@ -167,12 +298,13 @@ internal static class CaptureCommand
                     notes.Add(assistNote);
                 }
 
-                (bool loggedIn, bool challengeDetected, List<string> detectedChallengeDetails) = await WaitForLoginAsync(
+                (LoginState loginState, bool challengeDetected, List<string> detectedChallengeDetails) = await WaitForLoginAsync(
                     page,
                     loginUrl,
                     options.WaitSeconds,
                     cancellationToken).ConfigureAwait(false);
-                authenticated = loggedIn;
+                authenticated = loginState.LoggedIn;
+                observedLoginState = loginState;
                 authChallengeDetected = challengeDetected;
                 challengeDetails = detectedChallengeDetails;
 
@@ -366,6 +498,11 @@ internal static class CaptureCommand
             AuthChallengeDetected = authChallengeDetected,
             AuthChallengeDetails = challengeDetails,
             LoginAssist = loginAssist,
+            LoginState = new LoginStateSummary(
+                observedLoginState.LoggedIn,
+                observedLoginState.PasswordFieldVisible,
+                observedLoginState.Url,
+                observedLoginState.Markers),
             SessionExpired = sessionExpired,
             SessionExpiryIndicators = expiryIndicators,
             Cookies = cookies.Select(static cookie => new CookieSummary(
@@ -426,6 +563,124 @@ internal static class CaptureCommand
         return authenticated ? 0 : 2;
     }
 
+    /// <summary>
+    /// The outcome of trying to reveal a login form that the provider hides behind a control.
+    /// </summary>
+    internal sealed record LoginFieldDescriptor(
+        [property: System.Text.Json.Serialization.JsonPropertyName("score")] int Score,
+        [property: System.Text.Json.Serialization.JsonPropertyName("id")] string Id,
+        [property: System.Text.Json.Serialization.JsonPropertyName("name")] string Name,
+        [property: System.Text.Json.Serialization.JsonPropertyName("type")] string Type,
+        [property: System.Text.Json.Serialization.JsonPropertyName("autocomplete")] string Autocomplete,
+        [property: System.Text.Json.Serialization.JsonPropertyName("placeholder")] string Placeholder,
+        [property: System.Text.Json.Serialization.JsonPropertyName("hasPasswordSibling")] bool HasPasswordSibling);
+
+    internal sealed record LoginInteractionOutcome(
+        [property: System.Text.Json.Serialization.JsonPropertyName("email")] LoginFieldDescriptor? Email,
+        [property: System.Text.Json.Serialization.JsonPropertyName("password")] LoginFieldDescriptor? Password,
+        [property: System.Text.Json.Serialization.JsonPropertyName("opened")] bool Opened,
+        [property: System.Text.Json.Serialization.JsonPropertyName("navigated")] bool Navigated,
+        [property: System.Text.Json.Serialization.JsonPropertyName("to")] string To,
+        [property: System.Text.Json.Serialization.JsonPropertyName("label")] string Label,
+        [property: System.Text.Json.Serialization.JsonPropertyName("href")] string Href);
+
+    private sealed record LoginTriggerOutcome(
+        [property: System.Text.Json.Serialization.JsonPropertyName("ok")] bool Ok,
+        [property: System.Text.Json.Serialization.JsonPropertyName("alreadyVisible")] bool AlreadyVisible,
+        [property: System.Text.Json.Serialization.JsonPropertyName("navigated")] bool Navigated,
+        [property: System.Text.Json.Serialization.JsonPropertyName("to")] string To,
+        [property: System.Text.Json.Serialization.JsonPropertyName("label")] string Label,
+        [property: System.Text.Json.Serialization.JsonPropertyName("href")] string Href);
+
+    /// <summary>
+    /// Tries to reveal a login form that the provider hides behind a header control. Returns true when a
+    /// visible email or username field is present afterwards.
+    /// </summary>
+    /// <summary>
+    /// Waits until the page stops navigating. Providers often run a consent or cookie flow that reloads
+    /// the page once or twice, and interacting with a page that is about to be rebuilt loses the element
+    /// that was just found.
+    /// </summary>
+    private static async Task WaitForStablePageAsync(IPage page, CancellationToken cancellationToken)
+    {
+        string lastUrl = PageSignals.SafeUrl(page);
+        DateTimeOffset stableSince = DateTimeOffset.UtcNow;
+        DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(20);
+
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            await Task.Delay(300, cancellationToken).ConfigureAwait(false);
+            string current = PageSignals.SafeUrl(page);
+            if (!string.Equals(current, lastUrl, StringComparison.Ordinal))
+            {
+                lastUrl = current;
+                stableSince = DateTimeOffset.UtcNow;
+                ProbeLog.Info("Probe", "The page navigated to " + current + "; waiting for it to settle.");
+                continue;
+            }
+
+            if (DateTimeOffset.UtcNow - stableSince > TimeSpan.FromMilliseconds(1500))
+            {
+                return;
+            }
+        }
+    }
+    /// <summary>
+    /// Runs the login interaction in the page: finds the login form, opens it if the provider hides it
+    /// behind a control, and returns a description of the fields.
+    /// </summary>
+    internal static async Task<LoginInteractionOutcome> RunLoginInteractionAsync(IPage page)
+    {
+        try
+        {
+            string? json = await page.EvaluateAsync<string>(LoginInteractionScript).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                return new LoginInteractionOutcome(null, null, false, false, PageSignals.SafeUrl(page), string.Empty, string.Empty);
+            }
+
+            return System.Text.Json.JsonSerializer.Deserialize<LoginInteractionOutcome>(json)
+                ?? new LoginInteractionOutcome(null, null, false, false, PageSignals.SafeUrl(page), string.Empty, string.Empty);
+        }
+        catch (PlaywrightException ex)
+        {
+            ProbeLog.Info("Probe", "The login interaction was interrupted: " + ex.Message);
+            return new LoginInteractionOutcome(null, null, false, false, PageSignals.SafeUrl(page), string.Empty, string.Empty);
+        }
+        catch (TimeoutException)
+        {
+            ProbeLog.Info("Probe", "The login interaction timed out.");
+            return new LoginInteractionOutcome(null, null, false, false, PageSignals.SafeUrl(page), string.Empty, string.Empty);
+        }
+    }
+
+    /// <summary>
+    /// Builds a locator for a described field. The element is addressed by its own attributes and
+    /// restricted to visible elements, so the locator does not depend on the order of the inputs.
+    /// </summary>
+    private static ILocator? BuildFieldLocator(IPage page, LoginFieldDescriptor descriptor)
+    {
+        string id = descriptor.Id.Trim();
+        if (id.Length > 0)
+        {
+            return page.Locator("[id=\"" + id.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"]:visible").First;
+        }
+
+        string name = descriptor.Name.Trim();
+        if (name.Length > 0)
+        {
+            return page.Locator("input[name=\"" + name.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"]:visible").First;
+        }
+
+        string type = descriptor.Type.Trim();
+        if (type.Length > 0)
+        {
+            return page.Locator("input[type=\"" + type.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"]:visible").First;
+        }
+
+        return null;
+    }
     private static async Task<(LoginAssistInfo Info, string? Note)> AssistCredentialsAsync(
         IPage page,
         CaptureOptions options,
@@ -442,11 +697,43 @@ internal static class CaptureCommand
         LoginAssistInfo info = new(true, false, false, false, "human", "The email or password field could not be located; the human completes the login form.");
         try
         {
-            ILocator? emailField = await FindFirstVisibleAsync(page, _emailSelectors).ConfigureAwait(false);
+            // The provider may still be running a consent or cookie flow that reloads the page. Interacting
+            // with a page that is about to be rebuilt is a race, so wait for the URL to settle first.
+            await WaitForStablePageAsync(page, cancellationToken).ConfigureAwait(false);
+
+            LoginInteractionOutcome interaction = await RunLoginInteractionAsync(page).ConfigureAwait(false);
+            if (interaction.Navigated)
+            {
+                ProbeLog.Warn("Probe", "The login control navigated to " + interaction.To + " instead of opening a login form.");
+                try
+                {
+                    await page.GoBackAsync(new PageGoBackOptions { Timeout = 15000 }).ConfigureAwait(false);
+                    await Task.Delay(500, cancellationToken).ConfigureAwait(false);
+                    interaction = await RunLoginInteractionAsync(page).ConfigureAwait(false);
+                }
+                catch (PlaywrightException ex)
+                {
+                    ProbeLog.Info("Probe", "The page could not be restored after the login control navigated: " + ex.Message);
+                }
+            }
+
+            if (interaction.Opened && interaction.Email is not null)
+            {
+                ProbeLog.Info("Probe", "The provider's login form is visible (control '" + interaction.Label + "').");
+                info = info with { Note = "The provider's login form was located and opened by the probe." };
+            }
+
+            if (interaction.Email is null)
+            {
+                ProbeLog.Warn("Probe", "No visible email or username field belonging to a login form was found; leaving the form to the human.");
+                return (info, "No visible email or username field was found; the human completes the login form.");
+            }
+
+            ILocator? emailField = BuildFieldLocator(page, interaction.Email);
             if (emailField is null)
             {
-                ProbeLog.Warn("Probe", "No visible email or username field matched the generic selectors; leaving the form to the human.");
-                return (info, "No visible email or username field was found; the human completes the login form.");
+                ProbeLog.Warn("Probe", "The login email field could not be addressed; leaving the form to the human.");
+                return (info, "The login email field could not be addressed; the human completes the login form.");
             }
 
             await emailField.FillAsync(user, new LocatorFillOptions { Timeout = 5000 }).ConfigureAwait(false);
@@ -458,7 +745,7 @@ internal static class CaptureCommand
                 Note = "Email field filled from --user; password left to the human.",
             };
 
-            ILocator? passwordField = await FindFirstVisibleAsync(page, _passwordSelectors).ConfigureAwait(false);
+            ILocator? passwordField = interaction.Password is null ? null : BuildFieldLocator(page, interaction.Password);
             if (passwordField is null)
             {
                 ProbeLog.Info("Probe", "No visible password field found yet; leaving password entry to the human.");
@@ -497,7 +784,7 @@ internal static class CaptureCommand
         }
     }
 
-    private static async Task<(bool Authenticated, bool ChallengeDetected, List<string> ChallengeDetails)> WaitForLoginAsync(
+    private static async Task<(LoginState State, bool ChallengeDetected, List<string> ChallengeDetails)> WaitForLoginAsync(
         IPage page,
         string loginUrl,
         int waitSeconds,
@@ -541,7 +828,7 @@ internal static class CaptureCommand
             LoginState state = await PageSignals.GetLoginStateAsync(page, loginUrl, cancellationToken).ConfigureAwait(false);
             if (state.LoggedIn)
             {
-                return (true, challengeDetected, challengeDetails);
+                return (state, challengeDetected, challengeDetails);
             }
 
             if (DateTimeOffset.UtcNow >= nextProgressLog)
@@ -554,7 +841,7 @@ internal static class CaptureCommand
             await Task.Delay(500, cancellationToken).ConfigureAwait(false);
         }
 
-        return (false, challengeDetected, challengeDetails);
+        return (new LoginState(false, false, PageSignals.SafeUrl(page), []), challengeDetected, challengeDetails);
     }
 
     private static async Task<SendInfo> RunSendFlowAsync(IPage page, int waitSeconds, CancellationToken cancellationToken)
@@ -652,7 +939,10 @@ internal static class CaptureCommand
     {
         foreach (string selector in selectors)
         {
-            ILocator all = page.Locator(selector);
+            // The :visible pseudo class filters inside the locator, so every match is considered. Checking
+            // only the first match of a selector misses the field when the first match is hidden, which is
+            // exactly the case for a provider that hides its login form in a collapsed layer.
+            ILocator all = page.Locator(selector + ":visible");
             try
             {
                 if (await all.CountAsync().ConfigureAwait(false) == 0)
@@ -660,11 +950,7 @@ internal static class CaptureCommand
                     continue;
                 }
 
-                ILocator first = all.First;
-                if (await first.IsVisibleAsync().ConfigureAwait(false))
-                {
-                    return first;
-                }
+                return all.First;
             }
             catch (PlaywrightException)
             {

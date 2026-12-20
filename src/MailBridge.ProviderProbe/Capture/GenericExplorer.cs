@@ -15,7 +15,7 @@ internal sealed class GenericExplorer
 {
     private static readonly string[] _navigationKeywords =
     [
-        "folder", "inbox", "sent", "draft", "trash", "archive", "spam", "junk", "settings", "compose", "search",
+        "folder", "inbox", "sent", "draft", "trash", "archive", "spam", "junk", "settings", "compose",
     ];
 
     private static readonly string[] _detailKeywords =
@@ -52,6 +52,18 @@ internal sealed class GenericExplorer
             const haystack = (text + ' ' + href + ' ' + aria).toLowerCase();
             if (!keywords.some((keyword) => haystack.includes(keyword))) { continue; }
             if (/^javascript:/i.test(href)) { continue; }
+            // Stay inside the provider's own application. A link to another origin is a different
+            // service, not a mailbox folder, and following it wastes requests and pollutes the
+            // endpoint inventory with unrelated hosts.
+            if (href && !href.startsWith('#')) {
+              try {
+                const target = new URL(href, window.location.href);
+                if (target.origin !== window.location.origin) { continue; }
+              } catch (error) {
+                // An unparseable href is skipped rather than followed.
+                continue;
+              }
+            }
             const key = (text.toLowerCase() + '|' + href.toLowerCase()).slice(0, 160);
             if (seen.has(key)) { continue; }
             seen.add(key);

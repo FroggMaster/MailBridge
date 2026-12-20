@@ -63,25 +63,47 @@ internal static class PageSignals
           markers.push(passwordVisible ? 'password-visible' : 'password-absent');
           const url = window.location.href || '';
           let urlChanged = false;
+          let originChanged = false;
           try {
             const before = new URL(initialUrl);
             const current = new URL(url);
             const normalize = (path) => path.replace(/\/+$/, '');
-            urlChanged = before.origin !== current.origin || normalize(before.pathname) !== normalize(current.pathname) || before.search !== current.search;
+            originChanged = before.origin !== current.origin;
+            urlChanged = originChanged || normalize(before.pathname) !== normalize(current.pathname) || before.search !== current.search;
           } catch (error) {
             urlChanged = url !== initialUrl;
           }
           markers.push(urlChanged ? 'url-changed' : 'url-same');
-          const bodyText = (document.body && document.body.innerText ? document.body.innerText : '').toLowerCase();
-          const loggedInMarkers = ['inbox', 'compose', 'sign out', 'log out', 'signout', 'logout', 'mailbox', 'folders', 'sent', 'drafts'];
-          let added = 0;
-          for (const marker of loggedInMarkers) {
-            if (bodyText.includes(marker)) {
-              markers.push('text:' + marker);
-              added++;
-              if (added >= 4) { break; }
+          markers.push(originChanged ? 'origin-changed' : 'origin-same');
+          // Word boundary matching, not substring matching. A plain substring match is not good enough:
+          // "sent" appears inside "consent", and every page with a cookie consent wall contains it.
+          const hasWord = (haystack, needle) => {
+            const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            return new RegExp('(^|[^a-z0-9])' + escaped + '([^a-z0-9]|$)').test(haystack);
+          };
+          // Match on visible interactive elements only. Matching the whole body text is far too loose:
+          // a marketing landing page mentions inboxes and drafts, and that is not a mailbox.
+          const strongMarkers = ['sign out', 'log out', 'signout', 'logout', 'compose', 'mailbox', 'new message'];
+          const weakMarkers = ['inbox', 'sent', 'drafts', 'folders', 'archive', 'spam', 'trash'];
+          const nodes = Array.from(document.querySelectorAll('a[href], button, [role="button"], [role="menuitem"], [role="tab"], li, [class*="folder" i], [class*="mailbox" i]'));
+          let strong = 0;
+          let weak = 0;
+          for (const el of nodes) {
+            if (!isVisible(el) || el.disabled) { continue; }
+            const text = ((el.innerText || '') + '').replace(/\s+/g, ' ').trim();
+            // A container's text describes many things at once, so only short, specific labels count.
+            if (text.length === 0 || text.length > 60) { continue; }
+            const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '')).toLowerCase();
+            const haystack = text.toLowerCase() + ' ' + label;
+            for (const marker of strongMarkers) {
+              if (hasWord(haystack, marker)) { markers.push('strong:' + marker); strong++; }
+            }
+            for (const marker of weakMarkers) {
+              if (hasWord(haystack, marker)) { markers.push('weak:' + marker); weak++; }
             }
           }
+          markers.push('strong-count:' + strong);
+          markers.push('weak-count:' + weak);
           return markers;
         }
         """;
@@ -130,9 +152,26 @@ internal static class PageSignals
             string[] list = markers ?? [];
             bool passwordVisible = list.Contains("password-visible", StringComparer.Ordinal);
             bool urlChanged = list.Contains("url-changed", StringComparer.Ordinal);
-            bool hasMarker = list.Any(static marker => marker.StartsWith("text:", StringComparison.Ordinal));
+            bool originChanged = list.Contains("origin-changed", StringComparer.Ordinal);
+            int strong = ReadCount(list, "strong-count:");
+            int weak = ReadCount(list, "weak-count:");
             string url = SafeUrl(page);
-            return new LoginState(!passwordVisible && (urlChanged || hasMarker), passwordVisible, url, list);
+            bool looksLikeLogin = LooksLikeLoginUrl(url);
+
+            // Authenticated means all of the following:
+            //   no password field on screen,
+            //   the URL is not a login URL,
+            //   and either the page moved to a different origin and shows mailbox
+            //   vocabulary, or the page moved and shows an unambiguous
+            //   authenticated-only control such as Compose.
+            // A public landing page fails all of these, which is the point: it
+            // mentions inboxes and drafts in its marketing copy but is not a
+            // mailbox.
+            bool loggedIn = !passwordVisible
+                && !looksLikeLogin
+                && ((originChanged && (strong + weak) >= 1) || (urlChanged && strong >= 1) || strong >= 2);
+
+            return new LoginState(loggedIn, passwordVisible, url, list);
         }
         catch (PlaywrightException)
         {
@@ -142,6 +181,20 @@ internal static class PageSignals
         {
             return new LoginState(false, false, SafeUrl(page), []);
         }
+    }
+
+    private static int ReadCount(string[] markers, string prefix)
+    {
+        foreach (string marker in markers)
+        {
+            if (marker.StartsWith(prefix, StringComparison.Ordinal)
+                && int.TryParse(marker.AsSpan(prefix.Length), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int value))
+            {
+                return value;
+            }
+        }
+
+        return 0;
     }
 
     public static async Task<bool> IsLoginFormVisibleAsync(IPage page, CancellationToken cancellationToken)
