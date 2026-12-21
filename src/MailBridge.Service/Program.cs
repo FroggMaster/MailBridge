@@ -85,11 +85,30 @@ public static class Program
         await store.InitializeAsync(cancellationToken).ConfigureAwait(false);
 
         RuntimeState runtime = new(store, blobs, startedUtc);
+        AccountStateTracker tracker = new();
+        ChallengeCoordinator challenges = new();
         MailBridge.Providers.MailCom.MailComTransportFactory mailCom = new(options);
+        mailCom.BrowserSessions.CodeProvider = async (accountId, cancellationToken) =>
+        {
+            // A headless sign-in reached a challenge page. The code comes from the operator through the
+            // management API or the command line; the bridge only types it into the page.
+            tracker.SetAuthentication(accountId, "code required");
+            MailBridgeLog.Warn(
+                "Auth",
+                "A second factor code is required for a sign-in. Submit it with POST /api/v1/accounts/" + accountId.ToString("N", CultureInfo.InvariantCulture)
+                + "/code, or run mailbridge-cli code <address> <code>.");
+            try
+            {
+                return await challenges.RequestCodeAsync(accountId, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                tracker.SetAuthentication(accountId, "connecting");
+            }
+        };
         runtime.RegisterFactory(mailCom.ProviderId, mailCom.Create);
         runtime.RegisterShutdown(mailCom.DisposeAsync);
 
-        AccountStateTracker tracker = new();
         ApplicationServices services = new(store, tracker);
 
         // The protocol servers verify the local credentials against the account rows. The store is
@@ -153,6 +172,7 @@ public static class Program
         builder.Services.AddSingleton(options.Synchronization);
         builder.Services.AddSingleton<SyncWindows>();
         builder.Services.AddSingleton<IReadOnlyList<IProtocolListener>>(listeners);
+        builder.Services.AddSingleton(challenges);
         builder.Services.AddSingleton<SyncWorker>();
         builder.Services.AddHostedService(sp => sp.GetRequiredService<SyncWorker>());
         builder.Services.AddHostedService(sp => new ProtocolHost(sp.GetRequiredService<IReadOnlyList<IProtocolListener>>()));

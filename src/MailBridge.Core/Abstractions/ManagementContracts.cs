@@ -62,6 +62,10 @@ public sealed record AddAccountRequest(string Address, string? DisplayName = nul
 /// <param name="Password">The password the operator wants for IMAP and SMTP.</param>
 public sealed record SetPasswordRequest(string Password);
 
+/// <summary>The request that supplies a second factor code to a sign-in waiting for one.</summary>
+/// <param name="Code">The code the operator read from their authenticator app.</param>
+public sealed record SetCodeRequest(string Code);
+
 /// <summary>The outcome of an operation that changes state.</summary>
 /// <param name="Succeeded">Whether the operation succeeded.</param>
 /// <param name="Message">A readable description of the outcome.</param>

@@ -81,6 +81,22 @@ public static class ManagementApi
             return Results.Json(result, statusCode: result.Succeeded ? 200 : 400);
         });
 
+        app.MapPost("/api/v1/accounts/{id:guid}/code", (Guid id, SetCodeRequest request, ChallengeCoordinator challenges) =>
+        {
+            // Passes an operator supplied second factor code to a headless sign-in that is waiting for one.
+            if (string.IsNullOrWhiteSpace(request.Code))
+            {
+                return Results.Json(new OperationResult(false, "a code is required."), statusCode: 400);
+            }
+
+            bool delivered = challenges.SupplyCode(id, request.Code);
+            return Results.Json(
+                delivered
+                    ? new OperationResult(true, "The code was passed to the pending sign-in.")
+                    : new OperationResult(false, "No sign-in is waiting for a code for this account."),
+                statusCode: delivered ? 200 : 409);
+        });
+
         app.MapPost("/api/v1/accounts/{id:guid}/sync", async (Guid id, CancellationToken ct) =>
         {
             Account? account = await services.Store.GetAccountAsync(id, ct).ConfigureAwait(false);

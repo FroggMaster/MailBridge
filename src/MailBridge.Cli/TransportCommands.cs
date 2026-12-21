@@ -16,7 +16,7 @@ internal static class TransportCommands
     private const int ExitFailure = 1;
     private const int ExitUsage = 64;
 
-    /// <summary>Runs <c>login &lt;address&gt;</c>: opens a visible browser for the operator to sign in.</summary>
+    /// <summary>Runs <c>login &lt;address&gt; [--headless]</c>: signs in, headed by default.</summary>
     /// <param name="options">The bound configuration.</param>
     /// <param name="services">The application services.</param>
     /// <param name="args">The arguments after <c>login</c>.</param>
@@ -24,24 +24,52 @@ internal static class TransportCommands
     /// <returns>The process exit code.</returns>
     public static async Task<int> LoginAsync(MailBridgeOptions options, ApplicationServices services, string[] args, CancellationToken cancellationToken)
     {
-        if (args.Length != 1)
+        string? reference = null;
+        bool headless = false;
+        foreach (string arg in args)
         {
-            Console.Error.WriteLine("error: usage: login <address>.");
+            if (string.Equals(arg, "--headless", StringComparison.OrdinalIgnoreCase))
+            {
+                headless = true;
+            }
+            else if (arg.StartsWith("--", StringComparison.Ordinal) || reference is not null)
+            {
+                Console.Error.WriteLine("error: unexpected argument '" + arg + "'.");
+                return ExitUsage;
+            }
+            else
+            {
+                reference = arg;
+            }
+        }
+
+        if (reference is null)
+        {
+            Console.Error.WriteLine("error: usage: login <address> [--headless].");
             return ExitUsage;
         }
 
-        Account? account = await Program.FindAccountAsync(services.Store, args[0], cancellationToken).ConfigureAwait(false);
+        Account? account = await Program.FindAccountAsync(services.Store, reference, cancellationToken).ConfigureAwait(false);
         if (account is null)
         {
-            Console.Error.WriteLine("error: no account matches '" + args[0] + "'.");
+            Console.Error.WriteLine("error: no account matches '" + reference + "'.");
             return ExitFailure;
         }
 
-        options.Browser.Headed = true;
+        options.Browser.Headed = !headless;
 
         await using MailComTransportFactory provider = new(options);
-        Console.WriteLine("Opening a browser window for " + account.Address + ".");
-        Console.WriteLine("Sign in there; the window closes by itself once the mailbox has loaded. Press Ctrl+C to stop.");
+        provider.BrowserSessions.CodeProvider = ConsoleCodeProvider();
+        if (headless)
+        {
+            Console.WriteLine("Signing in to " + account.Address + " with a headless browser.");
+            Console.WriteLine("When the second factor is requested, type the 6-digit code from your authenticator app here and press Enter. Press Ctrl+C to stop.");
+        }
+        else
+        {
+            Console.WriteLine("Opening a browser window for " + account.Address + ".");
+            Console.WriteLine("Sign in there; the window closes by itself once the mailbox has loaded. Press Ctrl+C to stop.");
+        }
         if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable(BrowserSession.PasswordEnvironmentVariable)))
         {
             Console.WriteLine("The password is not filled automatically because " + BrowserSession.PasswordEnvironmentVariable + " is not set; enter it in the window.");
@@ -174,6 +202,7 @@ internal static class TransportCommands
         options.Browser.Headed = headed ?? false;
 
         await using MailComTransportFactory provider = new(options);
+        provider.BrowserSessions.CodeProvider = ConsoleCodeProvider();
         int exitCode = ExitSuccess;
 
         foreach (Account account in accounts)
@@ -203,6 +232,16 @@ internal static class TransportCommands
         }
 
         return exitCode;
+    }
+
+    private static Func<Guid, CancellationToken, Task<string?>> ConsoleCodeProvider()
+    {
+        return async (_, cancellationToken) =>
+        {
+            Console.Error.Write("Enter the 6-digit code from your authenticator app: ");
+            string? line = await Console.In.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+            return line?.Trim();
+        };
     }
 
     private static async Task<BrowserAccessToken?> WaitForTokenAsync(

@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net.Http.Json;
 using System.Text;
 using MailBridge.Application;
 using MailBridge.Core.Abstractions;
@@ -85,6 +86,15 @@ internal static class Program
                 case "status":
                     return await StatusAsync(services, paths, cancellation.Token).ConfigureAwait(false);
 
+                case "sync":
+                    return await TransportCommands.SyncAsync(options, services, blobs, arguments[1..], cancellation.Token).ConfigureAwait(false);
+
+                case "login":
+                    return await TransportCommands.LoginAsync(options, services, arguments[1..], cancellation.Token).ConfigureAwait(false);
+
+                case "code":
+                    return await SendCodeAsync(services, options, arguments[1..], cancellation.Token).ConfigureAwait(false);
+
                 default:
                     Console.Error.WriteLine("error: unknown command '" + arguments[0] + "'.");
                     PrintUsage(Console.Error);
@@ -124,6 +134,53 @@ internal static class Program
         }
 
         return await store.FindAccountByAddressAsync(reference, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<int> SendCodeAsync(ApplicationServices services, MailBridgeOptions options, string[] args, CancellationToken cancellationToken)
+    {
+        if (args.Length != 2)
+        {
+            Console.Error.WriteLine("error: usage: code <address> <code>.");
+            return ExitUsage;
+        }
+
+        Account? account = await FindAccountAsync(services.Store, args[0], cancellationToken).ConfigureAwait(false);
+        if (account is null)
+        {
+            Console.Error.WriteLine("error: no account matches '" + args[0] + "'.");
+            return ExitFailure;
+        }
+
+        string bind = options.Dashboard.BindAddress;
+        string host = string.IsNullOrWhiteSpace(bind) || bind is "0.0.0.0" or "::" or "*" or "+" ? "127.0.0.1" : bind;
+        Uri baseUri = new("http://" + host + ":" + options.Dashboard.Port.ToString(CultureInfo.InvariantCulture) + "/");
+
+        using HttpClient client = new() { BaseAddress = baseUri, Timeout = TimeSpan.FromSeconds(15) };
+        try
+        {
+            using HttpResponseMessage response = await client
+                .PostAsJsonAsync("api/v1/accounts/" + account.Id.ToString("N", CultureInfo.InvariantCulture) + "/code", new SetCodeRequest(args[1]), cancellationToken)
+                .ConfigureAwait(false);
+            string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            if (response.IsSuccessStatusCode)
+            {
+                Console.WriteLine("The code was passed to the service.");
+                return ExitSuccess;
+            }
+
+            Console.Error.WriteLine("error: the service refused the code (HTTP " + ((int)response.StatusCode).ToString(CultureInfo.InvariantCulture) + "): " + body);
+            return ExitFailure;
+        }
+        catch (HttpRequestException ex)
+        {
+            Console.Error.WriteLine("error: the service could not be reached at " + baseUri + " (" + ex.Message + "). Is it running?");
+            return ExitFailure;
+        }
+        catch (TaskCanceledException)
+        {
+            Console.Error.WriteLine("error: the service did not answer at " + baseUri + ".");
+            return ExitFailure;
+        }
     }
 
     private static async Task<int> StatusAsync(ApplicationServices services, MailBridgePaths paths, CancellationToken cancellationToken)
@@ -196,7 +253,8 @@ internal static class Program
         writer.WriteLine("  mailbridge-cli account remove <address>");
         writer.WriteLine("  mailbridge-cli password set <address>");
         writer.WriteLine("  mailbridge-cli sync [<address>] [--max <messages per folder>] [--days <initial window>]");
-        writer.WriteLine("  mailbridge-cli login <address>");
+        writer.WriteLine("  mailbridge-cli login <address> [--headless]");
+        writer.WriteLine("  mailbridge-cli code <address> <code>");
         writer.WriteLine();
         writer.WriteLine("Global option:");
         writer.WriteLine("  --data-dir <dir>   The data directory. Defaults to " + MailBridgePaths.DataDirectoryEnvironmentVariable + " or the platform location.");

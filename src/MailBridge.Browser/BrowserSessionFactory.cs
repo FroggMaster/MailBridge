@@ -40,6 +40,13 @@ public sealed class BrowserSessionFactory : IAsyncDisposable
     /// <summary>Gets the login page the factory's sessions open.</summary>
     public string LoginUrl => _loginUrl;
 
+    /// <summary>
+    /// Asks the operator for a second factor code when a headless session reaches a challenge page. The
+    /// delegate receives the account identifier and returns the code to fill in, or null when no code will
+    /// be supplied. Headed sessions ignore it because the operator completes the challenge in the window.
+    /// </summary>
+    public Func<Guid, CancellationToken, Task<string?>>? CodeProvider { get; set; }
+
     /// <summary>Gets the authentication state of an account.</summary>
     /// <param name="accountId">The account identifier.</param>
     /// <returns>The state, or <see cref="LoginState.Unauthenticated"/> when no attempt has been made.</returns>
@@ -316,7 +323,7 @@ public sealed class BrowserSessionFactory : IAsyncDisposable
         BrowserSession? session = null;
         try
         {
-            session = new BrowserSession(accountId, emailAddress, _options, entry.StateMachine, _loginUrl)
+            session = new BrowserSession(accountId, emailAddress, _options, entry.StateMachine, _loginUrl, CodeProvider)
             {
                 ClosedCallback = OnSessionClosed,
             };

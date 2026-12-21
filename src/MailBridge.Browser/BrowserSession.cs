@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using MailBridge.Core.Configuration;
 using MailBridge.Core.Logging;
 using Microsoft.Playwright;
@@ -28,6 +29,7 @@ public sealed class BrowserSession : IAsyncDisposable
     public const string PasswordEnvironmentVariable = "MAILBRIDGE_PROBE_PASSWORD";
 
     private const int MaxObservedRequests = 2000;
+    private const int MaximumCodeAttempts = 3;
     private const string NavigationUserAgentLogCategory = "Browser";
 
     private static readonly JsonSerializerOptions _jsonOptions = new(JsonSerializerDefaults.Web);
@@ -44,6 +46,7 @@ public sealed class BrowserSession : IAsyncDisposable
     private readonly string _profileDirectory;
     private readonly string _downloadDirectory;
     private readonly TokenWatcher _tokens;
+    private readonly Func<Guid, CancellationToken, Task<string?>>? _codeProvider;
 
     private IPlaywright? _playwright;
     private IBrowserContext? _context;
@@ -60,12 +63,18 @@ public sealed class BrowserSession : IAsyncDisposable
     /// <param name="options">The browser options.</param>
     /// <param name="stateMachine">The account's shared authentication state machine, or a new one when omitted.</param>
     /// <param name="loginUrl">The login page, defaulting to <see cref="DefaultLoginUrl"/>.</param>
+    /// <param name="codeProvider">
+    /// Asks the operator for a second factor code when a headless session reaches a challenge page. It
+    /// returns the code to fill in, or null when no code will be supplied. It is never called for a headed
+    /// session, where the operator completes the challenge in the window.
+    /// </param>
     public BrowserSession(
         Guid accountId,
         string emailAddress,
         BrowserOptions options,
         LoginStateMachine? stateMachine = null,
-        string? loginUrl = null)
+        string? loginUrl = null,
+        Func<Guid, CancellationToken, Task<string?>>? codeProvider = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         if (string.IsNullOrWhiteSpace(emailAddress))
@@ -78,6 +87,7 @@ public sealed class BrowserSession : IAsyncDisposable
         _options = options;
         _stateMachine = stateMachine ?? new LoginStateMachine();
         _loginUrl = string.IsNullOrWhiteSpace(loginUrl) ? DefaultLoginUrl : loginUrl.Trim();
+        _codeProvider = codeProvider;
 
         string profileRoot = ResolveProfileRoot(options.ProfileRoot);
         _accountDirectory = Path.Combine(profileRoot, accountId.ToString("N", CultureInfo.InvariantCulture));
@@ -900,6 +910,7 @@ public sealed class BrowserSession : IAsyncDisposable
         DateTimeOffset nextProgressLog = DateTimeOffset.UtcNow.AddSeconds(10);
         bool challengeLogged = false;
         int rejectionSightings = 0;
+        int codeAttempts = 0;
 
         while (true)
         {
@@ -925,9 +936,55 @@ public sealed class BrowserSession : IAsyncDisposable
 
                 if (!_options.Headed)
                 {
-                    const string Reason = "An authentication challenge or second factor requires the operator; the headless browser cannot complete it.";
-                    _stateMachine.MarkNeedsOperator(Reason);
-                    throw new BrowserAuthenticationRequiredException(LoginState.NeedsOperator, Reason);
+                    // A headless session cannot show the challenge to anyone, so the operator supplies the
+                    // code through the code provider and the bridge types it into the page, exactly as the
+                    // operator would in a headed window. The bridge never generates or guesses a code.
+                    if (_codeProvider is null)
+                    {
+                        const string Reason = "An authentication challenge or second factor requires the operator; the headless browser cannot complete it and no code provider is configured.";
+                        _stateMachine.MarkNeedsOperator(Reason);
+                        throw new BrowserAuthenticationRequiredException(LoginState.NeedsOperator, Reason);
+                    }
+
+                    if (codeAttempts >= MaximumCodeAttempts)
+                    {
+                        string exhausted = "The second factor code was not accepted after " + MaximumCodeAttempts.ToString(CultureInfo.InvariantCulture) + " attempts; an operator must authenticate.";
+                        _stateMachine.MarkNeedsOperator(exhausted);
+                        throw new BrowserAuthenticationRequiredException(LoginState.NeedsOperator, exhausted);
+                    }
+
+                    if (codeAttempts > 0 && await IsChallengeCodeRejectedAsync(page, cancellationToken).ConfigureAwait(false))
+                    {
+                        MailBridgeLog.Warn(NavigationUserAgentLogCategory, "The provider did not accept the second factor code. Waiting for another code from the operator.");
+                    }
+
+                    MailBridgeLog.Info(
+                        NavigationUserAgentLogCategory,
+                        "Waiting for the operator to supply the second factor code for the headless browser session.",
+                        new Dictionary<string, object?> { ["attempt"] = codeAttempts + 1 });
+                    string? code = await _codeProvider(_accountId, cancellationToken).ConfigureAwait(false);
+                    if (string.IsNullOrWhiteSpace(code))
+                    {
+                        const string NoCodeReason = "No second factor code was supplied for the headless browser session; an operator must authenticate.";
+                        _stateMachine.MarkNeedsOperator(NoCodeReason);
+                        throw new BrowserAuthenticationRequiredException(LoginState.NeedsOperator, NoCodeReason);
+                    }
+
+                    codeAttempts++;
+                    bool submitted = await SubmitChallengeCodeAsync(page, code.Trim(), cancellationToken).ConfigureAwait(false);
+                    if (!submitted)
+                    {
+                        const string NoFieldReason = "The second factor code field could not be located on the challenge page.";
+                        _stateMachine.MarkNeedsOperator(NoFieldReason);
+                        throw new BrowserAuthenticationRequiredException(LoginState.NeedsOperator, NoFieldReason);
+                    }
+
+                    MailBridgeLog.Info(
+                        NavigationUserAgentLogCategory,
+                        "Submitted the operator supplied second factor code.",
+                        new Dictionary<string, object?> { ["attempt"] = codeAttempts });
+                    await Task.Delay(TimeSpan.FromSeconds(3), cancellationToken).ConfigureAwait(false);
+                    continue;
                 }
             }
 
@@ -1108,6 +1165,102 @@ public sealed class BrowserSession : IAsyncDisposable
         try
         {
             return await page.EvaluateAsync<bool>(LoginRejectedScript).ConfigureAwait(false);
+        }
+        catch (PlaywrightException)
+        {
+            return false;
+        }
+        catch (TimeoutException)
+        {
+            return false;
+        }
+    }
+
+    private static async Task<bool> IsChallengeCodeRejectedAsync(IPage page, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        try
+        {
+            return await page.EvaluateAsync<bool>(CodeRejectedScript).ConfigureAwait(false);
+        }
+        catch (PlaywrightException)
+        {
+            return false;
+        }
+        catch (TimeoutException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Types an operator supplied second factor code into the visible code field of a challenge page and
+    /// submits it. It only fills what the operator supplied; it never generates or guesses a code.
+    /// </summary>
+    private static async Task<bool> SubmitChallengeCodeAsync(IPage page, string code, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        try
+        {
+            ILocator candidates = page.Locator("input:visible");
+            int count = await candidates.CountAsync().ConfigureAwait(false);
+            ILocator? target = null;
+            for (int i = 0; i < count; i++)
+            {
+                ILocator candidate = candidates.Nth(i);
+                string type = (await candidate.GetAttributeAsync("type").ConfigureAwait(false) ?? "text").ToLowerInvariant();
+                if (type is "password" or "hidden" or "checkbox" or "radio" or "submit" or "button" or "file" or "email")
+                {
+                    continue;
+                }
+
+                string hint = ((await candidate.GetAttributeAsync("name").ConfigureAwait(false) ?? string.Empty) + " "
+                    + (await candidate.GetAttributeAsync("id").ConfigureAwait(false) ?? string.Empty) + " "
+                    + (await candidate.GetAttributeAsync("placeholder").ConfigureAwait(false) ?? string.Empty) + " "
+                    + (await candidate.GetAttributeAsync("aria-label").ConfigureAwait(false) ?? string.Empty) + " "
+                    + (await candidate.GetAttributeAsync("autocomplete").ConfigureAwait(false) ?? string.Empty) + " "
+                    + (await candidate.GetAttributeAsync("inputmode").ConfigureAwait(false) ?? string.Empty)).ToLowerInvariant();
+
+                target ??= candidate;
+                if (Regex.IsMatch(hint, "(code|otp|token|pin|mfa|digit|number|verification|numeric|one-time)"))
+                {
+                    target = candidate;
+                    break;
+                }
+            }
+
+            if (target is null)
+            {
+                return false;
+            }
+
+            await target.FillAsync(code, new LocatorFillOptions { Timeout = 5000 }).ConfigureAwait(false);
+
+            ILocator buttons = page.Locator("button:visible, input[type=\"submit\"]:visible, input[type=\"button\"]:visible");
+            int buttonCount = await buttons.CountAsync().ConfigureAwait(false);
+            for (int i = 0; i < buttonCount; i++)
+            {
+                ILocator button = buttons.Nth(i);
+                string text;
+                try
+                {
+                    text = ((await button.InnerTextAsync().ConfigureAwait(false)) ?? string.Empty)
+                        + " " + ((await button.GetAttributeAsync("value").ConfigureAwait(false)) ?? string.Empty);
+                }
+                catch (PlaywrightException)
+                {
+                    continue;
+                }
+
+                if (Regex.IsMatch(text, "continue|verify|submit|confirm|next", RegexOptions.IgnoreCase))
+                {
+                    await button.ClickAsync(new LocatorClickOptions { Timeout = 5000 }).ConfigureAwait(false);
+                    return true;
+                }
+            }
+
+            await target.PressAsync("Enter").ConfigureAwait(false);
+            return true;
         }
         catch (PlaywrightException)
         {
@@ -1566,6 +1719,47 @@ public sealed class BrowserSession : IAsyncDisposable
             'invalid password',
             'incorrect password',
             'invalid username or password'
+          ];
+          const seen = new Set();
+          const visit = (root) => {
+            if (!root) { return false; }
+            const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+            let node;
+            while ((node = walker.nextNode())) {
+              const value = (node.nodeValue || '').toLowerCase();
+              if (!value.trim()) { continue; }
+              const parent = node.parentElement;
+              if (parent) {
+                const style = window.getComputedStyle(parent);
+                if (style.display === 'none' || style.visibility === 'hidden') { continue; }
+              }
+              for (const pattern of patterns) {
+                if (value.includes(pattern)) { return true; }
+              }
+            }
+            const elements = root.querySelectorAll ? root.querySelectorAll('*') : [];
+            for (const element of elements) {
+              if (element.shadowRoot && !seen.has(element.shadowRoot)) {
+                seen.add(element.shadowRoot);
+                if (visit(element.shadowRoot)) { return true; }
+              }
+            }
+            return false;
+          };
+          return visit(document);
+        }
+        """;
+
+    private const string CodeRejectedScript = """
+        () => {
+          const patterns = [
+            'number sequence you have entered is not correct',
+            'please re-enter the six-digit number',
+            'code you have entered is not correct',
+            'code is incorrect',
+            'invalid code',
+            'incorrect code',
+            'verification code is invalid'
           ];
           const seen = new Set();
           const visit = (root) => {
