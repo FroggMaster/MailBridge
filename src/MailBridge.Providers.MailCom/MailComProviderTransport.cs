@@ -300,6 +300,17 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
             return null;
         }
 
+        MailBridgeLog.Info(
+            "MailCom",
+            "Attachment download diagnostics.",
+            new Dictionary<string, object?>
+            {
+                ["messageId"] = providerMessageId,
+                ["wantedAttachmentId"] = providerAttachmentId,
+                ["attachmentsUri"] = data.Attachments.AttachmentsUri ?? string.Empty,
+                ["attachments"] = string.Join(" ; ", (data.Attachments.Attachment ?? []).Select(static a => "id=" + (a.Identifier ?? "-") + " uri=" + (a.AttachmentUri ?? "-") + " temp=" + (a.TemporaryUriFactoryUri ?? "-") + " name=" + (a.FileName ?? "-"))),
+            });
+
         MailComAttachment? attachment = FindAttachment(data.Attachments, providerAttachmentId);
         string? attachmentUrl = ResolveAttachmentUrl(data.Attachments, attachment, providerAttachmentId);
         if (attachmentUrl is null)

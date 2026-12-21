@@ -16,6 +16,7 @@ namespace MailBridge.Service;
 public sealed class SyncWorker : BackgroundService
 {
     private const int MessagesPerFolderPerPass = 500;
+    private const int PausedRetrySeconds = 20;
 
     private readonly RuntimeState _runtime;
     private readonly AccountStateTracker _tracker;
@@ -43,9 +44,10 @@ public sealed class SyncWorker : BackgroundService
 
         while (!stoppingToken.IsCancellationRequested)
         {
+            bool paused = false;
             try
             {
-                await RunOnceAsync(stoppingToken).ConfigureAwait(false);
+                paused = await RunOnceAsync(stoppingToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -58,7 +60,10 @@ public sealed class SyncWorker : BackgroundService
 
             try
             {
-                await Task.Delay(TimeSpan.FromSeconds(Math.Max(5, _options.IntervalSeconds)), stoppingToken).ConfigureAwait(false);
+                // A pass that paused because the request budget ran out resumes as soon as the per-minute
+                // window has room again; a pass that completed waits the full interval.
+                int delaySeconds = paused ? PausedRetrySeconds : Math.Max(5, _options.IntervalSeconds);
+                await Task.Delay(TimeSpan.FromSeconds(delaySeconds), stoppingToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -71,10 +76,11 @@ public sealed class SyncWorker : BackgroundService
 
     /// <summary>Runs one pass over every enabled account.</summary>
     /// <param name="cancellationToken">Cancellation.</param>
-    /// <returns>A task that completes when the pass has covered every account.</returns>
-    public async Task RunOnceAsync(CancellationToken cancellationToken)
+    /// <returns>True when at least one account paused at its request budget and should resume soon.</returns>
+    public async Task<bool> RunOnceAsync(CancellationToken cancellationToken)
     {
         IReadOnlyList<Account> accounts = await _runtime.Store.ListAccountsAsync(cancellationToken).ConfigureAwait(false);
+        bool paused = false;
 
         foreach (Account account in accounts)
         {
@@ -92,8 +98,11 @@ public sealed class SyncWorker : BackgroundService
                 continue;
             }
 
-            await RunAccountAsync(account, transport, cancellationToken).ConfigureAwait(false);
+            SyncResult result = await RunAccountAsync(account, transport, cancellationToken).ConfigureAwait(false);
+            paused |= result.Paused;
         }
+
+        return paused;
     }
 
     /// <summary>Runs one pass for one account.</summary>

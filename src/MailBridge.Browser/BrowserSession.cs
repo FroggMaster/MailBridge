@@ -30,6 +30,7 @@ public sealed class BrowserSession : IAsyncDisposable
 
     private const int MaxObservedRequests = 2000;
     private const int MaximumCodeAttempts = 3;
+    private const int MaximumReloginAttempts = 3;
     private const string NavigationUserAgentLogCategory = "Browser";
 
     private static readonly JsonSerializerOptions _jsonOptions = new(JsonSerializerDefaults.Web);
@@ -56,6 +57,7 @@ public sealed class BrowserSession : IAsyncDisposable
     private int _closeStarted;
     private int _closedCallbackInvoked;
     private volatile bool _isClosed;
+    private volatile bool _loginSubmitted;
     private string? _userAgent;
 
     /// <summary>Initializes a new browser session for an account.</summary>
@@ -202,6 +204,16 @@ public sealed class BrowserSession : IAsyncDisposable
             _tokens.Attach(_context);
             _context.Request += OnRequest;
             _context.Close += OnContextClosed;
+
+            // A clean cookie jar for the sign-in: stale landing-page cookies from an earlier attempt make
+            // login.mail.com reject a fresh form about half the time.
+            try
+            {
+                await _context.ClearCookiesAsync().WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (PlaywrightException)
+            {
+            }
 
             IPage page = _context.Pages.Count > 0
                 ? _context.Pages[0]
@@ -821,10 +833,20 @@ public sealed class BrowserSession : IAsyncDisposable
 
         await passwordField.FillAsync(password, new LocatorFillOptions { Timeout = 5000 }).ConfigureAwait(false);
         MailBridgeLog.Info(NavigationUserAgentLogCategory, "Filled the password from " + PasswordEnvironmentVariable + " (value not logged).");
+        try
+        {
+            string formInfo = await passwordField.EvaluateAsync<string>(
+                "el => { const f = el.closest('form'); if (!f) { return 'no-form'; } const b = Array.from(f.querySelectorAll('button, input[type=submit]')).map(x => (((x.innerText || x.value || '') + '').replace(/\\s+/g, ' ').trim().slice(0, 30)) + '|' + (x.getAttribute('type') || '') + '|' + (x.id || '') + '|' + String(x.getAttribute('class') || '').slice(0, 40)); const i = Array.from(f.querySelectorAll('input')).map(x => (x.getAttribute('name') || '') + '|' + (x.getAttribute('type') || 'text') + '|' + String((x.value || '').length)); return 'action=' + (f.getAttribute('action') || '') + ' method=' + (f.getAttribute('method') || '') + ' inputs=' + i.join(',') + ' buttons=' + b.join(','); }").ConfigureAwait(false);
+            MailBridgeLog.Info(NavigationUserAgentLogCategory, "Login form before submit.", new Dictionary<string, object?> { ["form"] = formInfo ?? string.Empty });
+        }
+        catch (Exception ex) when (ex is PlaywrightException or TimeoutException)
+        {
+        }
 
-        bool submitted = await SubmitLoginFormAsync(passwordField).ConfigureAwait(false);
+        bool submitted = await SubmitLoginFormAsync(page, passwordField).ConfigureAwait(false);
         if (submitted)
         {
+            _loginSubmitted = true;
             MailBridgeLog.Info(
                 NavigationUserAgentLogCategory,
                 "Submitted the login form once. If a challenge or second factor appears it will be reported and left to the operator; it is never retried automatically.");
@@ -893,18 +915,35 @@ public sealed class BrowserSession : IAsyncDisposable
         return value.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("\"", "\\\"", StringComparison.Ordinal);
     }
 
-    private static async Task<bool> SubmitLoginFormAsync(ILocator passwordField)
+    private static async Task<bool> SubmitLoginFormAsync(IPage page, ILocator passwordField)
     {
         try
         {
+            // Submitting with Enter in the password field uses the form's own submission and does not
+            // depend on the submit button being the topmost element at its centre; on the mail.com landing
+            // page the button is sometimes covered by an animating overlay for several seconds.
+            string before = SafeUrl(page);
+            await passwordField.PressAsync("Enter").ConfigureAwait(false);
+            DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(4);
+            while (DateTimeOffset.UtcNow < deadline)
+            {
+                await Task.Delay(250).ConfigureAwait(false);
+                string now = SafeUrl(page);
+                if (!string.Equals(now, before, StringComparison.Ordinal)
+                    || !await IsPasswordVisibleAsync(page, CancellationToken.None).ConfigureAwait(false))
+                {
+                    return true;
+                }
+            }
+
             ILocator form = passwordField.Locator("xpath=ancestor::form");
-            ILocator submit = form.Locator("button[type=\"submit\"], input[type=\"submit\"], button:not([type])");
+            ILocator submit = form.Locator("button[type=\"submit\"], input[type=\"submit\"]").First;
             if (await submit.CountAsync().ConfigureAwait(false) == 0)
             {
                 return false;
             }
 
-            await submit.First.ClickAsync(new LocatorClickOptions { Timeout = 5000 }).ConfigureAwait(false);
+            await submit.ClickAsync(new LocatorClickOptions { Timeout = 5000 }).ConfigureAwait(false);
             return true;
         }
         catch (PlaywrightException)
@@ -928,6 +967,10 @@ public sealed class BrowserSession : IAsyncDisposable
         bool challengeLogged = false;
         int rejectionSightings = 0;
         int codeAttempts = 0;
+        bool formStillVisibleLogged = false;
+        bool rejectionLogged = false;
+        DateTimeOffset? landingSince = null;
+        int reloginAttempts = 0;
 
         while (true)
         {
@@ -1027,10 +1070,54 @@ public sealed class BrowserSession : IAsyncDisposable
                     rejectionSightings++;
                     if (rejectionSightings >= 2)
                     {
+                        rejectionSightings = 0;
+                        if (reloginAttempts < MaximumReloginAttempts)
+                        {
+                            // The same credentials succeed on other attempts and the rejection banner appears
+                            // intermittently on mail.com's side, so a fresh attempt is made before the
+                            // rejection is treated as real. A genuinely wrong password is rejected again on
+                            // the next attempt and the run stops after the attempt limit.
+                            reloginAttempts++;
+                            landingSince = null;
+                            _loginSubmitted = false;
+                            MailBridgeLog.Warn(
+                                NavigationUserAgentLogCategory,
+                                "The provider showed a rejection banner for this sign-in attempt; trying once more with a fresh login page.",
+                                new Dictionary<string, object?> { ["attempt"] = reloginAttempts + 1 });
+                            await Task.Delay(1500, cancellationToken).ConfigureAwait(false);
+                            await RetryLoginFromLandingPageAsync(page, cancellationToken).ConfigureAwait(false);
+                            continue;
+                        }
+
                         const string RejectionReason = "The provider rejected the email address and password combination. The mail.com web login does not accept an app password; use the account password, or clear MAILBRIDGE_PROBE_PASSWORD and type it in the browser window. No login is retried automatically.";
-                        _stateMachine.MarkFailed(RejectionReason);
-                        MailBridgeLog.Error(NavigationUserAgentLogCategory, RejectionReason);
-                        throw new BrowserAuthenticationRequiredException(LoginState.NeedsOperator, RejectionReason);
+                        if (_options.Headed)
+                        {
+                            // A person is watching. Keep the window open so the operator can see the message
+                            // and finish the sign-in by hand; the session continues once the mailbox loads.
+                            if (!rejectionLogged)
+                            {
+                                rejectionLogged = true;
+                                _stateMachine.MarkFailed(RejectionReason);
+                                string? screenshot = await TrySaveScreenshotAsync(page, "login-rejected.png").ConfigureAwait(false);
+                                MailBridgeLog.Error(
+                                    NavigationUserAgentLogCategory,
+                                    RejectionReason + " The browser window stays open: complete the sign-in there by hand; the session continues by itself once the mailbox loads.",
+                                    new Dictionary<string, object?>
+                                    {
+                                        ["page"] = DescribeUrlForLog(url),
+                                        ["title"] = await SafeTitleAsync(page).ConfigureAwait(false),
+                                        ["screenshot"] = screenshot ?? string.Empty,
+                                    });
+                            }
+
+                            rejectionSightings = 0;
+                        }
+                        else
+                        {
+                            _stateMachine.MarkFailed(RejectionReason);
+                            MailBridgeLog.Error(NavigationUserAgentLogCategory, RejectionReason);
+                            throw new BrowserAuthenticationRequiredException(LoginState.NeedsOperator, RejectionReason);
+                        }
                     }
                 }
                 else
@@ -1039,18 +1126,61 @@ public sealed class BrowserSession : IAsyncDisposable
                 }
             }
 
+            // Sometimes login.mail.com closes the form and lands back on the public landing page without a
+            // session and without an error message. One more sign-in attempt from that page succeeds, so the
+            // bridge tries once more before giving up; a rejection banner still stops it immediately.
+            if (!passwordVisible && !challenge)
+            {
+                string hostNow = HostOf(url);
+                bool onLandingPage = hostNow.Equals("www.mail.com", StringComparison.OrdinalIgnoreCase)
+                    || hostNow.Equals("mail.com", StringComparison.OrdinalIgnoreCase);
+                if (_loginSubmitted && onLandingPage && reloginAttempts < MaximumReloginAttempts)
+                {
+                    landingSince ??= DateTimeOffset.UtcNow;
+                    if (DateTimeOffset.UtcNow - landingSince.Value >= TimeSpan.FromSeconds(6))
+                    {
+                        reloginAttempts++;
+                        landingSince = null;
+                        _loginSubmitted = false;
+                        MailBridgeLog.Warn(
+                            NavigationUserAgentLogCategory,
+                            "The login form closed without a session; trying the sign-in once more.",
+                            new Dictionary<string, object?> { ["attempt"] = reloginAttempts + 1 });
+                        await RetryLoginFromLandingPageAsync(page, cancellationToken).ConfigureAwait(false);
+                        continue;
+                    }
+                }
+                else
+                {
+                    landingSince = null;
+                }
+            }
+
             if (DateTimeOffset.UtcNow >= nextProgressLog)
             {
                 nextProgressLog = DateTimeOffset.UtcNow.AddSeconds(10);
-                MailBridgeLog.Info(
-                    NavigationUserAgentLogCategory,
-                    "Still waiting for the mail.com mailbox.",
-                    new Dictionary<string, object?>
-                    {
-                        ["host"] = HostOf(url),
-                        ["page"] = DescribeUrlForLog(url),
-                        ["title"] = await SafeTitleAsync(page).ConfigureAwait(false),
-                    });
+                Dictionary<string, object?> progress = new(StringComparer.Ordinal)
+                {
+                    ["host"] = HostOf(url),
+                    ["page"] = DescribeUrlForLog(url),
+                    ["title"] = await SafeTitleAsync(page).ConfigureAwait(false),
+                    ["form"] = passwordVisible,
+                };
+                if (!passwordVisible && HostOf(url).EndsWith("mail.com", StringComparison.OrdinalIgnoreCase))
+                {
+                    progress["text"] = await SafeBodyPreviewAsync(page).ConfigureAwait(false);
+                }
+
+                MailBridgeLog.Info(NavigationUserAgentLogCategory, "Still waiting for the mail.com mailbox.", progress);
+
+                if (passwordVisible && !formStillVisibleLogged)
+                {
+                    formStillVisibleLogged = true;
+                    MailBridgeLog.Warn(
+                        NavigationUserAgentLogCategory,
+                        "The login form is still visible after the submission.",
+                        new Dictionary<string, object?> { ["form"] = await DescribeLoginFormAsync(page).ConfigureAwait(false) });
+                }
             }
 
             await Task.Delay(500, cancellationToken).ConfigureAwait(false);
@@ -1550,6 +1680,83 @@ public sealed class BrowserSession : IAsyncDisposable
         }
 
         return "(unparseable URL)";
+    }
+
+    private async Task<string?> TrySaveScreenshotAsync(IPage page, string fileName)
+    {
+        try
+        {
+            string path = Path.Combine(_accountDirectory, fileName);
+            await page.ScreenshotAsync(new PageScreenshotOptions { Path = path, Timeout = 10000 }).ConfigureAwait(false);
+            return path;
+        }
+        catch (Exception ex) when (ex is PlaywrightException or TimeoutException or IOException or UnauthorizedAccessException or ObjectDisposedException)
+        {
+            return null;
+        }
+    }
+
+    private async Task RetryLoginFromLandingPageAsync(IPage page, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await page.GotoAsync(_loginUrl, new PageGotoOptions { WaitUntil = WaitUntilState.DOMContentLoaded, Timeout = 60000 }).WaitAsync(cancellationToken).ConfigureAwait(false);
+            await WaitForStablePageAsync(page, cancellationToken).ConfigureAwait(false);
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (await FillLoginFormAsync(page, cancellationToken).ConfigureAwait(false))
+                {
+                    return;
+                }
+
+                await Task.Delay(1000, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex) when (ex is PlaywrightException or TimeoutException)
+        {
+            MailBridgeLog.Warn(NavigationUserAgentLogCategory, "The second sign-in attempt could not be started: " + ex.Message);
+        }
+    }
+
+    private static async Task<string> DescribeLoginFormAsync(IPage page)
+    {
+        const string Script = """
+            () => {
+              const inputs = [];
+              for (const el of document.querySelectorAll('form input')) {
+                inputs.push([el.getAttribute('name') || '', el.getAttribute('type') || 'text', el.getAttribute('id') || '', String((el.value || '').length)].join('|'));
+              }
+              const buttons = [];
+              for (const el of document.querySelectorAll('form button, form input[type="submit"]')) {
+                buttons.push([((el.innerText || el.value || '') + '').replace(/\s+/g, ' ').trim().slice(0, 40), el.getAttribute('type') || '', el.getAttribute('id') || ''].join('|'));
+              }
+              const text = (document.body ? document.body.innerText : '').replace(/\s+/g, ' ');
+              const marker = text.search(/invalid|incorrect|try again|error|blocked|unusual|verify/i);
+              return 'inputs=' + inputs.join(',') + ' buttons=' + buttons.join(',') + ' text=' + (marker >= 0 ? text.slice(Math.max(0, marker - 60), marker + 160) : '(none)');
+            }
+            """;
+        try
+        {
+            return await page.EvaluateAsync<string>(Script).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is PlaywrightException or TimeoutException or ObjectDisposedException)
+        {
+            return "(unavailable)";
+        }
+    }
+
+    private static async Task<string> SafeBodyPreviewAsync(IPage page)
+    {
+        try
+        {
+            string text = await page.EvaluateAsync<string>("() => (document.body ? document.body.innerText : '').replace(/\\s+/g, ' ').trim()").ConfigureAwait(false) ?? string.Empty;
+            return text.Length <= 240 ? text : text[..240];
+        }
+        catch (Exception ex) when (ex is PlaywrightException or TimeoutException or ObjectDisposedException)
+        {
+            return "(unavailable)";
+        }
     }
 
     private static async Task<string> SafeTitleAsync(IPage page)

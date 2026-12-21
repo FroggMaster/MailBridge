@@ -487,6 +487,10 @@ public sealed class MailComAttachment
     /// <summary>Gets or sets an absolute attachment URI, when the provider supplies one.</summary>
     [JsonPropertyName("attachmentURI")]
     public string? AttachmentUri { get; set; }
+
+    /// <summary>Gets or sets the temporary URI factory the application uses for large attachments.</summary>
+    [JsonPropertyName("temporaryURIfactoryURI")]
+    public string? TemporaryUriFactoryUri { get; set; }
 }
 
 /// <summary>The provider's own security verdicts on one message.</summary>

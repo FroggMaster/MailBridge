@@ -101,16 +101,16 @@ public sealed class SynchronizationOptions
     public bool MetadataFirst { get; set; } = true;
 
     /// <summary>The maximum number of requests per minute to the provider.</summary>
-    public int MaxRequestsPerMinute { get; set; } = 6;
+    public int MaxRequestsPerMinute { get; set; } = 30;
 
     /// <summary>The minimum delay between two requests, in milliseconds.</summary>
-    public int MinRequestDelayMilliseconds { get; set; } = 1500;
+    public int MinRequestDelayMilliseconds { get; set; } = 400;
 
     /// <summary>The maximum delay between two requests, in milliseconds.</summary>
-    public int MaxRequestDelayMilliseconds { get; set; } = 4000;
+    public int MaxRequestDelayMilliseconds { get; set; } = 1000;
 
     /// <summary>The maximum number of requests per hour during a backfill.</summary>
-    public int MaxBackfillRequestsPerHour { get; set; } = 1000;
+    public int MaxBackfillRequestsPerHour { get; set; } = 1500;
 
     /// <summary>How many consecutive failures stop the account.</summary>
     public int MaxConsecutiveFailures { get; set; } = 3;
