@@ -87,7 +87,10 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
         _budget = new RequestBudget(options.Synchronization);
         _timeProvider = TimeProvider.System;
         _ownsHttpClient = httpClient is null;
-        _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+        _http = httpClient ?? new HttpClient(new SocketsHttpHandler { AutomaticDecompression = DecompressionMethods.All })
+        {
+            Timeout = TimeSpan.FromSeconds(30),
+        };
     }
 
     /// <summary>Gets the request budget shared by every request the transport makes.</summary>
@@ -884,7 +887,9 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
         catch (JsonException ex)
         {
             _budget.RecordFailure("unexpected provider response during " + operation);
-            throw new MailComProviderChangedException("The mail.com response for " + operation + " was not the expected JSON shape.", ex);
+            throw new MailComProviderChangedException(
+                "The mail.com response for " + operation + " was not the expected JSON shape. Response starts with: " + Preview(body),
+                ex);
         }
         catch (MailComProviderChangedException)
         {
@@ -915,6 +920,25 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
         Span<byte> bytes = stackalloc byte[16];
         RandomNumberGenerator.Fill(bytes);
         return "a-" + Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+    }
+
+    /// <summary>Renders the start of a response for an error message, replacing control characters.</summary>
+    private static string Preview(byte[] body)
+    {
+        int length = Math.Min(body.Length, 160);
+        if (length == 0)
+        {
+            return "(empty)";
+        }
+
+        string text = Encoding.UTF8.GetString(body, 0, length);
+        Span<char> buffer = stackalloc char[length];
+        for (int i = 0; i < length; i++)
+        {
+            buffer[i] = char.IsControl(text[i]) ? '.' : text[i];
+        }
+
+        return new string(buffer);
     }
 
     private static void AddJsonBody(HttpRequestMessage request, string json, string contentType)
@@ -1570,8 +1594,12 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
                     || name.Equals("cookie", StringComparison.OrdinalIgnoreCase)
                     || name.Equals("content-length", StringComparison.OrdinalIgnoreCase)
                     || name.Equals("host", StringComparison.OrdinalIgnoreCase)
-                    || name.Equals("content-type", StringComparison.OrdinalIgnoreCase))
+                    || name.Equals("content-type", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("accept-encoding", StringComparison.OrdinalIgnoreCase))
                 {
+                    // Accept-Encoding is dropped so the provider answers uncompressed; the HTTP client is
+                    // not configured to decompress, and copying the browser's value would get br or zstd
+                    // bytes back that the JSON parser cannot read.
                     continue;
                 }
 
