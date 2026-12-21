@@ -63,6 +63,22 @@ public static class SelfCheck
               },
               "folders": [],
               "_links": {}
+            },
+            {
+              "virtualFolderIdentifier": "v-unread",
+              "quota": { "usedBytes": 12, "unreadMessages": 1, "totalMessages": 2 },
+              "attribute": {
+                "folderName": "unread",
+                "folderFullname": "unread",
+                "folderType": "unread",
+                "flags": [],
+                "systemFolder": true,
+                "pop3Include": false,
+                "virtual": true,
+                "allowSubfolders": false
+              },
+              "folders": [],
+              "_links": {}
             }
           ],
           "_links": {}
@@ -257,8 +273,9 @@ public static class SelfCheck
         MailComFolderListResponse? response = MailComJson.Deserialize<MailComFolderListResponse>(RecordedFolderListJson);
         bool bound = response is not null
             && response.Folders is not null
-            && response.Folders.Count == 2
+            && response.Folders.Count == 3
             && response.Folders[0].FolderIdentifier == "folder-inbox-1"
+            && response.Folders[0].Quota is not null
             && response.Folders[0].Attribute is not null
             && response.Folders[0].Attribute!.FolderName == "INBOX"
             && response.Folders[0].Attribute!.FolderType == "INBOX"
@@ -272,17 +289,21 @@ public static class SelfCheck
             && response.Folders[0].Folders![0].Attribute!.FolderFullname == "INBOX/Contracts"
             && response.Folders[0].Folders![0].Attribute!.Flags is ["STERILE"]
             && response.Folders[1].Attribute is not null
-            && response.Folders[1].Attribute!.FolderType == "SENT";
+            && response.Folders[1].Attribute!.FolderType == "SENT"
+            && response.Folders[2].FolderIdentifier is null
+            && response.Folders[2].VirtualFolderIdentifier == "v-unread"
+            && response.Folders[2].Attribute is not null
+            && response.Folders[2].Attribute!.Virtual;
         check(
             "models.folder-list.binding",
             bound,
             bound
-                ? "recorded folder list binds folderIdentifier, attribute fields, flags and nested child folders"
+                ? "recorded folder list binds folderIdentifier, virtualFolderIdentifier, quota, attribute fields, flags and nested child folders"
                 : "recorded folder list did not bind as expected");
 
         IReadOnlyList<ProviderFolder>? folders = response is null ? null : ProviderModelMapper.ToFolders(response);
         bool mapped = folders is not null
-            && folders.Count == 3
+            && folders.Count == 4
             && folders[0].Name == "INBOX"
             && folders[0].Type == "INBOX"
             && folders[0].SystemFolder
@@ -292,12 +313,16 @@ public static class SelfCheck
             && folders[1].Type == "USER_DEFINED"
             && folders[1].Flags is ["STERILE"]
             && folders[2].Name == "Sent"
-            && folders[2].Type == "SENT";
+            && folders[2].Type == "SENT"
+            && folders[3].ProviderFolderId == "v-unread"
+            && folders[3].Virtual
+            && folders[3].UnreadMessages == 1
+            && folders[3].TotalMessages == 2;
         check(
             "models.folder-list.mapping",
             mapped,
             mapped
-                ? "nested folders flatten to three ProviderFolder records in parent before child order"
+                ? "nested folders flatten to four ProviderFolder records in parent before child order, and a virtual folder maps by its virtualFolderIdentifier with its quota"
                 : "folder list did not map to the expected ProviderFolder records");
     }
 

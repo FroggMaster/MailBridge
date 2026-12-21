@@ -133,13 +133,17 @@ public sealed class MailComFolderListResponse
 /// <summary>One folder entry, including its child folders.</summary>
 public sealed class MailComFolder
 {
-    /// <summary>Gets or sets the provider's folder identifier.</summary>
+    /// <summary>Gets or sets the provider's folder identifier. Virtual folders do not have one.</summary>
     [JsonPropertyName("folderIdentifier")]
     public string? FolderIdentifier { get; set; }
 
-    /// <summary>Gets or sets the provider's quota object, which this adapter does not interpret.</summary>
+    /// <summary>Gets or sets the identifier of a virtual folder such as unread or favorites.</summary>
+    [JsonPropertyName("virtualFolderIdentifier")]
+    public string? VirtualFolderIdentifier { get; set; }
+
+    /// <summary>Gets or sets the provider's quota object for the folder.</summary>
     [JsonPropertyName("quota")]
-    public JsonElement? Quota { get; set; }
+    public MailComFolderQuota? Quota { get; set; }
 
     /// <summary>Gets or sets the folder attributes.</summary>
     [JsonPropertyName("attribute")]
@@ -152,6 +156,22 @@ public sealed class MailComFolder
     /// <summary>Gets or sets the links object, which this adapter does not use.</summary>
     [JsonPropertyName("_links")]
     public JsonElement? Links { get; set; }
+}
+
+/// <summary>The quota block of one folder.</summary>
+public sealed class MailComFolderQuota
+{
+    /// <summary>Gets or sets the bytes the folder uses.</summary>
+    [JsonPropertyName("usedBytes")]
+    public long? UsedBytes { get; set; }
+
+    /// <summary>Gets or sets the number of messages in the folder.</summary>
+    [JsonPropertyName("totalMessages")]
+    public int? TotalMessages { get; set; }
+
+    /// <summary>Gets or sets the number of unread messages in the folder.</summary>
+    [JsonPropertyName("unreadMessages")]
+    public int? UnreadMessages { get; set; }
 }
 
 /// <summary>The attributes of one folder.</summary>

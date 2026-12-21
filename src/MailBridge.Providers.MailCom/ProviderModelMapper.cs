@@ -148,17 +148,28 @@ internal static class ProviderModelMapper
             throw new MailComProviderChangedException("A mail.com folder entry did not contain an attribute block.");
         }
 
-        if (string.IsNullOrWhiteSpace(folder.FolderIdentifier))
+        MailComFolderAttribute attribute = folder.Attribute;
+
+        // Virtual views such as unread and favorites carry a virtualFolderIdentifier instead of a
+        // folderIdentifier. They are kept so the folder list matches the provider's, and the sync engine
+        // skips them because they are views over other folders.
+        string? identifier = folder.FolderIdentifier;
+        if (string.IsNullOrWhiteSpace(identifier) && attribute.Virtual)
+        {
+            identifier = folder.VirtualFolderIdentifier;
+        }
+
+        if (string.IsNullOrWhiteSpace(identifier))
         {
             throw new MailComProviderChangedException("A mail.com folder entry did not contain folderIdentifier.");
         }
 
-        MailComFolderAttribute attribute = folder.Attribute;
         string name = attribute.FolderName ?? attribute.FolderFullname ?? string.Empty;
         string fullName = attribute.FolderFullname ?? name;
+        MailComFolderQuota? quota = folder.Quota;
 
         result.Add(new ProviderFolder(
-            folder.FolderIdentifier,
+            identifier,
             name,
             fullName,
             attribute.FolderType ?? string.Empty,
@@ -166,9 +177,9 @@ internal static class ProviderModelMapper
             attribute.SystemFolder,
             attribute.Pop3Include,
             attribute.Virtual,
-            null,
-            null,
-            null));
+            quota?.UsedBytes,
+            quota?.TotalMessages,
+            quota?.UnreadMessages));
 
         if (folder.Folders is not null)
         {
