@@ -140,7 +140,7 @@ internal static class Program
     {
         if (args.Length != 2)
         {
-            Console.Error.WriteLine("error: usage: code <address> <code>.");
+            Console.Error.WriteLine("error: usage: code <email> <2facode>.");
             return ExitUsage;
         }
 
@@ -254,7 +254,7 @@ internal static class Program
         writer.WriteLine("  mailbridge-cli password set <address>");
         writer.WriteLine("  mailbridge-cli sync [<address>] [--max <messages per folder>] [--days <initial window>]");
         writer.WriteLine("  mailbridge-cli login <address> [--headless]");
-        writer.WriteLine("  mailbridge-cli code <address> <code>");
+        writer.WriteLine("  mailbridge-cli code <email> <2facode>");
         writer.WriteLine();
         writer.WriteLine("Global option:");
         writer.WriteLine("  --data-dir <dir>   The data directory. Defaults to " + MailBridgePaths.DataDirectoryEnvironmentVariable + " or the platform location.");

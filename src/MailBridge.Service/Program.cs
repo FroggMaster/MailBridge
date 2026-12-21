@@ -96,7 +96,7 @@ public static class Program
             MailBridgeLog.Warn(
                 "Auth",
                 "A second factor code is required for a sign-in. Submit it with POST /api/v1/accounts/" + accountId.ToString("N", CultureInfo.InvariantCulture)
-                + "/code, or run mailbridge-cli code <address> <code>.");
+                + "/code, or run mailbridge-cli code <email> <2facode>.");
             try
             {
                 return await challenges.RequestCodeAsync(accountId, cancellationToken).ConfigureAwait(false);

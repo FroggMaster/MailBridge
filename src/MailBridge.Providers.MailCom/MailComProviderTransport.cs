@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -37,10 +38,11 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
     private const string SidebarUiApp = "mailcom.webmailer.mail-sidebar/5.3.9";
     private const string MailListUiApp = "mailcom.webmailer.mail-list/8.10.3";
     private const string MailDetailUiApp = "mailcom.maildetail";
-    private const string FoldersAccept = "application/vnd.ui.trinity.folders-v4+json";
-    private const string MailListAccept = "application/vnd.1and1.mms.unified-maillist-v1+json";
-    private const string MailListContentType = "application/vnd.1and1.mms.inboxadrequest-v1+json";
-    private const string MessageAccept = "application/vnd.ui.trinity.message+json";
+    private const string FoldersAccept = "application/vnd.ui.trinity.folders-v4+json; charset=utf-8";
+    private const string MailListAccept = "application/vnd.1and1.mms.unified-maillist-v1+json; charset=utf-8";
+    private const string MailListContentType = "application/vnd.1and1.mms.inboxadrequest-v1+json; charset=utf-8";
+    private const string MessageAccept = "application/vnd.ui.trinity.message+json; charset=utf-8; client-meta=mail-drop;";
+    private const string BodyAccept = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
     private const string ScopeMailboxRead = "mail_mailbox_r";
     private const string ScopeAttachmentRead = "mail_attachment_r";
     private const string ScopeMailCollectWrite = "mail_mailcollect_w";
@@ -70,6 +72,7 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
     private readonly RequestBudget _budget;
     private readonly ConcurrentDictionary<Guid, AccountState> _accounts = new();
     private readonly ConcurrentDictionary<Guid, string> _addresses = new();
+    private volatile string? _userAgent;
     private bool _disposed;
 
     /// <summary>Initializes a new mail.com web transport.</summary>
@@ -142,7 +145,22 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
         ListRequestTemplate template = await ResolveListTemplateAsync(accountId, providerFolderId, cancellationToken).ConfigureAwait(false);
         string token = await GetTokenAsync(accountId, ScopeMailboxRead, cancellationToken).ConfigureAwait(false);
         string bodyText = template.BuildBody(page);
-        using HttpRequestMessage request = template.CreateRequest(token, bodyText);
+        AccountState listState = GetAccountState(accountId);
+        string folderKey = providerFolderId;
+        if (listState.FolderCatalog.TryGetValue(providerFolderId, out ProviderFolder? catalogFolder))
+        {
+            if (string.Equals(catalogFolder.Type, "INBOX", StringComparison.OrdinalIgnoreCase))
+            {
+                folderKey = "INBOX";
+            }
+            else if (catalogFolder.Virtual && !string.IsNullOrWhiteSpace(catalogFolder.Type))
+            {
+                folderKey = catalogFolder.Type;
+            }
+        }
+
+        string requestUrl = template.BuildUrl(page, folderKey);
+        using HttpRequestMessage request = template.CreateRequest(token, bodyText, requestUrl);
         using HttpResponseMessage response = await SendWithBudgetAsync(
             accountId,
             request,
@@ -171,7 +189,7 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(providerMessageId);
         string token = await GetTokenAsync(accountId, ScopeMailboxRead, cancellationToken).ConfigureAwait(false);
-        string url = MailHeaderBaseUrl + Uri.EscapeDataString(providerMessageId);
+        string url = MailHeaderBaseUrl + Uri.EscapeDataString(providerMessageId) + "?absoluteURI=false&no_cache=" + NoCacheToken();
         using HttpRequestMessage request = CreateApiRequest(HttpMethod.Get, url, token, MessageAccept, MailDetailUiApp);
         using HttpResponseMessage response = await SendWithBudgetAsync(
             accountId,
@@ -202,12 +220,14 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(providerMessageId);
         string token = await GetTokenAsync(accountId, ScopeMailboxRead, cancellationToken).ConfigureAwait(false);
-        string url = MailBodyBaseUrl + Uri.EscapeDataString(providerMessageId) + "/Body/html";
+        string url = MailBodyBaseUrl + Uri.EscapeDataString(providerMessageId) + "/Body/html?target_origin="
+            + Uri.EscapeDataString(WebmailerOrigin) + "&no_cache=" + NoCacheToken();
         using HttpRequestMessage request = new(HttpMethod.Post, url);
-        request.Headers.TryAddWithoutValidation("Accept", "text/html");
+        request.Headers.TryAddWithoutValidation("Accept", BodyAccept);
         request.Headers.TryAddWithoutValidation("Origin", WebmailerOrigin);
         request.Headers.TryAddWithoutValidation("Referer", WebmailerReferer);
-        request.Headers.TryAddWithoutValidation("X-UI-App", MailDetailUiApp);
+        request.Headers.TryAddWithoutValidation("Cache-Control", "max-age=0");
+        request.Headers.TryAddWithoutValidation("X-Request-Id", Guid.NewGuid().ToString());
 
         // The body request is a form post whose only field is access_token, passed in the body rather than
         // in an Authorization header, as observed.
@@ -252,7 +272,7 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(providerAttachmentId);
 
         string messageToken = await GetTokenAsync(accountId, ScopeMailboxRead, cancellationToken).ConfigureAwait(false);
-        string headerUrl = MailHeaderBaseUrl + Uri.EscapeDataString(providerMessageId);
+        string headerUrl = MailHeaderBaseUrl + Uri.EscapeDataString(providerMessageId) + "?absoluteURI=false&no_cache=" + NoCacheToken();
         using HttpRequestMessage headerRequest = CreateApiRequest(HttpMethod.Get, headerUrl, messageToken, MessageAccept, MailDetailUiApp);
         using HttpResponseMessage headerResponse = await SendWithBudgetAsync(
             accountId,
@@ -617,7 +637,8 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
     private async Task<IReadOnlyList<ProviderFolder>> FetchFoldersAsync(Guid accountId, CancellationToken cancellationToken)
     {
         string token = await GetTokenAsync(accountId, ScopeMailboxRead, cancellationToken).ConfigureAwait(false);
-        using HttpRequestMessage request = CreateApiRequest(HttpMethod.Get, FoldersUrl, token, FoldersAccept, SidebarUiApp);
+        string foldersUrl = FoldersUrl + "?absoluteURI=false&no_cache=" + NoCacheToken();
+        using HttpRequestMessage request = CreateApiRequest(HttpMethod.Get, foldersUrl, token, FoldersAccept, SidebarUiApp);
         using HttpResponseMessage response = await SendWithBudgetAsync(
             accountId,
             request,
@@ -652,6 +673,7 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
         {
             if (existing.LoginState == LoginState.Authenticated)
             {
+                _userAgent = existing.UserAgent ?? _userAgent;
                 return existing;
             }
 
@@ -668,11 +690,13 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
 
         try
         {
-            return await _browserSessions.GetOrCreateSessionAsync(
+            BrowserSession session = await _browserSessions.GetOrCreateSessionAsync(
                 accountId,
                 address,
                 operatorInitiated: false,
                 cancellationToken).ConfigureAwait(false);
+            _userAgent = session.UserAgent ?? _userAgent;
+            return session;
         }
         catch (BrowserAuthenticationRequiredException ex)
         {
@@ -748,19 +772,49 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
 
         try
         {
+            string? userAgent = _userAgent;
+            if (!string.IsNullOrEmpty(userAgent) && !request.Headers.Contains("User-Agent"))
+            {
+                // The API calls go out as the same browser that obtained the token, so the request carries
+                // the user agent that browser reported.
+                request.Headers.TryAddWithoutValidation("User-Agent", userAgent);
+            }
+
             HttpResponseMessage response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
             int status = (int)response.StatusCode;
             if (status == 401 || status == 403)
             {
+                string detail = string.Empty;
+                string wwwAuthenticate = response.Headers.WwwAuthenticate.ToString();
+                try
+                {
+                    byte[] errorBody = await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+                    detail = Encoding.UTF8.GetString(errorBody, 0, Math.Min(errorBody.Length, 400)).Trim();
+                }
+                catch (Exception ex) when (ex is HttpRequestException or IOException or TaskCanceledException)
+                {
+                }
+
                 response.Dispose();
                 string failure = "HTTP " + status.ToString(CultureInfo.InvariantCulture) + " from " + operation;
                 _budget.RecordFailure(failure);
+                MailBridgeLog.Warn(
+                    "MailCom",
+                    "The mail.com API refused a request.",
+                    new Dictionary<string, object?>
+                    {
+                        ["operation"] = operation,
+                        ["status"] = status,
+                        ["body"] = detail,
+                        ["wwwAuthenticate"] = wwwAuthenticate,
+                    });
                 await _browserSessions.MarkSessionExpiredAsync(
                     accountId,
                     "The mail.com API returned " + failure + ".",
                     cancellationToken).ConfigureAwait(false);
                 throw new MailComAuthenticationRequiredException(
                     "The mail.com API refused " + operation + " with HTTP " + status.ToString(CultureInfo.InvariantCulture)
+                    + (detail.Length > 0 ? " (provider said: " + detail + ")" : string.Empty)
                     + ". The account needs the operator; no automatic re-login is attempted.");
             }
 
@@ -847,7 +901,20 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
         request.Headers.TryAddWithoutValidation("Origin", WebmailerOrigin);
         request.Headers.TryAddWithoutValidation("Referer", WebmailerReferer);
         request.Headers.TryAddWithoutValidation("X-UI-App", uiApp);
+        request.Headers.TryAddWithoutValidation("Cache-Control", "max-age=0");
+        request.Headers.TryAddWithoutValidation("X-Request-Id", Guid.NewGuid().ToString());
         return request;
+    }
+
+    /// <summary>
+    /// Builds the cache buster the webmail application appends as <c>no_cache</c> to its API calls. A fresh
+    /// value is generated for every request.
+    /// </summary>
+    private static string NoCacheToken()
+    {
+        Span<byte> bytes = stackalloc byte[16];
+        RandomNumberGenerator.Fill(bytes);
+        return "a-" + Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
     }
 
     private static void AddJsonBody(HttpRequestMessage request, string json, string contentType)
@@ -1467,9 +1534,25 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
             return BodyTemplate;
         }
 
-        public HttpRequestMessage CreateRequest(string token, string body)
+        public string BuildUrl(int page, string folderKey)
         {
-            HttpRequestMessage request = new(new HttpMethod(string.IsNullOrWhiteSpace(Method) ? "POST" : Method), string.IsNullOrWhiteSpace(RequestUrl) ? MailListUrl : RequestUrl);
+            // The observed URL carries the folder, the paging window, the ordering and a cache buster. The
+            // page, the folder and the cache buster are rebuilt for every request so that paging past the
+            // first page actually advances and a replay never looks like a cached duplicate.
+            string baseUrl = string.IsNullOrWhiteSpace(RequestUrl) ? MailListUrl : RequestUrl;
+            int queryStart = baseUrl.IndexOf('?', StringComparison.Ordinal);
+            string path = queryStart >= 0 ? baseUrl[..queryStart] : baseUrl;
+            return path
+                + "?folderTypeOrId=" + Uri.EscapeDataString(folderKey)
+                + "&offset=" + (page * PageSize).ToString(CultureInfo.InvariantCulture)
+                + "&amount=" + PageSize.ToString(CultureInfo.InvariantCulture)
+                + "&orderBy=" + Uri.EscapeDataString("INTERNALDATE DESC")
+                + "&no_cache=" + NoCacheToken();
+        }
+
+        public HttpRequestMessage CreateRequest(string token, string body, string? requestUrl = null)
+        {
+            HttpRequestMessage request = new(new HttpMethod(string.IsNullOrWhiteSpace(Method) ? "POST" : Method), string.IsNullOrWhiteSpace(requestUrl) ? MailListUrl : requestUrl);
             bool hasAccept = false;
             bool hasUiApp = false;
             bool hasOrigin = false;

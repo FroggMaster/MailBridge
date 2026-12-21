@@ -56,6 +56,7 @@ public sealed class BrowserSession : IAsyncDisposable
     private int _closeStarted;
     private int _closedCallbackInvoked;
     private volatile bool _isClosed;
+    private string? _userAgent;
 
     /// <summary>Initializes a new browser session for an account.</summary>
     /// <param name="accountId">The account identifier, which names the profile directory.</param>
@@ -101,6 +102,9 @@ public sealed class BrowserSession : IAsyncDisposable
 
     /// <summary>Gets the account identifier.</summary>
     public Guid AccountId => _accountId;
+
+    /// <summary>Gets the user agent the browser reported once the session started, when known.</summary>
+    public string? UserAgent => _userAgent;
 
     /// <summary>Gets the login page the session opens.</summary>
     public string LoginUrl => _loginUrl;
@@ -200,6 +204,16 @@ public sealed class BrowserSession : IAsyncDisposable
                 ? _context.Pages[0]
                 : await _context.NewPageAsync().WaitAsync(cancellationToken).ConfigureAwait(false);
             _page = page;
+            try
+            {
+                _userAgent = await page.EvaluateAsync<string>("() => navigator.userAgent").ConfigureAwait(false);
+            }
+            catch (PlaywrightException)
+            {
+            }
+            catch (TimeoutException)
+            {
+            }
 
             MailBridgeLog.Info(
                 NavigationUserAgentLogCategory,
