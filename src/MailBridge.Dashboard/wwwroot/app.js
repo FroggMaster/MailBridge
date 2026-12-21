@@ -1834,11 +1834,6 @@
     }
 
     function renderEnvironment() {
-        const dataDirectory = state.status && typeof state.status.dataDirectory === 'string'
-            ? state.status.dataDirectory
-            : '';
-        refs.environmentDataDirectory.textContent = dataDirectory || 'the platform default';
-
         const environment = state.environment;
         if (!environment) {
             refs.environmentCount.textContent = '0 variables';
@@ -2844,7 +2839,7 @@
             'restore-secrets-note', 'restore-error', 'restore-confirm',
             'environment-dialog', 'environment-account', 'environment-error',
             'environment-count', 'environment-list', 'environment-form', 'environment-name',
-            'environment-value', 'environment-save', 'environment-data-directory',,
+            'environment-value', 'environment-save',,
             'dashboard-tablist', 'tab-overview', 'panel-overview', 'tab-accounts',
             'panel-accounts', 'accounts-tab-count', 'tab-mail', 'panel-mail',
             'mail-tab-count', 'tab-backups', 'panel-backups', 'backups-tab-count',
@@ -2968,7 +2963,6 @@
             environmentName: 'environment-name',
             environmentValue: 'environment-value',
             environmentSave: 'environment-save',
-            environmentDataDirectory: 'environment-data-directory',
             tabBar: 'dashboard-tablist',
             tabOverview: 'tab-overview',
             panelOverview: 'panel-overview',

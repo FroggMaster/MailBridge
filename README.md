@@ -240,10 +240,8 @@ process environment variable of the same name, which remains the fallback.
 
 The dashboard's **Environment Variables** button on an account card does the same
 over `/api/v1/accounts/{id}/environment`, and its **Which variables can I set?**
-help section lists the variables with what they do: the per-account one set in
-the dialog, and the process-level `MAILBRIDGE_DATA_DIR`,
-`MAILBRIDGE_LOCAL_PASSWORD` and `MAILBRIDGE_ENV_VALUE` that belong to the
-service or CLI process. The **local protocol password**, the
+help section lists the variable you can set there and what it does. The
+**local protocol password**, the
 password a mail client such as Thunderbird uses for the local IMAP and SMTP
 servers, is separate from these variables and is set with **Set password** on
 the account card (`POST /api/v1/accounts/{id}/password`, the same call as
