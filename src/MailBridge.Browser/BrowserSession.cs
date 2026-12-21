@@ -911,8 +911,28 @@ public sealed class BrowserSession : IAsyncDisposable
 
             string url = SafeUrl(page);
             bool passwordVisible = await IsPasswordVisibleAsync(page, cancellationToken).ConfigureAwait(false);
+            bool challenge = await IsChallengeVisibleAsync(page, cancellationToken).ConfigureAwait(false);
 
-            if (!passwordVisible)
+            if (challenge)
+            {
+                if (!challengeLogged)
+                {
+                    challengeLogged = true;
+                    MailBridgeLog.Warn(
+                        NavigationUserAgentLogCategory,
+                        "An authentication challenge or second factor is visible. It must be completed by the operator; the bridge never solves or bypasses a challenge.");
+                }
+
+                if (!_options.Headed)
+                {
+                    const string Reason = "An authentication challenge or second factor requires the operator; the headless browser cannot complete it.";
+                    _stateMachine.MarkNeedsOperator(Reason);
+                    throw new BrowserAuthenticationRequiredException(LoginState.NeedsOperator, Reason);
+                }
+            }
+
+            // A challenge page is never a completed login, even if the provider set a cookie on the way.
+            if (!passwordVisible && !challenge)
             {
                 (bool loggedIn, string reason) = await DetectLoggedInAsync(page, url, initialUri, baselineCookieKeys, cancellationToken).ConfigureAwait(false);
                 if (loggedIn)
@@ -945,25 +965,6 @@ public sealed class BrowserSession : IAsyncDisposable
                 }
             }
 
-            bool challenge = await IsChallengeVisibleAsync(page, cancellationToken).ConfigureAwait(false);
-            if (challenge)
-            {
-                if (!challengeLogged)
-                {
-                    challengeLogged = true;
-                    MailBridgeLog.Warn(
-                        NavigationUserAgentLogCategory,
-                        "An authentication challenge or second factor is visible. It must be completed by the operator; the bridge never solves or bypasses a challenge.");
-                }
-
-                if (!_options.Headed)
-                {
-                    const string Reason = "An authentication challenge or second factor requires the operator; the headless browser cannot complete it.";
-                    _stateMachine.MarkNeedsOperator(Reason);
-                    throw new BrowserAuthenticationRequiredException(LoginState.NeedsOperator, Reason);
-                }
-            }
-
             if (DateTimeOffset.UtcNow >= nextProgressLog)
             {
                 nextProgressLog = DateTimeOffset.UtcNow.AddSeconds(10);
@@ -991,6 +992,13 @@ public sealed class BrowserSession : IAsyncDisposable
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out Uri? uri))
+        {
+            return (false, string.Empty);
+        }
+
+        // The interception host renders the two-factor page; being there is never a completed login.
+        if (uri.Host.Contains("interception", StringComparison.OrdinalIgnoreCase)
+            || url.Contains("logininterception", StringComparison.OrdinalIgnoreCase))
         {
             return (false, string.Empty);
         }
@@ -1043,7 +1051,8 @@ public sealed class BrowserSession : IAsyncDisposable
             || host.StartsWith("signup.", StringComparison.OrdinalIgnoreCase)
             || host.StartsWith("password.", StringComparison.OrdinalIgnoreCase)
             || host.StartsWith("support.", StringComparison.OrdinalIgnoreCase)
-            || host.StartsWith("account.", StringComparison.OrdinalIgnoreCase);
+            || host.StartsWith("account.", StringComparison.OrdinalIgnoreCase)
+            || host.Contains("interception", StringComparison.OrdinalIgnoreCase);
     }
 
     private static async Task<bool> IsPasswordVisibleAsync(IPage page, CancellationToken cancellationToken)
@@ -1496,18 +1505,54 @@ public sealed class BrowserSession : IAsyncDisposable
             return style.visibility !== 'hidden' && style.display !== 'none' && style.opacity !== '0';
           };
           const url = (window.location.href || '').toLowerCase();
-          if (/(challenge|mfa|captcha|two-factor|2fa|verify|otp|totp|security-check)/.test(url)) { return true; }
+          if (/(challenge|mfa|captcha|two-factor|2fa|verify|otp|totp|security-check|interception)/.test(url)) { return true; }
+          const textPatterns = [
+            'two-factor authentication',
+            'two factor authentication',
+            'authentication app',
+            '6-digit',
+            'six-digit',
+            'verification code',
+            'enter the code'
+          ];
+          const seen = new Set();
+          const visitText = (root) => {
+            if (!root) { return false; }
+            const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+            let node;
+            while ((node = walker.nextNode())) {
+              const value = (node.nodeValue || '').toLowerCase();
+              if (!value.trim()) { continue; }
+              const parent = node.parentElement;
+              if (parent && !isVisible(parent)) { continue; }
+              for (const pattern of textPatterns) {
+                if (value.includes(pattern)) { return true; }
+              }
+            }
+            const elements = root.querySelectorAll ? root.querySelectorAll('*') : [];
+            for (const element of elements) {
+              if (element.shadowRoot && !seen.has(element.shadowRoot)) {
+                seen.add(element.shadowRoot);
+                if (visitText(element.shadowRoot)) { return true; }
+              }
+            }
+            return false;
+          };
+          if (visitText(document)) { return true; }
           for (const input of document.querySelectorAll('input')) {
             if (!isVisible(input) || input.disabled) { continue; }
             const type = (input.getAttribute('type') || 'text').toLowerCase();
             if (type === 'password' || type === 'hidden') { continue; }
             const hint = ((input.getAttribute('name') || '') + ' ' + (input.getAttribute('id') || '') + ' ' + (input.getAttribute('placeholder') || '') + ' ' + (input.getAttribute('autocomplete') || '') + ' ' + (input.getAttribute('aria-label') || '')).toLowerCase();
-            if (/(^|[^a-z])(code|otp|token|pin|mfa)([^a-z]|$)/.test(hint)) { return true; }
+            if (/(^|[^a-z])(code|otp|token|pin|mfa|digit|digits|number|verification)([^a-z]|$)/.test(hint)) { return true; }
+            const inputMode = (input.getAttribute('inputmode') || '').toLowerCase();
+            const maxLength = parseInt(input.getAttribute('maxlength') || '0', 10);
+            if ((inputMode === 'numeric' || type === 'number' || type === 'tel') && maxLength > 0 && maxLength <= 8) { return true; }
           }
           for (const frame of document.querySelectorAll('iframe')) {
             if (!isVisible(frame)) { continue; }
             const source = ((frame.getAttribute('src') || '') + ' ' + (frame.getAttribute('title') || '')).toLowerCase();
-            if (/(captcha|recaptcha|hcaptcha|turnstile|challenge)/.test(source)) { return true; }
+            if (/(captcha|recaptcha|hcaptcha|turnstile|challenge|interception)/.test(source)) { return true; }
           }
           return false;
         }
