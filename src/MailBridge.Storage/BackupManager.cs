@@ -63,6 +63,27 @@ public sealed record BackupSummary(string ArchivePath, long ArchiveBytes, Backup
 /// </param>
 public sealed record RestoreSummary(string ArchivePath, BackupManifest Manifest, string? PreRestoreDirectory);
 
+/// <summary>Progress of a backup, verify or restore operation.</summary>
+/// <param name="Stage">The human readable stage name.</param>
+/// <param name="FilesDone">How many files have been processed so far.</param>
+/// <param name="FilesTotal">How many files the operation will process.</param>
+/// <param name="BytesDone">How many bytes have been processed so far.</param>
+/// <param name="BytesTotal">How many bytes the operation will process.</param>
+public sealed record BackupProgress(string Stage, int FilesDone, int FilesTotal, long BytesDone, long BytesTotal);
+
+/// <summary>What can be read from a backup archive without extracting it.</summary>
+/// <param name="ArchivePath">The absolute path of the archive.</param>
+/// <param name="SizeBytes">The size of the archive file in bytes.</param>
+/// <param name="LastWriteUtc">When the archive file was last written.</param>
+/// <param name="Manifest">The validated manifest, or null when the archive could not be read.</param>
+/// <param name="Error">Why the archive could not be read, or null when it could be read.</param>
+public sealed record BackupArchiveInfo(
+    string ArchivePath,
+    long SizeBytes,
+    DateTimeOffset LastWriteUtc,
+    BackupManifest? Manifest,
+    string? Error);
+
 /// <summary>
 /// Creates, verifies and restores portable backup archives of a MailBridge data directory.
 /// </summary>
@@ -130,12 +151,14 @@ public sealed class BackupManager
     /// <param name="overwrite">Whether an existing archive at the path may be replaced.</param>
     /// <param name="applicationVersion">The MailBridge version recorded in the manifest.</param>
     /// <param name="cancellationToken">Cancels the operation.</param>
+    /// <param name="progress">Optional progress sink for the snapshot and archive stages.</param>
     /// <returns>The written archive and its manifest.</returns>
     public async Task<BackupSummary> CreateAsync(
         string archivePath,
         bool overwrite,
         string applicationVersion,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IProgress<BackupProgress>? progress = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(archivePath);
         ArgumentException.ThrowIfNullOrWhiteSpace(applicationVersion);
@@ -167,14 +190,30 @@ public sealed class BackupManager
         Directory.CreateDirectory(stagingDirectory);
         try
         {
+            progress?.Report(new BackupProgress("Snapshotting database", 0, 1, 0, 0));
             string snapshotPath = Path.Combine(stagingDirectory, DatabaseEntryName);
             await SnapshotDatabaseAsync(_databasePath, snapshotPath, cancellationToken).ConfigureAwait(false);
             (BackupCounts databaseCounts, IReadOnlyList<string> migrations) = await ReadDatabaseInfoAsync(snapshotPath, cancellationToken).ConfigureAwait(false);
 
             List<(string EntryName, string SourcePath)> payloadFiles = CollectFiles(_messagesDirectory, MessagesDirectoryName);
             List<(string EntryName, string SourcePath)> certificateFiles = CollectFiles(_certificatesDirectory, CertificatesDirectoryName);
+            int totalFiles = 1 + payloadFiles.Count + certificateFiles.Count;
+            long totalBytes = GetFileLengthSafe(snapshotPath);
+            foreach ((string _, string sourcePath) in payloadFiles)
+            {
+                totalBytes += GetFileLengthSafe(sourcePath);
+            }
+
+            foreach ((string _, string sourcePath) in certificateFiles)
+            {
+                totalBytes += GetFileLengthSafe(sourcePath);
+            }
+
             List<BackupEntry> entries = [];
             BackupManifest manifest;
+            int filesDone = 0;
+            long bytesDone = 0;
+            progress?.Report(new BackupProgress("Archiving files", 0, totalFiles, 0, totalBytes));
 
             await using (FileStream archiveStream = new(
                 temporaryArchive,
@@ -187,6 +226,9 @@ public sealed class BackupManager
             {
                 BackupEntry databaseEntry = await AddFileEntryAsync(archive, DatabaseEntryName, snapshotPath, cancellationToken).ConfigureAwait(false);
                 entries.Add(databaseEntry);
+                filesDone++;
+                bytesDone += databaseEntry.SizeBytes;
+                progress?.Report(new BackupProgress("Archiving files", filesDone, totalFiles, bytesDone, totalBytes));
 
                 long blobBytes = 0;
                 foreach ((string entryName, string sourcePath) in payloadFiles)
@@ -195,11 +237,18 @@ public sealed class BackupManager
                     entries.Add(entry);
                     blobBytes += entry.SizeBytes;
                     WarnIfPayloadHashDiffers(entry, sourcePath);
+                    filesDone++;
+                    bytesDone += entry.SizeBytes;
+                    progress?.Report(new BackupProgress("Archiving files", filesDone, totalFiles, bytesDone, totalBytes));
                 }
 
                 foreach ((string entryName, string sourcePath) in certificateFiles)
                 {
-                    entries.Add(await AddFileEntryAsync(archive, entryName, sourcePath, cancellationToken).ConfigureAwait(false));
+                    BackupEntry entry = await AddFileEntryAsync(archive, entryName, sourcePath, cancellationToken).ConfigureAwait(false);
+                    entries.Add(entry);
+                    filesDone++;
+                    bytesDone += entry.SizeBytes;
+                    progress?.Report(new BackupProgress("Archiving files", filesDone, totalFiles, bytesDone, totalBytes));
                 }
 
                 BackupCounts counts = databaseCounts with
@@ -216,6 +265,7 @@ public sealed class BackupManager
                     migrations,
                     counts,
                     entries);
+                progress?.Report(new BackupProgress("Finalizing archive", filesDone, totalFiles, bytesDone, totalBytes));
                 byte[] manifestBytes = JsonSerializer.SerializeToUtf8Bytes(manifest, _manifestJson);
                 ZipArchiveEntry manifestEntry = archive.CreateEntry(ManifestEntryName, CompressionLevel.Optimal);
                 await using Stream manifestStream = manifestEntry.Open();
@@ -244,6 +294,61 @@ public sealed class BackupManager
         finally
         {
             TryDeleteDirectory(stagingDirectory);
+        }
+    }
+
+    /// <summary>
+    /// Reads the manifest of an archive without extracting or fully validating it, for listing available
+    /// backups quickly. Read errors are reported in the result instead of being thrown.
+    /// </summary>
+    /// <param name="archivePath">The archive to inspect.</param>
+    /// <param name="cancellationToken">Cancels the operation.</param>
+    /// <returns>The archive details, or an error describing why the manifest could not be read.</returns>
+    public async Task<BackupArchiveInfo> InspectArchiveAsync(string archivePath, CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(archivePath);
+        string source = Path.GetFullPath(archivePath);
+        long sizeBytes = 0;
+        DateTimeOffset lastWriteUtc = default;
+        try
+        {
+            FileInfo info = new(source);
+            if (info.Exists)
+            {
+                sizeBytes = info.Length;
+                lastWriteUtc = info.LastWriteTimeUtc;
+            }
+            else
+            {
+                return new BackupArchiveInfo(source, 0, default, null, "The archive file does not exist.");
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return new BackupArchiveInfo(source, 0, default, null, ex.Message);
+        }
+
+        try
+        {
+            using FileStream archiveStream = new(source, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using ZipArchive archive = new(archiveStream, ZipArchiveMode.Read);
+            ZipArchiveEntry? manifestEntry = archive.GetEntry(ManifestEntryName);
+            if (manifestEntry is null)
+            {
+                return new BackupArchiveInfo(source, sizeBytes, lastWriteUtc, null, "The archive does not contain manifest.json.");
+            }
+
+            BackupManifest manifest = await ReadManifestAsync(manifestEntry, cancellationToken).ConfigureAwait(false);
+            ValidateManifest(manifest);
+            return new BackupArchiveInfo(source, sizeBytes, lastWriteUtc, manifest, null);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is MailStoreException or InvalidDataException or IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return new BackupArchiveInfo(source, sizeBytes, lastWriteUtc, null, ex.Message);
         }
     }
 
@@ -288,8 +393,13 @@ public sealed class BackupManager
     /// <param name="archivePath">The archive to restore.</param>
     /// <param name="force">Whether existing data in the target data directory may be replaced.</param>
     /// <param name="cancellationToken">Cancels the operation.</param>
+    /// <param name="progress">Optional progress sink for the validation and restore stages.</param>
     /// <returns>The restored archive and the location of the replaced data, if there was any.</returns>
-    public async Task<RestoreSummary> RestoreAsync(string archivePath, bool force, CancellationToken cancellationToken)
+    public async Task<RestoreSummary> RestoreAsync(
+        string archivePath,
+        bool force,
+        CancellationToken cancellationToken,
+        IProgress<BackupProgress>? progress = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(archivePath);
         string source = Path.GetFullPath(archivePath);
@@ -314,7 +424,8 @@ public sealed class BackupManager
         string? preRestoreDirectory = null;
         try
         {
-            BackupManifest manifest = await ExtractAndValidateAsync(source, stagingDirectory, cancellationToken).ConfigureAwait(false);
+            progress?.Report(new BackupProgress("Validating backup archive", 0, 0, 0, 0));
+            BackupManifest manifest = await ExtractAndValidateAsync(source, stagingDirectory, cancellationToken, progress).ConfigureAwait(false);
             bool hasExistingData = await HasExistingDataAsync(cancellationToken).ConfigureAwait(false);
             if (hasExistingData && !force)
             {
@@ -329,6 +440,11 @@ public sealed class BackupManager
                 preRestoreDirectory = CreatePreRestoreDirectory();
             }
 
+            // Idle pooled connections in this process keep the database and WAL files open on Windows,
+            // which makes moving them into the pre-restore directory fail with a sharing violation.
+            SqliteConnection.ClearAllPools();
+
+            progress?.Report(new BackupProgress("Replacing local data", manifest.Entries.Count, manifest.Entries.Count, manifest.Counts.BlobBytes, manifest.Counts.BlobBytes));
             ApplyRestore(stagingDirectory, preRestoreDirectory);
             MailBridgeLog.Info(
                 "Backup",
@@ -740,7 +856,8 @@ public sealed class BackupManager
     private static async Task<BackupManifest> ExtractAndValidateAsync(
         string archivePath,
         string stagingDirectory,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IProgress<BackupProgress>? progress = null)
     {
         try
         {
@@ -777,6 +894,16 @@ public sealed class BackupManager
             }
 
             HashSet<string> declaredPaths = new(StringComparer.Ordinal);
+            int totalFiles = manifest.Entries.Count;
+            long totalBytes = 0;
+            foreach (BackupEntry declared in manifest.Entries)
+            {
+                totalBytes += declared.SizeBytes;
+            }
+
+            int filesDone = 0;
+            long bytesDone = 0;
+            progress?.Report(new BackupProgress("Validating backup archive", 0, totalFiles, 0, totalBytes));
             foreach (BackupEntry declared in manifest.Entries)
             {
                 if (!declaredPaths.Add(declared.Path))
@@ -841,6 +968,10 @@ public sealed class BackupManager
                     throw new MailStoreException(
                         "Backup entry '" + declared.Path + "' does not match its SHA-256 checksum.");
                 }
+
+                filesDone++;
+                bytesDone += declared.SizeBytes;
+                progress?.Report(new BackupProgress("Validating backup archive", filesDone, totalFiles, bytesDone, totalBytes));
             }
 
             string databasePath = Path.Combine(stagingDirectory, DatabaseEntryName);
@@ -1173,7 +1304,7 @@ public sealed class BackupManager
         }
     }
 
-    private static void TryDeleteDirectory(string path)
+    internal static void TryDeleteDirectory(string path)
     {
         try
         {
@@ -1189,6 +1320,22 @@ public sealed class BackupManager
         catch (UnauthorizedAccessException)
         {
             // The staging directory is best effort cleanup; the original failure is more important.
+        }
+    }
+
+    private static long GetFileLengthSafe(string path)
+    {
+        try
+        {
+            return new FileInfo(path).Length;
+        }
+        catch (IOException)
+        {
+            return 0;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return 0;
         }
     }
 }

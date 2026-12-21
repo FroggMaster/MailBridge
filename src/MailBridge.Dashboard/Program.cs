@@ -88,6 +88,16 @@ public static class Program
                     : IPAddress.Parse(options.Dashboard.BindAddress);
                 kestrel.Listen(address, options.Dashboard.Port);
             }
+
+            // Backup archives can be several gigabytes, so an uploaded restore must not hit the
+            // 30 MB default request body limit.
+            kestrel.Limits.MaxRequestBodySize = 16L * 1024 * 1024 * 1024;
+        });
+
+        builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(form =>
+        {
+            form.MultipartBodyLengthLimit = 16L * 1024 * 1024 * 1024;
+            form.ValueLengthLimit = 1024 * 1024;
         });
 
         builder.Services.AddSingleton(services);
@@ -109,7 +119,7 @@ public static class Program
 
         app.UseDefaultFiles();
         app.UseStaticFiles();
-        DashboardApi.Map(app, services, store, supervisor, startedUtc, paths.LogsDirectory, paths.DataDirectory);
+        DashboardApi.Map(app, services, store, supervisor, startedUtc, paths);
 
         app.Lifetime.ApplicationStopping.Register(() =>
         {

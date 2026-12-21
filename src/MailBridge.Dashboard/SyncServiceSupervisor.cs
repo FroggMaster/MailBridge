@@ -184,6 +184,7 @@ public sealed class SyncServiceSupervisor
             await Task.Delay(500, cancellationToken).ConfigureAwait(false);
             if (await GetStatusAsync(cancellationToken).ConfigureAwait(false) is null)
             {
+                await WaitForChildExitAsync(cancellationToken).ConfigureAwait(false);
                 CleanupChild();
                 return new OperationResult(true, "The sync service stopped.");
             }
@@ -222,6 +223,50 @@ public sealed class SyncServiceSupervisor
 
         await Task.Delay(500, cancellationToken).ConfigureAwait(false);
         return await StartAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task WaitForChildExitAsync(CancellationToken cancellationToken)
+    {
+        Process? child;
+        lock (_gate)
+        {
+            child = _child;
+        }
+
+        if (child is null)
+        {
+            return;
+        }
+
+        try
+        {
+            if (child.HasExited)
+            {
+                return;
+            }
+
+            using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(5));
+            await child.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                if (!child.HasExited)
+                {
+                    child.Kill(entireProcessTree: true);
+                    await child.WaitForExitAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException or TimeoutException)
+            {
+            }
+        }
+        catch (InvalidOperationException)
+        {
+            // The process object is no longer associated with a running process.
+        }
     }
 
     private void CleanupChild()

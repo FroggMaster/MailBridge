@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json;
 using MailBridge.Application;
 using MailBridge.Core.Abstractions;
+using MailBridge.Core.Configuration;
 using MailBridge.Core.Domain;
 using MailBridge.Core.Logging;
 using MailBridge.Storage;
@@ -23,17 +24,38 @@ public static class DashboardApi
     /// <param name="store">The concrete store, for the summary queries.</param>
     /// <param name="supervisor">The sync service supervisor.</param>
     /// <param name="startedUtc">When the dashboard started.</param>
-    /// <param name="logDirectory">The directory the shared log file lives in.</param>
-    /// <param name="dataDirectory">The data directory the dashboard is using.</param>
+    /// <param name="paths">The resolved data directory layout.</param>
     public static void Map(
         WebApplication app,
         ApplicationServices services,
         SqliteMailStore store,
         SyncServiceSupervisor supervisor,
         DateTimeOffset startedUtc,
-        string logDirectory,
-        string dataDirectory)
+        MailBridgePaths paths)
     {
+        ArgumentNullException.ThrowIfNull(paths);
+        string logDirectory = paths.LogsDirectory;
+        string dataDirectory = paths.DataDirectory;
+        BackupOperationManager backups = new(paths, store, supervisor, app.Lifetime.ApplicationStopping);
+
+        // A restore replaces the database files underneath the dashboard. Reject other API calls while
+        // it runs so polling pages cannot open a connection mid-restore or compete with the restart.
+        app.Use(async (context, next) =>
+        {
+            if (backups.IsRestoreInProgress
+                && context.Request.Path.StartsWithSegments("/api")
+                && !context.Request.Path.StartsWithSegments("/api/v1/backups")
+                && !context.Request.Path.StartsWithSegments("/api/v1/logs"))
+            {
+                await Results.Json(
+                    new OperationResult(false, "A restore operation is running. Wait for it to finish before using the dashboard."),
+                    statusCode: StatusCodes.Status503ServiceUnavailable).ExecuteAsync(context).ConfigureAwait(false);
+                return;
+            }
+
+            await next(context).ConfigureAwait(false);
+        });
+
         app.MapGet("/api/v1/status", async (CancellationToken ct) =>
         {
             SyncServiceStatus? service = await supervisor.GetStatusAsync(ct).ConfigureAwait(false);
@@ -98,6 +120,7 @@ public static class DashboardApi
                     inboxTotal,
                     providerTotal = accountProviderTotal,
                     remainingToSync = accountProviderTotal is { } accountTotal ? Math.Max(0, accountTotal - messages) : (int?)null,
+                    environmentVariables = await services.Store.ListAccountEnvironmentAsync(account.Id, ct).ConfigureAwait(false),
                 });
             }
 
@@ -237,6 +260,78 @@ public static class DashboardApi
             return Results.Json(result, statusCode: result.Succeeded ? 200 : 409);
         });
 
+        app.MapGet("/api/v1/accounts/{id:guid}/environment", async (Guid id, CancellationToken ct) =>
+        {
+            Account? account = await services.Store.GetAccountAsync(id, ct).ConfigureAwait(false);
+            if (account is null)
+            {
+                return Results.Json(new OperationResult(false, "the account was not found."), statusCode: 404);
+            }
+
+            IReadOnlyList<AccountEnvironmentEntry> entries = await services.Store
+                .ListAccountEnvironmentAsync(id, ct)
+                .ConfigureAwait(false);
+            return Results.Json(entries);
+        });
+
+        app.MapPut("/api/v1/accounts/{id:guid}/environment/{name}", async (Guid id, string name, SetEnvironmentVariableRequest? request, CancellationToken ct) =>
+        {
+            Account? account = await services.Store.GetAccountAsync(id, ct).ConfigureAwait(false);
+            if (account is null)
+            {
+                return Results.Json(new OperationResult(false, "the account was not found."), statusCode: 404);
+            }
+
+            if (!SqliteMailStore.IsValidAccountEnvironmentName(name))
+            {
+                return Results.Json(
+                    new OperationResult(false, "Use letters, digits and underscores for the variable name, starting with a letter or underscore."),
+                    statusCode: 400);
+            }
+
+            if (request is null || string.IsNullOrEmpty(request.Value))
+            {
+                return Results.Json(new OperationResult(false, "a value is required."), statusCode: 400);
+            }
+
+            string normalizedName = name.Trim().ToUpperInvariant();
+            try
+            {
+                await services.Store.SetAccountEnvironmentAsync(id, normalizedName, request.Value, ct).ConfigureAwait(false);
+            }
+            catch (MailStoreException ex)
+            {
+                return Results.Json(new OperationResult(false, ex.Message), statusCode: 400);
+            }
+
+            return Results.Json(
+                new OperationResult(true, "The environment variable " + normalizedName + " was saved for " + account.Address + "."));
+        });
+
+        app.MapDelete("/api/v1/accounts/{id:guid}/environment/{name}", async (Guid id, string name, CancellationToken ct) =>
+        {
+            Account? account = await services.Store.GetAccountAsync(id, ct).ConfigureAwait(false);
+            if (account is null)
+            {
+                return Results.Json(new OperationResult(false, "the account was not found."), statusCode: 404);
+            }
+
+            if (!SqliteMailStore.IsValidAccountEnvironmentName(name))
+            {
+                return Results.Json(
+                    new OperationResult(false, "Use letters, digits and underscores for the variable name, starting with a letter or underscore."),
+                    statusCode: 400);
+            }
+
+            string normalizedName = name.Trim().ToUpperInvariant();
+            bool removed = await services.Store.RemoveAccountEnvironmentAsync(id, normalizedName, ct).ConfigureAwait(false);
+            return removed
+                ? Results.Json(new OperationResult(true, "The environment variable " + normalizedName + " was removed from " + account.Address + "."))
+                : Results.Json(
+                    new OperationResult(false, "The environment variable " + normalizedName + " is not set for " + account.Address + "."),
+                    statusCode: 404);
+        });
+
         app.MapGet("/api/v1/accounts/{id:guid}/folders", async (Guid id, CancellationToken ct) =>
         {
             IReadOnlyList<Folder> folders = await services.Store.ListFoldersAsync(id, ct).ConfigureAwait(false);
@@ -286,6 +381,166 @@ public static class DashboardApi
             catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
             {
                 return Results.Json(new OperationResult(false, "The log directory could not be opened: " + ex.Message), statusCode: 500);
+            }
+        });
+
+        app.MapGet("/api/v1/backups", async (CancellationToken ct) =>
+        {
+            try
+            {
+                IReadOnlyList<BackupListItemView> items = await backups.ListBackupsAsync(ct).ConfigureAwait(false);
+                return Results.Json(new
+                {
+                    directory = backups.BackupsDirectory,
+                    items,
+                    operation = backups.GetOperation(),
+                });
+            }
+            catch (MailStoreException ex)
+            {
+                return Results.Json(new { error = ex.Message }, statusCode: 500);
+            }
+        });
+
+        app.MapGet("/api/v1/backups/status", () =>
+        {
+            return Results.Json(new { operation = backups.GetOperation() });
+        });
+
+        app.MapPost("/api/v1/backups", () =>
+        {
+            BackupStartResult result = backups.StartBackup();
+            return Results.Json(result, statusCode: result.Started ? 200 : 409);
+        });
+
+        app.MapPost("/api/v1/backups/{name}/restore", (string name, RestoreConfirmation? request, CancellationToken ct) =>
+        {
+            if (request is null || !request.Confirm)
+            {
+                return Results.Json(
+                    new BackupStartResult(false, "Confirm the restore before replacing local data.", backups.GetOperation()),
+                    statusCode: 400);
+            }
+
+            if (!backups.TryResolveBackupName(name, out string archivePath))
+            {
+                return Results.Json(
+                    new BackupStartResult(false, "The backup name is not valid.", backups.GetOperation()),
+                    statusCode: 400);
+            }
+
+            if (!File.Exists(archivePath))
+            {
+                return Results.Json(
+                    new BackupStartResult(false, "The backup archive was not found.", backups.GetOperation()),
+                    statusCode: 404);
+            }
+
+            BackupStartResult result = backups.StartRestoreFromArchive(archivePath, Path.GetFileName(archivePath));
+            return Results.Json(result, statusCode: result.Started ? 200 : 409);
+        });
+
+        app.MapPost("/api/v1/backups/restore-upload", async (HttpContext context, CancellationToken ct) =>
+        {
+            BackupStartResult reservation = backups.BeginUpload();
+            if (!reservation.Started || reservation.Operation is null)
+            {
+                return Results.Json(reservation, statusCode: 409);
+            }
+
+            Guid operationId = reservation.Operation.Id;
+            string? temporaryPath = null;
+
+            IResult Fail(string message)
+            {
+                BackupStartResult aborted = backups.AbortUpload(operationId, message);
+                return Results.Json(aborted, statusCode: 400);
+            }
+
+            try
+            {
+                if (!context.Request.HasFormContentType)
+                {
+                    return Fail("Choose a backup zip file to upload.");
+                }
+
+                IFormCollection form;
+                try
+                {
+                    form = await context.Request.ReadFormAsync(ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    return Fail("The upload was cancelled.");
+                }
+                catch (Exception ex) when (ex is InvalidDataException or BadHttpRequestException or IOException)
+                {
+                    return Fail("The upload could not be read: " + ex.Message);
+                }
+
+                if (!string.Equals(form["confirm"].ToString(), "true", StringComparison.OrdinalIgnoreCase))
+                {
+                    return Fail("Confirm the restore before replacing local data.");
+                }
+
+                IFormFile? file = form.Files.GetFile("file");
+                if (file is null || file.Length <= 0)
+                {
+                    return Fail("Choose a non-empty backup zip file to upload.");
+                }
+
+                string archiveName = Path.GetFileName(file.FileName);
+                if (string.IsNullOrWhiteSpace(archiveName))
+                {
+                    archiveName = "uploaded-backup.zip";
+                }
+
+                if (!archiveName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                {
+                    return Fail("Choose a .zip backup archive.");
+                }
+
+                temporaryPath = Path.Combine(
+                    Path.GetTempPath(),
+                    "mailbridge-restore-upload-" + operationId.ToString("N", CultureInfo.InvariantCulture) + ".zip");
+                try
+                {
+                    await using FileStream output = new(
+                        temporaryPath,
+                        FileMode.CreateNew,
+                        FileAccess.Write,
+                        FileShare.None,
+                        81920,
+                        FileOptions.Asynchronous | FileOptions.SequentialScan);
+                    await using Stream input = file.OpenReadStream();
+                    await input.CopyToAsync(output, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    return Fail("The upload was cancelled.");
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    return Fail("The uploaded archive could not be saved: " + ex.Message);
+                }
+
+                string uploadedPath = temporaryPath;
+                temporaryPath = null;
+                BackupStartResult started = backups.LaunchUploadedRestore(operationId, uploadedPath, archiveName);
+                if (!started.Started)
+                {
+                    TryDeleteFile(uploadedPath);
+                    return Results.Json(started, statusCode: 409);
+                }
+
+                return Results.Json(started, statusCode: 200);
+            }
+            finally
+            {
+                if (temporaryPath is not null)
+                {
+                    TryDeleteFile(temporaryPath);
+                }
             }
         });
 
@@ -347,4 +602,27 @@ public static class DashboardApi
             or OutgoingState.AuthenticationRequired
             or OutgoingState.Uncertain;
     }
+
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch (IOException)
+        {
+            // Best effort cleanup of the uploaded temporary archive.
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // Best effort cleanup of the uploaded temporary archive.
+        }
+    }
 }
+
+internal sealed record RestoreConfirmation(bool Confirm);
+
+internal sealed record SetEnvironmentVariableRequest(string? Value);
