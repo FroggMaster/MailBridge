@@ -927,30 +927,42 @@ internal static class Program
             SyncResult folderFailure = await engine.RunAsync(account.Id, scope, cancellationToken).ConfigureAwait(false);
             SyncEngine folderEngine = new(store, blobs, new NeedsOperatorTransport(failFolders: false));
             SyncResult messageFailure = await folderEngine.RunAsync(account.Id, scope, cancellationToken).ConfigureAwait(false);
+            SyncEngine bodyEngine = new(store, blobs, new NeedsOperatorTransport(failFolders: false, failBody: true));
+            SyncResult bodyFailure = await bodyEngine.RunAsync(account.Id, scope, cancellationToken).ConfigureAwait(false);
             bool sameKey = string.Equals(folderFailure.FailureKey, messageFailure.FailureKey, StringComparison.Ordinal);
             bool keyIsOperator = string.Equals(folderFailure.FailureKey, SyncFailureKeys.NeedsOperator, StringComparison.Ordinal);
             bool reasonsDiffer = !string.Equals(folderFailure.StopReason, messageFailure.StopReason, StringComparison.Ordinal);
             IReadOnlyList<string> pending = messageFailure.PendingFolders ?? [];
             bool pendingNamesFolder = pending.Contains("INBOX", StringComparer.Ordinal);
+            bool bodyKeyIsOperator = string.Equals(bodyFailure.FailureKey, SyncFailureKeys.NeedsOperator, StringComparison.Ordinal);
+            bool bodyReasonNamesBody = bodyFailure.StopReason is not null
+                && bodyFailure.StopReason.Contains("the body of message", StringComparison.Ordinal);
             RepeatedFailureReporter keyed = new(TimeSpan.FromMinutes(15));
             FailureReportKind keyedFirst = keyed.Report(account.Id, folderFailure.FailureKey ?? string.Empty, DateTimeOffset.UtcNow);
             FailureReportKind keyedSecond = keyed.Report(account.Id, messageFailure.FailureKey ?? string.Empty, DateTimeOffset.UtcNow);
+            FailureReportKind keyedThird = keyed.Report(account.Id, bodyFailure.FailureKey ?? string.Empty, DateTimeOffset.UtcNow);
             Check(
                 "application.failure.stable-key",
                 !folderFailure.Completed
                 && !messageFailure.Completed
+                && !bodyFailure.Completed
                 && keyIsOperator
                 && sameKey
                 && reasonsDiffer
                 && pendingNamesFolder
+                && bodyKeyIsOperator
+                && bodyReasonNamesBody
                 && keyedFirst == FailureReportKind.First
-                && keyedSecond == FailureReportKind.Silent,
+                && keyedSecond == FailureReportKind.Silent
+                && keyedThird == FailureReportKind.Silent,
                 "folderKey=" + (folderFailure.FailureKey ?? "none")
                     + " messageKey=" + (messageFailure.FailureKey ?? "none")
+                    + " bodyKey=" + (bodyFailure.FailureKey ?? "none")
                     + " reasonsDiffer=" + reasonsDiffer.ToString(CultureInfo.InvariantCulture)
                     + " pending=" + string.Join(",", pending)
                     + " first=" + keyedFirst.ToString()
-                    + " second=" + keyedSecond.ToString());
+                    + " second=" + keyedSecond.ToString()
+                    + " third=" + keyedThird.ToString());
 
             bool imapRefused = false;
             string imapRefusedDetail = string.Empty;
@@ -1126,12 +1138,15 @@ internal static class Program
     private sealed class NeedsOperatorTransport : IProviderTransport
     {
         private readonly bool _failFolders;
+        private readonly bool _failBody;
 
         /// <summary>Creates the transport.</summary>
         /// <param name="failFolders">Whether the folder list fails instead of the message list.</param>
-        internal NeedsOperatorTransport(bool failFolders)
+        /// <param name="failBody">Whether the body of the listed message fails instead of the message list.</param>
+        internal NeedsOperatorTransport(bool failFolders, bool failBody = false)
         {
             _failFolders = failFolders;
+            _failBody = failBody;
         }
 
         /// <inheritdoc />
@@ -1169,7 +1184,38 @@ internal static class Program
 
         /// <inheritdoc />
         public Task<ProviderMessagePage> ListMessagesAsync(Guid accountId, string providerFolderId, string? continuationToken, int limit, CancellationToken cancellationToken)
-            => throw new ProviderAuthenticationRequiredException("The session for the account ended.");
+        {
+            if (_failBody)
+            {
+                ProviderMessage message = new(
+                    "message-1",
+                    providerFolderId,
+                    "Subject",
+                    "sender@example.test",
+                    [],
+                    [],
+                    [],
+                    "reply@example.test",
+                    "<message-1@example.test>",
+                    DateTimeOffset.UtcNow,
+                    DateTimeOffset.UtcNow,
+                    128,
+                    false,
+                    false,
+                    true,
+                    false,
+                    false,
+                    false,
+                    false,
+                    true,
+                    true,
+                    true,
+                    []);
+                return Task.FromResult(new ProviderMessagePage([message], null, 1, 0));
+            }
+
+            throw new ProviderAuthenticationRequiredException("The session for the account ended.");
+        }
 
         /// <inheritdoc />
         public Task<ProviderMessage?> GetMessageAsync(Guid accountId, string providerFolderId, string providerMessageId, CancellationToken cancellationToken)
@@ -1177,7 +1223,7 @@ internal static class Program
 
         /// <inheritdoc />
         public Task<ProviderBody?> GetBodyAsync(Guid accountId, string providerMessageId, CancellationToken cancellationToken)
-            => throw new NotSupportedException();
+            => throw new ProviderAuthenticationRequiredException("The session for the account ended.");
 
         /// <inheritdoc />
         public Task<ProviderAttachmentData?> GetAttachmentAsync(Guid accountId, string providerMessageId, string providerAttachmentId, CancellationToken cancellationToken)

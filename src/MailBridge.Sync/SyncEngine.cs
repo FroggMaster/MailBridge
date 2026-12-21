@@ -393,7 +393,13 @@ public sealed class SyncEngine
 
                     if (storedOutcome.Failure is not null)
                     {
-                        return new FolderOutcome(stored, updated, attachments, false, storedOutcome.Failure);
+                        return new FolderOutcome(
+                            stored,
+                            updated,
+                            attachments,
+                            false,
+                            storedOutcome.Failure,
+                            FailureKey: storedOutcome.FailureKey);
                     }
 
                     stored++;
@@ -477,7 +483,10 @@ public sealed class SyncEngine
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 MailBridgeLog.Warn("Sync", "The headers of message " + providerMessage.ProviderMessageId + " could not be read: " + ex.Message);
-                return new StoreOutcome(0, "the headers of message " + providerMessage.ProviderMessageId + " could not be read: " + ex.Message);
+                return new StoreOutcome(
+                    0,
+                    "the headers of message " + providerMessage.ProviderMessageId + " could not be read: " + ex.Message,
+                    FailureKey: FailureKeyOf(ex));
             }
         }
 
@@ -499,7 +508,10 @@ public sealed class SyncEngine
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 MailBridgeLog.Warn("Sync", "The body of message " + detail.ProviderMessageId + " could not be read: " + ex.Message);
-                return new StoreOutcome(0, "the body of message " + detail.ProviderMessageId + " could not be read: " + ex.Message);
+                return new StoreOutcome(
+                    0,
+                    "the body of message " + detail.ProviderMessageId + " could not be read: " + ex.Message,
+                    FailureKey: FailureKeyOf(ex));
             }
 
             if (body is null)
@@ -533,7 +545,10 @@ public sealed class SyncEngine
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     MailBridgeLog.Warn("Sync", "The attachment " + attachment.ProviderAttachmentId + " of message " + detail.ProviderMessageId + " could not be read: " + ex.Message);
-                    return new StoreOutcome(0, "an attachment of message " + detail.ProviderMessageId + " could not be read: " + ex.Message);
+                    return new StoreOutcome(
+                        0,
+                        "an attachment of message " + detail.ProviderMessageId + " could not be read: " + ex.Message,
+                        FailureKey: FailureKeyOf(ex));
                 }
 
                 if (data is null)
@@ -639,5 +654,13 @@ public sealed class SyncEngine
 
     private readonly record struct FolderOutcome(int Stored, int Updated, int Attachments, bool Completed, string? StopReason, bool Paused = false, TimeSpan? RetryAfter = null, string? FailureKey = null);
 
-    private readonly record struct StoreOutcome(int Attachments, string? Failure, bool Throttled = false, TimeSpan? RetryAfter = null);
+    private readonly record struct StoreOutcome(int Attachments, string? Failure, bool Throttled = false, TimeSpan? RetryAfter = null, string? FailureKey = null);
+
+    /// <summary>Names the cause of a failure so a repeat of the same cause stays quiet.</summary>
+    /// <param name="exception">The failure.</param>
+    /// <returns>The key of the cause, or null when the failure has no stable key.</returns>
+    private static string? FailureKeyOf(Exception exception)
+    {
+        return exception is ProviderAuthenticationRequiredException ? SyncFailureKeys.NeedsOperator : null;
+    }
 }
