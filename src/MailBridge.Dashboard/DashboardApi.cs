@@ -150,10 +150,12 @@ public static class DashboardApi
                 int messages = 0;
                 int? inboxTotal = null;
                 int? accountProviderTotal = null;
+                List<object> folderDetails = [];
                 foreach (Folder folder in folders)
                 {
                     folderNames[folder.Id] = folder.Name;
-                    messages += await services.Store.CountMessagesAsync(folder.Id, ct).ConfigureAwait(false);
+                    int folderMessages = await services.Store.CountMessagesAsync(folder.Id, ct).ConfigureAwait(false);
+                    messages += folderMessages;
                     if (folder.Type.Equals("INBOX", StringComparison.OrdinalIgnoreCase))
                     {
                         inboxTotal = folder.TotalMessages;
@@ -163,6 +165,18 @@ public static class DashboardApi
                     {
                         accountProviderTotal = (accountProviderTotal ?? 0) + total;
                     }
+
+                    // The provider's own count for a folder is not always the number of messages the
+                    // folder holds, so the dashboard shows both numbers side by side.
+                    folderDetails.Add(new
+                    {
+                        id = folder.Id,
+                        name = folder.Name,
+                        type = folder.Type,
+                        isVirtual = folder.Virtual,
+                        storedMessages = folderMessages,
+                        providerTotal = folder.TotalMessages,
+                    });
                 }
 
                 int accountAttachments = await store.CountAttachmentsAsync(account.Id, ct).ConfigureAwait(false);
@@ -195,6 +209,7 @@ public static class DashboardApi
                     inboxTotal,
                     providerTotal = accountProviderTotal,
                     remainingToSync = accountProviderTotal is { } accountTotal ? Math.Max(0, accountTotal - messages) : (int?)null,
+                    folderDetails,
                     environmentVariables = await services.Store.ListAccountEnvironmentAsync(account.Id, ct).ConfigureAwait(false),
                 });
             }

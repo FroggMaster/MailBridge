@@ -499,6 +499,7 @@
         renderAccounts();
         renderRecentMessages();
         renderQueue();
+        renderFolders();
         syncBusyStates();
         restoreFocus(focusKey);
     }
@@ -579,13 +580,26 @@
         refs.totalQueued.textContent = status ? formatCount(totals.queuedMessages) : 'N/A';
         refs.totalAccounts.textContent = status ? formatCount(totals.accounts) : 'N/A';
 
+        // The mailbox total is the provider's count and grows with the inbox. The local archive also
+        // holds sent, draft and deleted mail, so its size is named separately.
+        const providerTotal = status && isKnownNumber(totals.providerTotal) ? totals.providerTotal : null;
+        const stored = status && isKnownNumber(totals.storedMessages) ? totals.storedMessages : null;
+        if (providerTotal !== null) {
+            refs.totalMessagesLabel.textContent = 'Messages in the mailbox';
+            refs.totalMessages.textContent = formatCount(providerTotal);
+        } else {
+            refs.totalMessagesLabel.textContent = 'Stored messages';
+            refs.totalMessages.textContent = status ? formatCount(totals.storedMessages) : 'N/A';
+        }
+
         let storedMessagesNote = 'Waiting for status';
-        if (status && isKnownNumber(totals.providerTotal)) {
-            // The stored count also holds sent, draft and deleted mail, so it can be larger than the
-            // provider's count. A fraction is only shown while mail is still missing.
-            storedMessagesNote = isKnownNumber(totals.remainingToSync) && totals.remainingToSync > 0
-                ? `of ${formatCount(totals.providerTotal)} on the provider · ${formatCount(totals.remainingToSync)} left`
-                : 'all provider mail stored';
+        if (providerTotal !== null && stored !== null && stored !== providerTotal) {
+            storedMessagesNote = `${formatCount(stored)} stored locally`;
+            if (isKnownNumber(totals.remainingToSync) && totals.remainingToSync > 0) {
+                storedMessagesNote += ` · ${formatCount(totals.remainingToSync)} left`;
+            }
+        } else if (status && isKnownNumber(totals.providerTotal)) {
+            storedMessagesNote = 'All provider mail stored';
         } else if (status && isKnownNumber(totals.storedMessages) && totals.storedMessages === 0) {
             storedMessagesNote = 'Nothing stored yet';
         } else if (status) {
@@ -668,16 +682,16 @@
         const details = [];
         const hasInboxTotal = isKnownNumber(account.inboxTotal);
         const hasProviderTotal = isKnownNumber(account.providerTotal);
+        const stored = isKnownNumber(account.messagesStored) ? account.messagesStored : null;
 
-        // The stored count covers every local folder, so the provider counts are named
-        // instead of being phrased as a part of it.
-        details.push('Across all folders');
+        // The mailbox total is the provider's count and grows with the inbox. The local archive also
+        // holds sent, draft and deleted mail, so its size is named separately.
+        if (hasProviderTotal && stored !== null && stored !== account.providerTotal) {
+            details.push(`${formatCount(stored)} stored locally`);
+        }
 
         if (hasInboxTotal) {
             details.push(`Provider INBOX: ${formatCount(account.inboxTotal)}`);
-        }
-        if (hasProviderTotal && (!hasInboxTotal || account.providerTotal !== account.inboxTotal)) {
-            details.push(`Provider folders: ${formatCount(account.providerTotal)}`);
         }
         if (isKnownNumber(account.remainingToSync)) {
             details.push(account.remainingToSync > 0
@@ -685,13 +699,9 @@
                 : 'Nothing left to sync');
         }
 
-        if (hasProviderTotal && isKnownNumber(account.messagesStored) && account.messagesStored > account.providerTotal) {
-            // The provider counts the mail in its own folders, while the local archive also holds
-            // sent, draft and deleted mail.
-            details.push('The local archive also keeps sent, draft and deleted mail');
-        }
-
         return {
+            label: hasProviderTotal ? 'Messages in the mailbox' : 'Stored messages',
+            value: hasProviderTotal ? account.providerTotal : stored,
             details,
             title: details.join('. ') + '.'
         };
@@ -736,8 +746,8 @@
         const messageStats = accountMessageStats(account);
         stats.append(
             createAccountStat(
-                'Stored messages',
-                formatCount(account.messagesStored),
+                messageStats.label,
+                formatCount(messageStats.value),
                 messageStats.title,
                 messageStats.details
             ),
@@ -937,6 +947,105 @@
             return;
         }
         replaceContents(refs.recentMessages, ...messages.map((message) => createMessageItem(message)));
+    }
+
+    function renderFolders() {
+        if (!state.status) {
+            refs.foldersCount.textContent = '0 folders';
+            replaceContents(refs.foldersList, createLoadingState('Loading folders...'));
+            return;
+        }
+
+        const accounts = Array.isArray(state.status.accounts) ? state.status.accounts : [];
+        let folderCount = 0;
+        const blocks = [];
+
+        accounts.forEach((account) => {
+            const details = Array.isArray(account.folderDetails) ? account.folderDetails : [];
+            if (details.length === 0) {
+                return;
+            }
+
+            folderCount += details.length;
+            const rows = details
+                .filter((folder) => folder.isVirtual !== true)
+                .map((folder) => createFolderRow(folder));
+            if (rows.length === 0) {
+                return;
+            }
+
+            const block = element('div', 'folders-block');
+            const heading = element('div', 'folders-block-heading');
+            heading.append(element('strong', '', String(account.displayName || account.address || 'Account')));
+            const differs = rows.filter((row) => row.dataset.differs === 'true').length;
+            if (differs > 0) {
+                heading.append(element('span', 'folders-differs', `${formatCount(differs)} ${plural(differs, 'folder')} with a different count`));
+            }
+            block.append(heading);
+            const list = element('div', 'folder-rows');
+            list.append(createFolderHeader());
+            list.append(...rows);
+            block.append(list);
+            blocks.push(block);
+        });
+
+        refs.foldersCount.textContent = `${formatCount(folderCount)} ${plural(folderCount, 'folder')}`;
+        if (blocks.length === 0) {
+            replaceContents(refs.foldersList, createEmptyState(
+                'folder',
+                'No folders yet',
+                'The folders of the mailbox appear here after the first sync.'
+            ));
+            return;
+        }
+
+        replaceContents(refs.foldersList, ...blocks);
+    }
+
+    function createFolderHeader() {
+        const row = element('div', 'folder-row folder-row-header');
+        row.append(element('div', 'folder-name', 'Folder'));
+        row.append(element('div', 'folder-number', 'Stored here'));
+        row.append(element('div', 'folder-number', 'Provider'));
+        row.append(element('div', 'folder-number', 'Difference'));
+        return row;
+    }
+
+    function createFolderRow(folder) {
+        const stored = Number(folder.storedMessages);
+        const providerTotal = isKnownNumber(folder.providerTotal) ? Number(folder.providerTotal) : null;
+        const name = String(folder.name || 'Folder');
+        const differs = providerTotal !== null && providerTotal !== stored;
+
+        const row = element('div', 'folder-row');
+        row.dataset.differs = String(differs);
+
+        const nameCell = element('div', 'folder-name', name);
+        nameCell.title = name;
+        row.append(nameCell);
+
+        const storedCell = element('div', 'folder-number', formatCount(stored));
+        storedCell.title = 'Messages stored here';
+        row.append(storedCell);
+
+        const providerCell = element('div', 'folder-number', providerTotal === null ? 'unknown' : formatCount(providerTotal));
+        providerCell.title = 'What the provider counts for this folder';
+        row.append(providerCell);
+
+        if (differs) {
+            const difference = providerTotal === null ? 0 : stored - providerTotal;
+            const badge = createStatusBadge(
+                difference > 0 ? `+${formatCount(difference)} here` : `-${formatCount(Math.abs(difference))} here`,
+                difference > 0 ? 'warning' : 'unknown',
+                false
+            );
+            badge.title = difference > 0
+                ? 'The local archive holds more messages than the provider counts for this folder'
+                : 'The provider counts more messages than are stored here';
+            row.append(badge);
+        }
+
+        return row;
     }
 
     function createQueueItem(item) {
@@ -2621,13 +2730,14 @@
             'version-label', 'dashboard-uptime', 'service-pill', 'service-status-text',
             'service-detail', 'service-start', 'service-stop', 'service-restart',
             'connection-banner', 'connection-message', 'retry-status', 'last-updated',
-            'total-messages', 'stored-messages-note', 'total-attachments', 'total-folders', 'total-queued',
+            'total-messages', 'total-messages-label', 'stored-messages-note', 'total-attachments', 'total-folders', 'total-queued',
             'total-accounts', 'queued-summary-card', 'queue-summary-note',
             'account-summary-note', 'listeners-list', 'account-count', 'accounts-list',
             'add-account-toggle', 'add-account-panel', 'add-account-form',
             'account-address', 'account-display-name', 'add-account-error',
             'add-account-submit', 'add-account-cancel', 'recent-count', 'recent-messages',
-            'queue-count', 'outgoing-queue', 'log-follow-status', 'log-pause',
+            'queue-count', 'outgoing-queue', 'folders-count', 'folders-list',
+            'log-follow-status', 'log-pause',
             'log-pause-label', 'log-refresh', 'log-open', 'log-file-path', 'log-file-size',
             'log-error', 'log-missing', 'log-output', 'toast-region', 'credential-dialog',
             'credential-form', 'credential-title', 'credential-description',
@@ -2670,6 +2780,7 @@
             retryStatus: 'retry-status',
             lastUpdated: 'last-updated',
             totalMessages: 'total-messages',
+            totalMessagesLabel: 'total-messages-label',
             storedMessagesNote: 'stored-messages-note',
             totalAttachments: 'total-attachments',
             totalFolders: 'total-folders',
@@ -2693,6 +2804,8 @@
             recentMessages: 'recent-messages',
             queueCount: 'queue-count',
             outgoingQueue: 'outgoing-queue',
+            foldersCount: 'folders-count',
+            foldersList: 'folders-list',
             logFollowStatus: 'log-follow-status',
             logPause: 'log-pause',
             logPauseLabel: 'log-pause-label',

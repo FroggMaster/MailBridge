@@ -1222,6 +1222,92 @@ h3 {
     margin-top: 0;
 }
 
+.folders-section {
+    margin-top: 14px;
+}
+
+.folders-list {
+    padding: 0 17px 15px;
+}
+
+.folders-block + .folders-block {
+    margin-top: 15px;
+}
+
+.folders-block-heading {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 13px 0 8px;
+    color: var(--text-soft);
+    font-size: 0.76rem;
+}
+
+.folders-differs {
+    color: var(--warning);
+    font-size: 0.68rem;
+}
+
+.folder-rows {
+    border: 1px solid var(--border-soft);
+    border-radius: var(--radius-medium);
+    overflow: hidden;
+}
+
+.folder-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 110px 130px auto;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+    padding: 9px 13px;
+    border-top: 1px solid var(--border-soft);
+    font-size: 0.72rem;
+}
+
+.folder-row:first-child {
+    border-top: 0;
+}
+
+.folder-row[data-differs="true"] {
+    background: var(--warning-surface);
+}
+
+.folder-name {
+    overflow: hidden;
+    color: var(--text);
+    font-family: var(--font-mono);
+    font-size: 0.73rem;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.folder-number {
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+}
+
+.folder-row[data-differs="true"] .folder-number {
+    color: var(--text-soft);
+}
+
+.folder-row-header {
+    background: var(--surface-soft);
+    color: var(--subtle);
+    font-size: 0.63rem;
+    font-weight: 650;
+    letter-spacing: 0.035em;
+    text-transform: uppercase;
+}
+
+.folder-row-header .folder-name {
+    color: var(--subtle);
+    font-family: var(--font-sans);
+    font-size: inherit;
+}
+
 .panel {
     min-width: 0;
     overflow: hidden;
@@ -2669,6 +2755,16 @@ h3 {
         min-height: 38px;
         padding: 7px 11px;
         font-size: 0.79rem;
+    }
+
+    .folder-row {
+        grid-template-columns: minmax(0, 1fr) 80px 90px;
+        gap: 8px;
+    }
+
+    .folder-row .status-badge {
+        grid-column: 1 / -1;
+        justify-self: start;
     }
 
     .backup-operation-details {

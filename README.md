@@ -261,6 +261,13 @@ including the mail.com password.
   **Mail**, **Backups** and **Logs**; the tab bar stays visible while the page
   scrolls, the arrow keys move between tabs, and the active tab is kept in the
   address bar so a tab can be linked or reloaded.
+- The message count on the overview and account cards is the **mailbox total**,
+  the sum of the counts mail.com reports for its folders, so it grows with the
+  inbox. The local archive is named next to it because it also holds sent,
+  draft and deleted mail that mail.com does not count. The **Folders** panel in
+  the **Mail** tab lists every folder with both numbers and marks the folders
+  where they differ; mail.com's count for Drafts, for example, is not the
+  number of messages the folder holds.
 - `http://127.0.0.1:18080/api/v1/...` is the dashboard's management API:
   status, accounts (add, remove, enable, disable, password, environment),
   folders, stored messages, queue, logs, backup and restore, a manual sync
