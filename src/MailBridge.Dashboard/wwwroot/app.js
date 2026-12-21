@@ -5,8 +5,11 @@
     const LOGS_URL = '/api/v1/logs?lines=200';
     const POLL_INTERVAL_MS = 3000;
     const LOG_POLL_INTERVAL_MS = 2000;
+    const BACKUP_POLL_INTERVAL_MS = 1000;
+    const BACKUP_LIST_POLL_INTERVAL_MS = 5000;
     const LOG_LINE_LIMIT = 200;
     const LOG_FOLLOW_THRESHOLD_PX = 30;
+    const ENVIRONMENT_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 
     const state = {
         status: null,
@@ -19,6 +22,23 @@
         folderBrowser: null,
         folderRequest: 0,
         folderMessageRequest: 0,
+        backups: {
+            directory: '',
+            items: null,
+            loaded: false,
+            loading: false,
+            listError: null,
+            error: null,
+            statusError: null,
+            operation: null,
+            requesting: false,
+            polling: false
+        },
+        backupFile: null,
+        restore: null,
+        restoreBusy: false,
+        environment: null,
+        environmentRequest: 0,
         logs: {
             data: null,
             error: null,
@@ -186,6 +206,18 @@
         return data && typeof data.message === 'string' ? data.message.trim() : '';
     }
 
+    async function parseJsonResponse(response) {
+        const text = await response.text();
+        if (!text) {
+            return null;
+        }
+        try {
+            return JSON.parse(text);
+        } catch {
+            return { message: text };
+        }
+    }
+
     async function fetchJson(path, options = {}) {
         const headers = new Headers(options.headers || {});
         headers.set('Accept', 'application/json');
@@ -198,17 +230,7 @@
             headers,
             cache: 'no-store'
         });
-        const text = await response.text();
-        let data = null;
-
-        if (text) {
-            try {
-                data = JSON.parse(text);
-            } catch {
-                data = { message: text };
-            }
-        }
-
+        const data = await parseJsonResponse(response);
         return { response, data };
     }
 
@@ -697,6 +719,14 @@
                 onClick: () => openCredentialDialog(account, 'password')
             }),
             createButton({
+                label: 'Environment',
+                iconName: 'server',
+                focusKey: `account-${id}-environment`,
+                disabled: !id,
+                title: 'Manage per-account environment variables such as the sign-in password',
+                onClick: () => openEnvironmentDialog(account)
+            }),
+            createButton({
                 label: enabled ? 'Disable' : 'Enable',
                 iconName: enabled ? 'stop' : 'play',
                 focusKey: `account-${id}-enabled`,
@@ -862,19 +892,54 @@
         replaceContents(refs.outgoingQueue, ...queue.map(createQueueItem));
     }
 
+    function isBackupOperationRunning() {
+        return Boolean(state.backups.operation && state.backups.operation.status === 'running');
+    }
+
+    function isBackupControlsBusy() {
+        return isBackupOperationRunning() || state.backups.requesting === true || state.restoreBusy === true;
+    }
+
     function syncBusyStates() {
         const serviceBusy = ['start', 'stop', 'restart'].some((action) => state.pending.has(`service:${action}`));
         const running = state.status && state.status.service && state.status.service.running === true;
         const noStatus = !state.status;
+        const backupBusy = isBackupControlsBusy();
 
-        refs.serviceStart.disabled = noStatus || running || serviceBusy;
-        refs.serviceStop.disabled = noStatus || !running || serviceBusy;
-        refs.serviceRestart.disabled = noStatus || serviceBusy;
+        refs.serviceStart.disabled = noStatus || running || serviceBusy || backupBusy;
+        refs.serviceStop.disabled = noStatus || !running || serviceBusy || backupBusy;
+        refs.serviceRestart.disabled = noStatus || serviceBusy || backupBusy;
         setBusy(refs.serviceStart, state.pending.has('service:start'));
         setBusy(refs.serviceStop, state.pending.has('service:stop'));
         setBusy(refs.serviceRestart, state.pending.has('service:restart'));
-        refs.retryStatus.disabled = state.statusLoading;
+        refs.retryStatus.disabled = state.statusLoading || backupBusy;
         setBusy(refs.retryStatus, state.statusLoading);
+
+        refs.backupCreate.disabled = backupBusy;
+        refs.backupRefresh.disabled = backupBusy || state.backups.loading;
+        refs.backupFile.disabled = backupBusy;
+        refs.backupUpload.disabled = backupBusy || !state.backupFile;
+        setBusy(refs.backupCreate, state.backups.requesting);
+        setBusy(refs.backupRefresh, state.backups.loading);
+        refs.backupList.querySelectorAll('[data-backup-restore]').forEach((button) => {
+            button.disabled = backupBusy;
+        });
+
+        refs.restoreConfirm.disabled = state.restoreBusy;
+        setBusy(refs.restoreConfirm, state.restoreBusy);
+        refs.restoreDialog.querySelectorAll('[data-close-dialog]').forEach((button) => {
+            button.disabled = state.restoreBusy;
+        });
+
+        const environmentBusy = state.environment ? state.environment.busy === true : false;
+        const environmentLoading = state.environment ? state.environment.loading === true : false;
+        refs.environmentSave.disabled = !state.environment || environmentBusy || environmentLoading;
+        refs.environmentName.disabled = !state.environment || environmentBusy;
+        refs.environmentValue.disabled = !state.environment || environmentBusy;
+        setBusy(refs.environmentSave, environmentBusy);
+        refs.environmentDialog.querySelectorAll('[data-close-dialog]').forEach((button) => {
+            button.disabled = environmentBusy;
+        });
 
         const addBusy = state.pending.has('accounts:add');
         refs.addAccountSubmit.disabled = addBusy;
@@ -907,7 +972,7 @@
     }
 
     async function loadStatus() {
-        if (state.statusLoading) {
+        if (state.statusLoading || isBackupControlsBusy()) {
             return;
         }
         state.statusLoading = true;
@@ -930,6 +995,631 @@
         } finally {
             state.statusLoading = false;
             render();
+        }
+    }
+
+    function notifyOperationCompleted(operation) {
+        state.backups.statusError = null;
+        state.backups.error = null;
+        if (operation.status === 'succeeded') {
+            showToast(
+                operation.message || (operation.kind === 'restore' ? 'Restore completed.' : 'Backup completed.'),
+                'success'
+            );
+        } else if (operation.status === 'failed') {
+            showToast(operation.error || operation.message || 'The backup operation failed.', 'error');
+        }
+        void loadStatus();
+    }
+
+    function renderBackupOperation() {
+        const operation = state.backups.operation;
+        if (!operation) {
+            refs.backupOperation.hidden = true;
+            refs.backupProgress.classList.remove('is-indeterminate');
+            refs.backupProgressBar.style.width = '';
+            refs.backupProgress.removeAttribute('aria-valuenow');
+            return;
+        }
+
+        refs.backupOperation.hidden = false;
+        const running = operation.status === 'running';
+        const failed = operation.status === 'failed';
+        const kindLabel = operation.kind === 'restore' ? 'Restore' : 'Backup';
+        refs.backupOperationKind.textContent = running
+            ? `${kindLabel} in progress`
+            : failed
+                ? `${kindLabel} failed`
+                : `${kindLabel} complete`;
+        refs.backupOperationStage.textContent = String(operation.stage || (running ? 'Working...' : failed ? 'Failed' : 'Finished'));
+
+        const percentValue = Number(operation.percent);
+        const percent = Number.isFinite(percentValue) ? Math.max(0, Math.min(100, Math.round(percentValue))) : 0;
+        const hasTotals = (Number(operation.bytesTotal) > 0) || (Number(operation.filesTotal) > 0);
+        const indeterminate = running && !hasTotals;
+        refs.backupProgress.classList.toggle('is-indeterminate', indeterminate);
+        refs.backupProgressBar.style.width = indeterminate ? '' : `${percent}%`;
+        if (indeterminate) {
+            refs.backupProgress.removeAttribute('aria-valuenow');
+        } else {
+            refs.backupProgress.setAttribute('aria-valuenow', String(percent));
+        }
+        refs.backupOperationPercent.textContent = indeterminate ? 'Working' : `${percent}%`;
+        refs.backupOperationMessage.textContent = String(operation.message || '');
+
+        const filesTotal = Number(operation.filesTotal);
+        const filesDone = Number(operation.filesDone);
+        refs.backupOperationFiles.textContent = Number.isFinite(filesTotal) && filesTotal > 0
+            ? `${formatCount(filesDone)} / ${formatCount(filesTotal)} files`
+            : '';
+        const bytesTotal = Number(operation.bytesTotal);
+        const bytesDone = Number(operation.bytesDone);
+        refs.backupOperationBytes.textContent = Number.isFinite(bytesTotal) && bytesTotal > 0
+            ? `${formatBytes(bytesDone)} / ${formatBytes(bytesTotal)}`
+            : '';
+        refs.backupRestoreNote.hidden = operation.kind !== 'restore' || !running;
+    }
+
+    function renderBackups() {
+        refs.backupDirectory.textContent = state.backups.loaded
+            ? (state.backups.directory || 'Backup folder unavailable')
+            : 'Loading backup folder...';
+        refs.backupDirectory.title = state.backups.directory || '';
+        renderBackupOperation();
+
+        const errorText = state.backups.error || state.backups.statusError || '';
+        setInlineError(refs.backupError, errorText);
+
+        const items = Array.isArray(state.backups.items) ? state.backups.items : [];
+        refs.backupCount.textContent = `${formatCount(items.length)} ${plural(items.length, 'backup')}`;
+
+        if (state.backups.listError) {
+            refs.backupList.replaceChildren(createErrorState(
+                'Could not load backups',
+                state.backups.listError,
+                () => void loadBackups()
+            ));
+            return;
+        }
+
+        if (!state.backups.loaded) {
+            refs.backupList.replaceChildren(createLoadingState('Loading backups...'));
+            return;
+        }
+
+        if (items.length === 0) {
+            refs.backupList.replaceChildren(createEmptyState(
+                'server',
+                'No backups yet',
+                'Create a backup to keep a portable copy of your mail, account settings and certificates.'
+            ));
+            return;
+        }
+
+        const busy = isBackupControlsBusy();
+        const rows = items.map((item) => {
+            const name = String(item.name || 'backup.zip');
+            const row = element('article', 'backup-item');
+            const main = element('div', 'backup-item-main');
+            const nameNode = element('div', 'backup-name', name);
+            nameNode.title = name;
+            main.append(nameNode);
+
+            const meta = element('div', 'backup-meta');
+            meta.append(element('span', '', formatBytes(item.sizeBytes)));
+            if (item.createdUtc) {
+                meta.append(element('span', '', `Created ${formatDate(item.createdUtc, 'unknown')}`));
+            } else if (item.lastWriteUtc) {
+                meta.append(element('span', '', `Written ${formatDate(item.lastWriteUtc, 'unknown')}`));
+            }
+            if (item.applicationVersion) {
+                meta.append(element('span', '', `MailBridge ${item.applicationVersion}`));
+            }
+            main.append(meta);
+
+            const counts = item.counts;
+            if (counts && typeof counts === 'object') {
+                const parts = [
+                    `${formatCount(counts.messages)} messages`,
+                    `${formatCount(counts.attachments)} attachments`,
+                    `${formatCount(counts.folders)} folders`,
+                    `${formatCount(counts.accounts)} accounts`,
+                    `${formatCount(counts.blobFiles)} payload files (${formatBytes(counts.blobBytes)})`,
+                    `${formatCount(counts.certificateFiles)} certificate files`
+                ];
+                if (Number(counts.outgoingMessages) > 0) {
+                    parts.push(`${formatCount(counts.outgoingMessages)} queued`);
+                }
+                main.append(element('div', 'backup-counts', parts.join(' · ')));
+            }
+
+            if (item.error) {
+                const errorNode = element('div', 'backup-item-error', `Cannot read manifest: ${item.error}`);
+                main.append(errorNode);
+            }
+
+            const restoreButton = createButton({
+                label: 'Restore',
+                iconName: 'restart',
+                className: 'button button-small',
+                focusKey: `backup-${name}-restore`,
+                disabled: busy,
+                title: item.error ? 'This archive may not be valid' : `Restore ${name}`,
+                onClick: () => openRestoreDialog({ kind: 'library', name })
+            });
+            restoreButton.dataset.backupRestore = name;
+            row.append(main, restoreButton);
+            return row;
+        });
+        replaceContents(refs.backupList, ...rows);
+    }
+
+    async function loadBackups() {
+        if (state.backups.loading) {
+            return;
+        }
+        state.backups.loading = true;
+        syncBusyStates();
+        try {
+            const { response, data } = await fetchJson('/api/v1/backups');
+            if (!response.ok) {
+                const message = data && typeof data.error === 'string'
+                    ? data.error
+                    : responseMessage(data) || `Backup request failed with HTTP ${response.status}.`;
+                throw new Error(message);
+            }
+            if (!data || typeof data !== 'object' || !Array.isArray(data.items)) {
+                throw new Error('Backup request returned an invalid response.');
+            }
+
+            state.backups.directory = typeof data.directory === 'string' ? data.directory : '';
+            state.backups.items = data.items;
+            state.backups.loaded = true;
+            state.backups.listError = null;
+
+            const nextOperation = data.operation && typeof data.operation === 'object' ? data.operation : null;
+            if (nextOperation && !state.backups.requesting) {
+                const current = state.backups.operation;
+                const currentStarted = current ? Date.parse(current.startedUtc) : NaN;
+                const nextStarted = Date.parse(nextOperation.startedUtc);
+                const accept = !current
+                    || current.id === nextOperation.id
+                    || !Number.isFinite(currentStarted)
+                    || !Number.isFinite(nextStarted)
+                    || nextStarted >= currentStarted;
+                if (accept) {
+                    const completed = current
+                        && current.id === nextOperation.id
+                        && current.status === 'running'
+                        && nextOperation.status !== 'running';
+                    state.backups.operation = nextOperation;
+                    if (completed) {
+                        notifyOperationCompleted(nextOperation);
+                    }
+                }
+            } else if (!nextOperation
+                && state.backups.operation
+                && state.backups.operation.status === 'running'
+                && !state.backups.requesting
+                && state.restoreBusy !== true)
+            {
+                // The dashboard was restarted while the operation ran, so it is no longer tracked.
+                state.backups.operation = null;
+                state.backups.error = 'The backup operation was interrupted, probably because the dashboard restarted. Check the backup files and try again.';
+                void loadStatus();
+            }
+        } catch (error) {
+            state.backups.listError = errorMessage(error);
+        } finally {
+            state.backups.loading = false;
+            renderBackups();
+            syncBusyStates();
+        }
+    }
+
+    async function pollBackupOperation() {
+        const operation = state.backups.operation;
+        if (!operation || operation.status !== 'running' || state.backups.polling) {
+            return;
+        }
+
+        const operationId = operation.id;
+        state.backups.polling = true;
+        try {
+            const { response, data } = await fetchJson('/api/v1/backups/status');
+            if (!response.ok) {
+                throw new Error(responseMessage(data) || `Backup status request failed with HTTP ${response.status}.`);
+            }
+            const next = data && typeof data === 'object' && data.operation && typeof data.operation === 'object'
+                ? data.operation
+                : null;
+            state.backups.statusError = null;
+            if (!next) {
+                // The dashboard restarted and no longer tracks the operation.
+                state.backups.operation = null;
+                state.backups.error = 'The backup operation was interrupted, probably because the dashboard restarted. Check the backup files and try again.';
+                void loadStatus();
+            } else if (next.id === operationId) {
+                const completed = operation.status === 'running' && next.status !== 'running';
+                state.backups.operation = next;
+                if (completed) {
+                    notifyOperationCompleted(next);
+                    void loadBackups();
+                }
+            }
+        } catch (error) {
+            state.backups.statusError = `Backup status could not be refreshed: ${errorMessage(error)}`;
+        } finally {
+            state.backups.polling = false;
+            renderBackups();
+            syncBusyStates();
+        }
+    }
+
+    async function startBackup() {
+        if (isBackupControlsBusy()) {
+            return;
+        }
+        state.backups.requesting = true;
+        state.backups.error = null;
+        state.backups.statusError = null;
+        syncBusyStates();
+        try {
+            const { response, data } = await fetchJson('/api/v1/backups', { method: 'POST' });
+            if (data && typeof data === 'object' && data.operation && typeof data.operation === 'object') {
+                state.backups.operation = data.operation;
+            }
+            if (response.ok && data && data.started === true) {
+                state.backups.error = null;
+                showToast(responseMessage(data) || 'Backup started.', 'success');
+                void pollBackupOperation();
+            } else {
+                const message = responseMessage(data) || `The backup could not be started (HTTP ${response.status}).`;
+                if (!isBackupOperationRunning()) {
+                    state.backups.error = message;
+                }
+                showToast(message, 'error');
+            }
+        } catch (error) {
+            const message = `The backup request could not reach MailBridge. ${errorMessage(error)}`;
+            state.backups.error = message;
+            showToast(message, 'error');
+        } finally {
+            state.backups.requesting = false;
+            renderBackups();
+            syncBusyStates();
+        }
+    }
+
+    function clearSelectedBackupFile() {
+        state.backupFile = null;
+        refs.backupFile.value = '';
+        refs.backupFileSelection.textContent = 'No zip file selected.';
+        refs.backupFileSelection.title = '';
+        syncBusyStates();
+    }
+
+    function handleBackupFileChange() {
+        const file = refs.backupFile.files && refs.backupFile.files.length > 0
+            ? refs.backupFile.files[0]
+            : null;
+        state.backupFile = file;
+        if (file) {
+            const text = `${file.name} (${formatBytes(file.size)})`;
+            refs.backupFileSelection.textContent = text;
+            refs.backupFileSelection.title = text;
+        } else {
+            refs.backupFileSelection.textContent = 'No zip file selected.';
+            refs.backupFileSelection.title = '';
+        }
+        syncBusyStates();
+    }
+
+    function openRestoreDialog(target) {
+        if (!target || isBackupControlsBusy()) {
+            return;
+        }
+        state.restore = target;
+        state.restoreBusy = false;
+        refs.restoreTarget.textContent = target.kind === 'upload'
+            ? `Uploaded file: ${target.name}`
+            : `Archive: ${target.name}`;
+        setInlineError(refs.restoreError, '');
+        refs.restoreDialog.showModal();
+        syncBusyStates();
+    }
+
+    async function handleRestoreSubmit(event) {
+        event.preventDefault();
+        const target = state.restore;
+        if (!target || state.restoreBusy) {
+            return;
+        }
+        if (target.kind === 'upload' && !target.file) {
+            setInlineError(refs.restoreError, 'Choose a zip file to restore.');
+            return;
+        }
+
+        state.restoreBusy = true;
+        setInlineError(refs.restoreError, '');
+        syncBusyStates();
+        try {
+            let response;
+            let data;
+            if (target.kind === 'upload') {
+                const form = new FormData();
+                form.append('file', target.file, target.file.name);
+                form.append('confirm', 'true');
+                response = await fetch('/api/v1/backups/restore-upload', {
+                    method: 'POST',
+                    body: form,
+                    cache: 'no-store',
+                    headers: { Accept: 'application/json' }
+                });
+                data = await parseJsonResponse(response);
+            } else {
+                const result = await fetchJson(
+                    `/api/v1/backups/${encodeURIComponent(target.name)}/restore`,
+                    {
+                        method: 'POST',
+                        body: JSON.stringify({ confirm: true })
+                    }
+                );
+                response = result.response;
+                data = result.data;
+            }
+
+            if (data && typeof data === 'object' && data.operation && typeof data.operation === 'object') {
+                state.backups.operation = data.operation;
+            }
+            if (response.ok && data && data.started === true) {
+                state.backups.error = null;
+                state.backups.statusError = null;
+                if (target.kind === 'upload') {
+                    clearSelectedBackupFile();
+                }
+                state.restoreBusy = false;
+                refs.restoreDialog.close();
+                showToast(
+                    responseMessage(data) || (target.kind === 'upload' ? 'Restore started from the uploaded archive.' : 'Restore started.'),
+                    'success'
+                );
+                void pollBackupOperation();
+            } else {
+                const message = responseMessage(data) || `The restore could not be started (HTTP ${response.status}).`;
+                setInlineError(refs.restoreError, message);
+                if (isBackupOperationRunning()) {
+                    state.backups.error = null;
+                }
+            }
+        } catch (error) {
+            setInlineError(refs.restoreError, `The restore request could not reach MailBridge. ${errorMessage(error)}`);
+        } finally {
+            state.restoreBusy = false;
+            renderBackups();
+            syncBusyStates();
+        }
+    }
+
+    function renderEnvironment() {
+        const environment = state.environment;
+        if (!environment) {
+            refs.environmentCount.textContent = '0 variables';
+            refs.environmentList.replaceChildren();
+            refs.environmentAccount.textContent = '';
+            setInlineError(refs.environmentError, '');
+            return;
+        }
+
+        refs.environmentAccount.textContent = environment.address;
+        refs.environmentCount.textContent = `${formatCount(environment.entries.length)} ${plural(environment.entries.length, 'variable')}`;
+        setInlineError(refs.environmentError, environment.error || '');
+
+        if (environment.loading && environment.entries.length === 0) {
+            refs.environmentList.replaceChildren(createLoadingState('Loading environment variables...'));
+            return;
+        }
+
+        if (environment.entries.length === 0) {
+            refs.environmentList.replaceChildren(createEmptyState(
+                'key',
+                'No variables saved',
+                'Add MAILBRIDGE_PROBE_PASSWORD so the browser can fill the mail.com password during sign-in.'
+            ));
+            return;
+        }
+
+        const busy = environment.busy === true || environment.loading === true;
+        const rows = environment.entries.map((entry) => {
+            const name = String(entry.name || '');
+            const readable = entry.readable === true;
+            const row = element('div', 'environment-row');
+            const main = element('div', 'environment-variable-main');
+            const nameLine = element('div', 'environment-name-line');
+            nameLine.append(
+                element('span', 'environment-name', name),
+                createStatusBadge(readable ? 'Saved' : 'Needs re-entry', readable ? 'success' : 'warning')
+            );
+            const updatedText = `Updated ${formatDate(entry.updatedUtc, 'unknown')}`;
+            const updated = element('div', 'environment-updated', updatedText);
+            updated.title = updatedText;
+            main.append(nameLine, updated);
+
+            const actions = element('div', 'environment-actions');
+            if (!readable) {
+                actions.append(createButton({
+                    label: 'Re-enter',
+                    iconName: 'key',
+                    className: 'button button-small',
+                    disabled: busy,
+                    onClick: () => {
+                        refs.environmentName.value = name;
+                        refs.environmentValue.value = '';
+                        refs.environmentValue.focus();
+                    }
+                }));
+            }
+            actions.append(createButton({
+                label: 'Remove',
+                iconName: 'trash',
+                className: 'button button-danger-ghost button-small',
+                disabled: busy,
+                onClick: () => removeEnvironmentVariable(name)
+            }));
+            row.append(main, actions);
+            return row;
+        });
+        refs.environmentList.replaceChildren(...rows);
+    }
+
+    function openEnvironmentDialog(account) {
+        const accountId = String(account.id || '');
+        if (!accountId) {
+            return;
+        }
+        state.environmentRequest += 1;
+        state.environment = {
+            accountId,
+            address: String(account.address || account.displayName || 'Account'),
+            entries: [],
+            loading: true,
+            busy: false,
+            error: null
+        };
+        refs.environmentForm.reset();
+        refs.environmentName.value = '';
+        refs.environmentValue.value = '';
+        renderEnvironment();
+        refs.environmentDialog.showModal();
+        syncBusyStates();
+        void loadEnvironment();
+    }
+
+    async function loadEnvironment() {
+        const environment = state.environment;
+        if (!environment) {
+            return;
+        }
+        const requestId = ++state.environmentRequest;
+        environment.loading = true;
+        environment.error = null;
+        renderEnvironment();
+        syncBusyStates();
+        try {
+            const { response, data } = await fetchJson(`/api/v1/accounts/${encodeURIComponent(environment.accountId)}/environment`);
+            if (requestId !== state.environmentRequest || state.environment !== environment) {
+                return;
+            }
+            if (!response.ok) {
+                throw new Error(responseMessage(data) || `Environment request failed with HTTP ${response.status}.`);
+            }
+            if (!Array.isArray(data)) {
+                throw new Error('The environment response was not valid.');
+            }
+            environment.entries = data;
+            environment.error = null;
+        } catch (error) {
+            if (requestId !== state.environmentRequest || state.environment !== environment) {
+                return;
+            }
+            environment.error = errorMessage(error);
+        } finally {
+            if (requestId === state.environmentRequest && state.environment === environment) {
+                environment.loading = false;
+                renderEnvironment();
+                syncBusyStates();
+            }
+        }
+    }
+
+    async function handleEnvironmentSubmit(event) {
+        event.preventDefault();
+        const environment = state.environment;
+        if (!environment || environment.busy || environment.loading) {
+            return;
+        }
+
+        const name = refs.environmentName.value.trim();
+        const value = refs.environmentValue.value;
+        if (!ENVIRONMENT_NAME_PATTERN.test(name)) {
+            environment.error = 'Use letters, digits and underscores for the variable name, starting with a letter or underscore.';
+            renderEnvironment();
+            refs.environmentName.focus();
+            return;
+        }
+        if (!value) {
+            environment.error = 'Enter a value for the environment variable.';
+            renderEnvironment();
+            refs.environmentValue.focus();
+            return;
+        }
+
+        environment.busy = true;
+        environment.error = null;
+        renderEnvironment();
+        syncBusyStates();
+        try {
+            const { response, data } = await fetchJson(
+                `/api/v1/accounts/${encodeURIComponent(environment.accountId)}/environment/${encodeURIComponent(name)}`,
+                {
+                    method: 'PUT',
+                    body: JSON.stringify({ value })
+                }
+            );
+            const succeeded = response.ok && data && data.succeeded === true;
+            if (!succeeded) {
+                throw new Error(responseMessage(data) || `The variable could not be saved (HTTP ${response.status}).`);
+            }
+            refs.environmentValue.value = '';
+            refs.environmentName.value = '';
+            showToast(responseMessage(data) || 'The environment variable was saved.', 'success');
+            environment.busy = false;
+            await loadEnvironment();
+        } catch (error) {
+            if (state.environment === environment) {
+                environment.error = errorMessage(error);
+            }
+        } finally {
+            if (state.environment === environment) {
+                environment.busy = false;
+                renderEnvironment();
+                syncBusyStates();
+            }
+        }
+    }
+
+    async function removeEnvironmentVariable(name) {
+        const environment = state.environment;
+        if (!environment || environment.busy || environment.loading) {
+            return;
+        }
+
+        environment.busy = true;
+        environment.error = null;
+        renderEnvironment();
+        syncBusyStates();
+        try {
+            const { response, data } = await fetchJson(
+                `/api/v1/accounts/${encodeURIComponent(environment.accountId)}/environment/${encodeURIComponent(name)}`,
+                { method: 'DELETE' }
+            );
+            const succeeded = response.ok && data && data.succeeded === true;
+            if (!succeeded) {
+                throw new Error(responseMessage(data) || `The variable could not be removed (HTTP ${response.status}).`);
+            }
+            showToast(responseMessage(data) || 'The environment variable was removed.', 'success');
+            environment.busy = false;
+            await loadEnvironment();
+        } catch (error) {
+            if (state.environment === environment) {
+                environment.error = errorMessage(error);
+            }
+        } finally {
+            if (state.environment === environment) {
+                environment.busy = false;
+                renderEnvironment();
+                syncBusyStates();
+            }
         }
     }
 
@@ -1151,6 +1841,12 @@
         }
         if (dialog === refs.removeDialog && state.removeAccount) {
             return state.pending.has(`account:${state.removeAccount.accountId}:remove`);
+        }
+        if (dialog === refs.restoreDialog) {
+            return state.restoreBusy === true;
+        }
+        if (dialog === refs.environmentDialog) {
+            return state.environment !== null && state.environment.busy === true;
         }
         return false;
     }
@@ -1526,6 +2222,17 @@
         refs.credentialForm.addEventListener('submit', (event) => void handleCredentialSubmit(event));
         refs.removeForm.addEventListener('submit', (event) => void handleRemoveAccount(event));
 
+        refs.backupCreate.addEventListener('click', () => void startBackup());
+        refs.backupRefresh.addEventListener('click', () => void loadBackups());
+        refs.backupFile.addEventListener('change', handleBackupFileChange);
+        refs.backupUpload.addEventListener('click', () => {
+            if (state.backupFile && !isBackupControlsBusy()) {
+                openRestoreDialog({ kind: 'upload', file: state.backupFile, name: state.backupFile.name });
+            }
+        });
+        refs.restoreForm.addEventListener('submit', (event) => void handleRestoreSubmit(event));
+        refs.environmentForm.addEventListener('submit', (event) => void handleEnvironmentSubmit(event));
+
         refs.togglePassword.addEventListener('click', () => {
             const showPassword = refs.credentialInput.type === 'password';
             refs.credentialInput.type = showPassword ? 'text' : 'password';
@@ -1565,6 +2272,21 @@
             state.removeAccount = null;
             setInlineError(refs.removeError, '');
         });
+        refs.restoreDialog.addEventListener('close', () => {
+            state.restore = null;
+            state.restoreBusy = false;
+            setInlineError(refs.restoreError, '');
+            syncBusyStates();
+        });
+        refs.environmentDialog.addEventListener('close', () => {
+            state.environmentRequest += 1;
+            state.environment = null;
+            refs.environmentForm.reset();
+            refs.environmentName.value = '';
+            refs.environmentValue.value = '';
+            renderEnvironment();
+            syncBusyStates();
+        });
         refs.foldersDialog.addEventListener('close', () => {
             state.folderRequest += 1;
             state.folderMessageRequest += 1;
@@ -1592,7 +2314,17 @@
             'toggle-password', 'toggle-password-label', 'remove-dialog', 'remove-form',
             'remove-address', 'remove-error', 'remove-confirm', 'folders-dialog',
             'folders-title', 'folders-subtitle', 'folder-list', 'folder-messages-title',
-            'folder-messages-subtitle', 'folder-messages-list'
+            'folder-messages-subtitle', 'folder-messages-list',
+            'backup-create', 'backup-refresh', 'backup-directory', 'backup-operation',
+            'backup-operation-kind', 'backup-operation-stage', 'backup-operation-percent',
+            'backup-progress', 'backup-progress-bar', 'backup-operation-message',
+            'backup-operation-files', 'backup-operation-bytes', 'backup-restore-note',
+            'backup-error', 'backup-count', 'backup-list', 'backup-file',
+            'backup-file-selection', 'backup-upload', 'restore-dialog', 'restore-form',
+            'restore-title', 'restore-target', 'restore-error', 'restore-confirm',
+            'environment-dialog', 'environment-account', 'environment-error',
+            'environment-count', 'environment-list', 'environment-form', 'environment-name',
+            'environment-value', 'environment-save'
         ];
         const refNames = {
             versionLabel: 'version-label',
@@ -1666,7 +2398,41 @@
             folderList: 'folder-list',
             folderMessagesTitle: 'folder-messages-title',
             folderMessagesSubtitle: 'folder-messages-subtitle',
-            folderMessagesList: 'folder-messages-list'
+            folderMessagesList: 'folder-messages-list',
+            backupCreate: 'backup-create',
+            backupRefresh: 'backup-refresh',
+            backupDirectory: 'backup-directory',
+            backupOperation: 'backup-operation',
+            backupOperationKind: 'backup-operation-kind',
+            backupOperationStage: 'backup-operation-stage',
+            backupOperationPercent: 'backup-operation-percent',
+            backupProgress: 'backup-progress',
+            backupProgressBar: 'backup-progress-bar',
+            backupOperationMessage: 'backup-operation-message',
+            backupOperationFiles: 'backup-operation-files',
+            backupOperationBytes: 'backup-operation-bytes',
+            backupRestoreNote: 'backup-restore-note',
+            backupError: 'backup-error',
+            backupCount: 'backup-count',
+            backupList: 'backup-list',
+            backupFile: 'backup-file',
+            backupFileSelection: 'backup-file-selection',
+            backupUpload: 'backup-upload',
+            restoreDialog: 'restore-dialog',
+            restoreForm: 'restore-form',
+            restoreTitle: 'restore-title',
+            restoreTarget: 'restore-target',
+            restoreError: 'restore-error',
+            restoreConfirm: 'restore-confirm',
+            environmentDialog: 'environment-dialog',
+            environmentAccount: 'environment-account',
+            environmentError: 'environment-error',
+            environmentCount: 'environment-count',
+            environmentList: 'environment-list',
+            environmentForm: 'environment-form',
+            environmentName: 'environment-name',
+            environmentValue: 'environment-value',
+            environmentSave: 'environment-save'
         };
 
         ids.forEach((id) => {
@@ -1679,15 +2445,30 @@
         });
     }
 
+    async function initialize() {
+        await loadBackups();
+        if (!isBackupControlsBusy()) {
+            await loadStatus();
+        }
+    }
+
     function init() {
         cacheRefs();
         bindEvents();
         render();
         renderLogs();
-        void loadStatus();
+        renderBackups();
+        renderEnvironment();
+        void initialize();
         void loadLogs({ manual: true });
         window.setInterval(() => void loadStatus(), POLL_INTERVAL_MS);
         window.setInterval(() => void loadLogs(), LOG_POLL_INTERVAL_MS);
+        window.setInterval(() => void pollBackupOperation(), BACKUP_POLL_INTERVAL_MS);
+        window.setInterval(() => {
+            if (!isBackupControlsBusy() && !document.hidden) {
+                void loadBackups();
+            }
+        }, BACKUP_LIST_POLL_INTERVAL_MS);
     }
 
     init();

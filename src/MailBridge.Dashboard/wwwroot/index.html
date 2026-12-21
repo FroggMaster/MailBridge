@@ -316,6 +316,74 @@
             </section>
         </div>
 
+        <section id="backups-section" class="panel backups-section" aria-labelledby="backups-title">
+            <div class="panel-heading backups-heading">
+                <div>
+                    <h2 id="backups-title">Backup and restore</h2>
+                    <p>Protect the local archive or restore it from a zip backup</p>
+                </div>
+                <div class="log-actions">
+                    <button id="backup-create" class="button button-primary button-compact" type="button">
+                        <svg class="icon" aria-hidden="true"><use href="#icon-plus"></use></svg>
+                        <span>Create backup</span>
+                    </button>
+                    <button id="backup-refresh" class="button button-compact" type="button">
+                        <svg class="icon" aria-hidden="true"><use href="#icon-restart"></use></svg>
+                        <span>Refresh</span>
+                    </button>
+                </div>
+            </div>
+            <div class="log-file-row backup-directory-row">
+                <span class="log-file-label">Backup folder</span>
+                <code id="backup-directory" class="log-file-path">Waiting for backup status</code>
+            </div>
+
+            <div id="backup-operation" class="backup-operation" aria-label="Backup operation" hidden>
+                <div class="backup-operation-top">
+                    <div>
+                        <strong id="backup-operation-kind">Backup in progress</strong>
+                        <p id="backup-operation-stage">Preparing files</p>
+                    </div>
+                    <strong id="backup-operation-percent" class="backup-operation-percent">Working</strong>
+                </div>
+                <div id="backup-progress" class="backup-progress" role="progressbar" aria-label="Backup operation progress" aria-valuemin="0" aria-valuemax="100">
+                    <span id="backup-progress-bar"></span>
+                </div>
+                <p id="backup-operation-message" class="backup-operation-message"></p>
+                <div class="backup-operation-details">
+                    <span id="backup-operation-files"></span>
+                    <span id="backup-operation-bytes"></span>
+                </div>
+                <p id="backup-restore-note" class="backup-restore-note" hidden>Restore stops the sync service and replaces the local archive.</p>
+            </div>
+            <p id="backup-error" class="inline-error backup-error" role="alert" hidden></p>
+
+            <div class="backup-content">
+                <div class="backup-list-panel">
+                    <div class="backup-list-heading">
+                        <h3>Recent backups</h3>
+                        <span id="backup-count" class="count-label">0 backups</span>
+                    </div>
+                    <div id="backup-list" class="backup-list">
+                        <div class="loading-state" role="status">Loading backups...</div>
+                    </div>
+                </div>
+                <aside class="backup-upload-panel" aria-labelledby="backup-upload-title">
+                    <h3 id="backup-upload-title">Restore from a zip file</h3>
+                    <p>Choose an archive on this computer. You will review the restore warning before it uploads.</p>
+                    <div class="field backup-file-field">
+                        <label for="backup-file">Zip archive</label>
+                        <input id="backup-file" class="backup-file-input" type="file" accept=".zip">
+                    </div>
+                    <p id="backup-file-selection" class="backup-file-selection">No zip file selected.</p>
+                    <button id="backup-upload" class="button button-small" type="button" disabled>
+                        <svg class="icon" aria-hidden="true"><use href="#icon-restart"></use></svg>
+                        <span>Restore from file</span>
+                    </button>
+                </aside>
+            </div>
+        </section>
+
         <section id="logs-section" class="panel logs-section" aria-labelledby="logs-title">
             <div class="panel-heading logs-heading">
                 <div>
@@ -416,6 +484,84 @@
                 </button>
             </div>
         </form>
+    </dialog>
+
+    <dialog id="restore-dialog" class="modal modal-small" aria-labelledby="restore-title">
+        <form id="restore-form" class="modal-shell">
+            <div class="modal-header">
+                <div>
+                    <p class="eyebrow danger-text">Replace local archive</p>
+                    <h2 id="restore-title">Restore backup?</h2>
+                </div>
+                <button class="icon-button" type="button" data-close-dialog aria-label="Close restore confirmation">
+                    <svg class="icon" aria-hidden="true"><use href="#icon-close"></use></svg>
+                </button>
+            </div>
+            <div class="modal-body">
+                <p id="restore-target" class="modal-account"></p>
+                <p class="modal-description">The sync service will be stopped. The local database, stored mail and certificates will be replaced.</p>
+                <ul class="restore-details">
+                    <li>Existing data is moved to a <code>pre-restore-&lt;timestamp&gt;</code> folder first.</li>
+                    <li>Browser profiles and logs are untouched.</li>
+                    <li>Browser sign-in may be needed again afterwards.</li>
+                </ul>
+                <p id="restore-error" class="inline-error" role="alert" hidden></p>
+            </div>
+            <div class="modal-footer">
+                <button class="button" type="button" data-close-dialog>Cancel</button>
+                <button id="restore-confirm" class="button button-danger" type="submit">
+                    <svg class="icon" aria-hidden="true"><use href="#icon-restart"></use></svg>
+                    <span>Restore backup</span>
+                </button>
+            </div>
+        </form>
+    </dialog>
+
+    <dialog id="environment-dialog" class="modal environment-modal" aria-labelledby="environment-title">
+        <div class="modal-shell">
+            <div class="modal-header">
+                <div>
+                    <p class="eyebrow">Account environment</p>
+                    <h2 id="environment-title">Environment variables</h2>
+                    <p id="environment-account" class="modal-subtitle"></p>
+                </div>
+                <button class="icon-button" type="button" data-close-dialog aria-label="Close environment variables">
+                    <svg class="icon" aria-hidden="true"><use href="#icon-close"></use></svg>
+                </button>
+            </div>
+            <div class="modal-body environment-body">
+                <p class="modal-description"><code>MAILBRIDGE_PROBE_PASSWORD</code> is the mail.com account password used to fill the sign-in form. Values are encrypted and never shown again.</p>
+                <p class="environment-note">Needs re-entry means the value was encrypted by another instance and must be re-entered.</p>
+                <p id="environment-error" class="inline-error" role="alert" hidden></p>
+
+                <div class="environment-list-heading">
+                    <h3>Saved variables</h3>
+                    <span id="environment-count" class="count-label">0 variables</span>
+                </div>
+                <div id="environment-list" class="environment-list"></div>
+
+                <form id="environment-form" class="environment-form">
+                    <h3>Add or replace a variable</h3>
+                    <div class="environment-fields">
+                        <div class="field">
+                            <label for="environment-name">Name</label>
+                            <input id="environment-name" name="name" type="text" list="environment-name-suggestions" placeholder="MAILBRIDGE_PROBE_PASSWORD" autocomplete="off" spellcheck="false" required>
+                            <datalist id="environment-name-suggestions">
+                                <option value="MAILBRIDGE_PROBE_PASSWORD"></option>
+                            </datalist>
+                        </div>
+                        <div class="field">
+                            <label for="environment-value">Value</label>
+                            <input id="environment-value" name="value" type="password" autocomplete="new-password" spellcheck="false" required>
+                        </div>
+                        <button id="environment-save" class="button button-primary" type="submit">
+                            <svg class="icon" aria-hidden="true"><use href="#icon-check"></use></svg>
+                            <span>Save</span>
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </div>
     </dialog>
 
     <dialog id="folders-dialog" class="modal modal-wide" aria-labelledby="folders-title">
