@@ -88,4 +88,17 @@ public interface IMailStore
 
     /// <summary>Adds or updates a forwarding rule.</summary>
     Task<ForwardingRule> UpsertForwardingRuleAsync(ForwardingRule rule, CancellationToken cancellationToken);
+
+    /// <summary>Lists the environment variables stored for an account, ordered by name, without their values.</summary>
+    Task<IReadOnlyList<AccountEnvironmentEntry>> ListAccountEnvironmentAsync(Guid accountId, CancellationToken cancellationToken);
+
+    /// <summary>Sets or replaces an environment variable for an account.</summary>
+    Task SetAccountEnvironmentAsync(Guid accountId, string name, string value, CancellationToken cancellationToken);
+
+    /// <summary>Removes an environment variable from an account.</summary>
+    /// <returns>Whether a variable with that name existed.</returns>
+    Task<bool> RemoveAccountEnvironmentAsync(Guid accountId, string name, CancellationToken cancellationToken);
+
+    /// <summary>Reads the decrypted value of an environment variable, or null when it is not set or cannot be decrypted.</summary>
+    Task<string?> GetAccountEnvironmentValueAsync(Guid accountId, string name, CancellationToken cancellationToken);
 }

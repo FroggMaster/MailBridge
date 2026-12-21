@@ -48,10 +48,10 @@ internal static class SelfCheck
 
             await store.InitializeAsync(cancellationToken).ConfigureAwait(false);
             Check(
-                "second initialize is a no-op that records two migrations",
+                "second initialize is a no-op that records three migrations",
                 Convert.ToInt64(
                     await QueryScalarAsync(databasePath, "SELECT COUNT(*) FROM schema_version;", cancellationToken).ConfigureAwait(false),
-                    CultureInfo.InvariantCulture) == 2);
+                    CultureInfo.InvariantCulture) == 3);
             Check(
                 "fresh store has no accounts",
                 (await store.ListAccountsAsync(cancellationToken).ConfigureAwait(false)).Count == 0);
@@ -496,6 +496,60 @@ internal static class SelfCheck
 
             Check("blob open throws a MailStoreException when the payload is missing", missingRejected);
 
+            Check(
+                "environment variable names are validated",
+                SqliteMailStore.IsValidAccountEnvironmentName("MAILBRIDGE_PROBE_PASSWORD")
+                && SqliteMailStore.IsValidAccountEnvironmentName("_custom")
+                && !SqliteMailStore.IsValidAccountEnvironmentName("1INVALID")
+                && !SqliteMailStore.IsValidAccountEnvironmentName("HAS-DASH")
+                && !SqliteMailStore.IsValidAccountEnvironmentName("")
+                && !SqliteMailStore.IsValidAccountEnvironmentName("HAS SPACE"));
+            bool invalidEnvironmentNameRejected = false;
+            try
+            {
+                await store.SetAccountEnvironmentAsync(account.Id, "not valid", "value", cancellationToken).ConfigureAwait(false);
+            }
+            catch (MailStoreException)
+            {
+                invalidEnvironmentNameRejected = true;
+            }
+
+            Check("setting an invalid environment variable name is rejected", invalidEnvironmentNameRejected);
+            await store.SetAccountEnvironmentAsync(account.Id, "mailbridge_probe_password", "provider-secret-value", cancellationToken).ConfigureAwait(false);
+            IReadOnlyList<AccountEnvironmentEntry> environmentEntries = await store
+                .ListAccountEnvironmentAsync(account.Id, cancellationToken)
+                .ConfigureAwait(false);
+            Check(
+                "account environment variables are listed by normalized name without their value",
+                environmentEntries is [var environmentEntry]
+                && environmentEntry.Name == "MAILBRIDGE_PROBE_PASSWORD"
+                && environmentEntry.Readable);
+            Check(
+                "account environment value is decrypted for the account",
+                await store.GetAccountEnvironmentValueAsync(account.Id, "MAILBRIDGE_PROBE_PASSWORD", cancellationToken).ConfigureAwait(false)
+                == "provider-secret-value");
+            string storedEnvironmentValue = (await QueryScalarAsync(
+                databasePath,
+                "SELECT value FROM account_environment WHERE name = 'MAILBRIDGE_PROBE_PASSWORD';",
+                cancellationToken).ConfigureAwait(false))?.ToString() ?? string.Empty;
+            Check(
+                "account environment value is encrypted at rest",
+                storedEnvironmentValue.StartsWith("v1:", StringComparison.Ordinal)
+                && !storedEnvironmentValue.Contains("provider-secret-value", StringComparison.Ordinal));
+            await store.SetAccountEnvironmentAsync(account.Id, "MAILBRIDGE_PROBE_PASSWORD", "replacement-secret", cancellationToken).ConfigureAwait(false);
+            Check(
+                "account environment value can be replaced",
+                await store.GetAccountEnvironmentValueAsync(account.Id, "MAILBRIDGE_PROBE_PASSWORD", cancellationToken).ConfigureAwait(false)
+                == "replacement-secret"
+                && (await store.ListAccountEnvironmentAsync(account.Id, cancellationToken).ConfigureAwait(false)).Count == 1);
+            await store.SetAccountEnvironmentAsync(account.Id, "CUSTOM_SETTING", "custom-value", cancellationToken).ConfigureAwait(false);
+            bool removedEnvironment = await store.RemoveAccountEnvironmentAsync(account.Id, "custom_setting", cancellationToken).ConfigureAwait(false);
+            Check(
+                "account environment value can be removed case insensitively",
+                removedEnvironment
+                && !await store.RemoveAccountEnvironmentAsync(account.Id, "CUSTOM_SETTING", cancellationToken).ConfigureAwait(false)
+                && await store.GetAccountEnvironmentValueAsync(account.Id, "CUSTOM_SETTING", cancellationToken).ConfigureAwait(false) is null);
+
             string certificateDirectory = Path.Combine(root, "certs");
             Directory.CreateDirectory(certificateDirectory);
             byte[] certificateBytes = Encoding.UTF8.GetBytes("-----BEGIN CERTIFICATE-----\nselftest\n-----END CERTIFICATE-----\n");
@@ -523,7 +577,7 @@ internal static class SelfCheck
                 File.Exists(backupArchive)
                 && createdBackup.Manifest.Format == BackupManager.FormatName
                 && createdBackup.Manifest.FormatVersion == BackupManager.CurrentFormatVersion
-                && createdBackup.Manifest.Migrations.Count == 2
+                && createdBackup.Manifest.Migrations.Count == 3
                 && createdBackup.Manifest.Counts.Accounts == 1
                 && createdBackup.Manifest.Counts.Folders == 2
                 && createdBackup.Manifest.Counts.Messages == expectedMessages
@@ -593,6 +647,21 @@ internal static class SelfCheck
             }
 
             Check("restored message content matches the original bytes", restoredContentMatches);
+            IReadOnlyList<AccountEnvironmentEntry> restoredEnvironment = await restoredStore
+                .ListAccountEnvironmentAsync(account.Id, cancellationToken)
+                .ConfigureAwait(false);
+            Check(
+                "restored environment variables from another instance need re-entry",
+                restoredEnvironment is [var restoredVariable]
+                && restoredVariable.Name == "MAILBRIDGE_PROBE_PASSWORD"
+                && !restoredVariable.Readable
+                && await restoredStore.GetAccountEnvironmentValueAsync(account.Id, "MAILBRIDGE_PROBE_PASSWORD", cancellationToken).ConfigureAwait(false) is null);
+            await restoredStore.SetAccountEnvironmentAsync(account.Id, "MAILBRIDGE_PROBE_PASSWORD", "new-instance-secret", cancellationToken).ConfigureAwait(false);
+            Check(
+                "a restored environment variable can be re-entered on the new instance",
+                await restoredStore.GetAccountEnvironmentValueAsync(account.Id, "MAILBRIDGE_PROBE_PASSWORD", cancellationToken).ConfigureAwait(false)
+                == "new-instance-secret"
+                && (await restoredStore.ListAccountEnvironmentAsync(account.Id, cancellationToken).ConfigureAwait(false)) is [var reentered] && reentered.Readable);
             byte[] restoredCertificate = await File.ReadAllBytesAsync(
                 Path.Combine(restoreRoot, "certs", "mailbridge-self-signed.pem"),
                 cancellationToken).ConfigureAwait(false);
@@ -675,6 +744,11 @@ internal static class SelfCheck
             Check(
                 "removing the account keeps the folders",
                 (await store.ListFoldersAsync(account.Id, cancellationToken).ConfigureAwait(false)).Count == 2);
+            Check(
+                "removing the account removes its environment variables",
+                Convert.ToInt64(
+                    await QueryScalarAsync(databasePath, "SELECT COUNT(*) FROM account_environment;", cancellationToken).ConfigureAwait(false),
+                    CultureInfo.InvariantCulture) == 0);
 
             await ExecuteSqlAsync(databasePath, "UPDATE schema_version SET checksum = 'tampered';", cancellationToken).ConfigureAwait(false);
             bool mismatchRejected = false;

@@ -59,6 +59,8 @@ internal static class TransportCommands
         options.Browser.Headed = !headless;
 
         await using MailComTransportFactory provider = new(options);
+        provider.BrowserSessions.EnvironmentProvider = (accountId, name, cancellationToken) =>
+            services.Store.GetAccountEnvironmentValueAsync(accountId, name, cancellationToken);
         provider.BrowserSessions.CodeProvider = ConsoleCodeProvider();
         if (headless)
         {
@@ -70,9 +72,21 @@ internal static class TransportCommands
             Console.WriteLine("Opening a browser window for " + account.Address + ".");
             Console.WriteLine("Sign in there; the window closes by itself once the mailbox has loaded. Press Ctrl+C to stop.");
         }
-        if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable(BrowserSession.PasswordEnvironmentVariable)))
+
+        string? accountPassword = await services.Store
+            .GetAccountEnvironmentValueAsync(account.Id, BrowserSession.PasswordEnvironmentVariable, cancellationToken)
+            .ConfigureAwait(false);
+        if (!string.IsNullOrEmpty(accountPassword))
         {
-            Console.WriteLine("The password is not filled automatically because " + BrowserSession.PasswordEnvironmentVariable + " is not set; enter it in the window.");
+            Console.WriteLine(
+                "The password is filled from the account environment variable " + BrowserSession.PasswordEnvironmentVariable
+                + ". It must be the mail.com account password; an app password is not accepted by the web login.");
+        }
+        else if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable(BrowserSession.PasswordEnvironmentVariable)))
+        {
+            Console.WriteLine(
+                "The password is not filled automatically because " + BrowserSession.PasswordEnvironmentVariable
+                + " is not set for the account or the process; enter it in the window.");
         }
         else
         {
@@ -202,6 +216,8 @@ internal static class TransportCommands
         options.Browser.Headed = headed ?? false;
 
         await using MailComTransportFactory provider = new(options);
+        provider.BrowserSessions.EnvironmentProvider = (accountId, name, cancellationToken) =>
+            services.Store.GetAccountEnvironmentValueAsync(accountId, name, cancellationToken);
         provider.BrowserSessions.CodeProvider = ConsoleCodeProvider();
         int exitCode = ExitSuccess;
 

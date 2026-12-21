@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using MailBridge.Core.Abstractions;
 using MailBridge.Core.Domain;
+using MailBridge.Core.Logging;
 using Microsoft.Data.Sqlite;
 
 namespace MailBridge.Storage;
@@ -266,6 +267,7 @@ public sealed class SqliteMailStore : IMailStore
     private readonly string _databasePath;
     private readonly string _connectionString;
     private readonly BlobStore _blobs;
+    private readonly AccountSecretProtector _secretProtector;
 
     /// <summary>Initializes a store that uses the given metadata database and payload store.</summary>
     /// <param name="databasePath">The path of the SQLite metadata database.</param>
@@ -276,6 +278,9 @@ public sealed class SqliteMailStore : IMailStore
         ArgumentNullException.ThrowIfNull(blobs);
         _databasePath = Path.GetFullPath(databasePath);
         _blobs = blobs;
+        string databaseDirectory = Path.GetDirectoryName(_databasePath)
+            ?? throw new MailStoreException("SqliteMailStore: the database path '" + databasePath + "' has no directory.");
+        _secretProtector = new AccountSecretProtector(Path.Combine(databaseDirectory, "secrets", "account-secrets.key"));
         SqliteConnectionStringBuilder builder = new()
         {
             DataSource = _databasePath,
@@ -934,6 +939,170 @@ public sealed class SqliteMailStore : IMailStore
     {
         ArgumentNullException.ThrowIfNull(message);
         return OpenContentAsync("OpenOutgoingContentAsync", message.AccountId, message.ContentHash, cancellationToken);
+    }
+
+    /// <summary>Checks whether a string is a valid per-account environment variable name.</summary>
+    /// <param name="name">The candidate name.</param>
+    /// <returns>Whether the trimmed name starts with a letter or underscore and contains only letters, digits and underscores.</returns>
+    public static bool IsValidAccountEnvironmentName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return false;
+        }
+
+        string trimmed = name.Trim();
+        if (trimmed.Length > 128)
+        {
+            return false;
+        }
+
+        for (int index = 0; index < trimmed.Length; index++)
+        {
+            char character = trimmed[index];
+            bool letter = character is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or '_';
+            bool digit = character is >= '0' and <= '9';
+            if (index == 0 ? !letter : !(letter || digit))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <inheritdoc/>
+    public Task<IReadOnlyList<AccountEnvironmentEntry>> ListAccountEnvironmentAsync(Guid accountId, CancellationToken cancellationToken)
+    {
+        return RunAsync<IReadOnlyList<AccountEnvironmentEntry>>(
+            "ListAccountEnvironmentAsync",
+            async (connection, ct) =>
+            {
+                await using SqliteCommand command = CreateCommand(
+                    connection,
+                    null,
+                    "SELECT name, value, updated_utc FROM account_environment WHERE account_id = @account_id ORDER BY name;");
+                Bind(command, "@account_id", FormatId(accountId));
+                await using SqliteDataReader reader = await command.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                List<AccountEnvironmentEntry> entries = [];
+                while (await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    string name = reader.GetString(0);
+                    string protectedValue = reader.GetString(1);
+                    DateTimeOffset updated = ParseTimestamp(reader.GetString(2));
+                    bool readable = _secretProtector.TryUnprotect(accountId, name, protectedValue, out _);
+                    entries.Add(new AccountEnvironmentEntry(name, readable, updated));
+                }
+
+                return entries;
+            },
+            cancellationToken);
+    }
+
+    /// <inheritdoc/>
+    public Task SetAccountEnvironmentAsync(Guid accountId, string name, string value, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        ArgumentNullException.ThrowIfNull(value);
+        if (!IsValidAccountEnvironmentName(name))
+        {
+            throw new MailStoreException(
+                "SetAccountEnvironmentAsync: '" + name + "' is not a valid environment variable name. Use letters, digits and underscores, starting with a letter or underscore.");
+        }
+
+        if (string.IsNullOrEmpty(value))
+        {
+            throw new MailStoreException("SetAccountEnvironmentAsync: an environment variable value is required.");
+        }
+
+        if (value.Length > 65536)
+        {
+            throw new MailStoreException("SetAccountEnvironmentAsync: the environment variable value is too long (the limit is 65536 characters).");
+        }
+
+        string normalizedName = NormalizeAccountEnvironmentName(name);
+        string protectedValue = _secretProtector.Protect(accountId, normalizedName, value);
+        return RunAsync(
+            "SetAccountEnvironmentAsync",
+            async (connection, ct) =>
+            {
+                await using SqliteCommand command = CreateCommand(
+                    connection,
+                    null,
+                    """
+                    INSERT INTO account_environment (account_id, name, value, updated_utc)
+                    VALUES (@account_id, @name, @value, @updated_utc)
+                    ON CONFLICT (account_id, name) DO UPDATE SET
+                        value = excluded.value,
+                        updated_utc = excluded.updated_utc;
+                    """);
+                Bind(command, "@account_id", FormatId(accountId));
+                Bind(command, "@name", normalizedName);
+                Bind(command, "@value", protectedValue);
+                Bind(command, "@updated_utc", FormatTimestamp(DateTimeOffset.UtcNow));
+                await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            },
+            cancellationToken);
+    }
+
+    /// <inheritdoc/>
+    public Task<bool> RemoveAccountEnvironmentAsync(Guid accountId, string name, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        string normalizedName = NormalizeAccountEnvironmentName(name);
+        return RunAsync(
+            "RemoveAccountEnvironmentAsync",
+            async (connection, ct) =>
+            {
+                await using SqliteCommand command = CreateCommand(
+                    connection,
+                    null,
+                    "DELETE FROM account_environment WHERE account_id = @account_id AND name = @name;");
+                Bind(command, "@account_id", FormatId(accountId));
+                Bind(command, "@name", normalizedName);
+                return await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false) > 0;
+            },
+            cancellationToken);
+    }
+
+    /// <inheritdoc/>
+    public Task<string?> GetAccountEnvironmentValueAsync(Guid accountId, string name, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        string normalizedName = NormalizeAccountEnvironmentName(name);
+        return RunAsync<string?>(
+            "GetAccountEnvironmentValueAsync",
+            async (connection, ct) =>
+            {
+                await using SqliteCommand command = CreateCommand(
+                    connection,
+                    null,
+                    "SELECT value FROM account_environment WHERE account_id = @account_id AND name = @name LIMIT 1;");
+                Bind(command, "@account_id", FormatId(accountId));
+                Bind(command, "@name", normalizedName);
+                object? result = await command.ExecuteScalarAsync(ct).ConfigureAwait(false);
+                if (result is not string protectedValue)
+                {
+                    return null;
+                }
+
+                if (_secretProtector.TryUnprotect(accountId, normalizedName, protectedValue, out string? value))
+                {
+                    return value;
+                }
+
+                MailBridgeLog.Warn(
+                    "Account",
+                    "The stored environment variable " + normalizedName
+                    + " could not be decrypted with this instance's account secret key and is ignored. Re-enter it for the account.");
+                return null;
+            },
+            cancellationToken);
+    }
+
+    private static string NormalizeAccountEnvironmentName(string name)
+    {
+        return name.Trim().ToUpperInvariant();
     }
 
     /// <inheritdoc/>

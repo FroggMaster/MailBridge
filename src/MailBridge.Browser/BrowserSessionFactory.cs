@@ -47,6 +47,12 @@ public sealed class BrowserSessionFactory : IAsyncDisposable
     /// </summary>
     public Func<Guid, CancellationToken, Task<string?>>? CodeProvider { get; set; }
 
+    /// <summary>
+    /// Resolves a per-account environment variable by account identifier and name, or null when none is
+    /// stored. The browser password lookup checks it before the process environment variable.
+    /// </summary>
+    public Func<Guid, string, CancellationToken, Task<string?>>? EnvironmentProvider { get; set; }
+
     /// <summary>Gets the authentication state of an account.</summary>
     /// <param name="accountId">The account identifier.</param>
     /// <returns>The state, or <see cref="LoginState.Unauthenticated"/> when no attempt has been made.</returns>
@@ -323,7 +329,7 @@ public sealed class BrowserSessionFactory : IAsyncDisposable
         BrowserSession? session = null;
         try
         {
-            session = new BrowserSession(accountId, emailAddress, _options, entry.StateMachine, _loginUrl, CodeProvider)
+            session = new BrowserSession(accountId, emailAddress, _options, entry.StateMachine, _loginUrl, CodeProvider, EnvironmentProvider)
             {
                 ClosedCallback = OnSessionClosed,
             };

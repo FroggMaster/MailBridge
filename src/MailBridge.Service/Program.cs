@@ -88,6 +88,8 @@ public static class Program
         AccountStateTracker tracker = new();
         ChallengeCoordinator challenges = new();
         MailBridge.Providers.MailCom.MailComTransportFactory mailCom = new(options);
+        mailCom.BrowserSessions.EnvironmentProvider = (accountId, name, cancellationToken) =>
+            store.GetAccountEnvironmentValueAsync(accountId, name, cancellationToken);
         mailCom.BrowserSessions.CodeProvider = async (accountId, cancellationToken) =>
         {
             // A headless sign-in reached a challenge page. The code comes from the operator through the

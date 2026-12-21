@@ -228,6 +228,12 @@ public sealed record OutgoingMessage(
     string? LastError,
     string? SubmissionId);
 
+/// <summary>An environment variable stored for one account, without its value.</summary>
+/// <param name="Name">The variable name, upper-cased.</param>
+/// <param name="Readable">Whether the stored value can be decrypted by this instance.</param>
+/// <param name="UpdatedUtc">When the value was last set.</param>
+public sealed record AccountEnvironmentEntry(string Name, bool Readable, DateTimeOffset UpdatedUtc);
+
 /// <summary>A forwarding rule.</summary>
 /// <param name="Id">The internal identifier.</param>
 /// <param name="AccountId">The account the rule belongs to.</param>

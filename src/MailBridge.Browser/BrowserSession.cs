@@ -11,9 +11,10 @@ namespace MailBridge.Browser;
 
 /// <summary>
 /// One Chromium instance for one account, launched with a persistent profile directory. The session opens
-/// the provider's login page, fills the address, fills the password from the
-/// <c>MAILBRIDGE_PROBE_PASSWORD</c> environment variable when it is set and otherwise leaves it to the
-/// operator, submits the login form, waits for the mailbox, and then stays open until it is closed.
+/// the provider's login page, fills the address, fills the password from the account's
+/// <c>MAILBRIDGE_PROBE_PASSWORD</c> environment variable when one is stored (falling back to the process
+/// environment variable) and otherwise leaves it to the operator, submits the login form, waits for the
+/// mailbox, and then stays open until it is closed.
 /// <para>
 /// The application obtains its own bearer tokens; <see cref="Tokens"/> reads them out of the network
 /// traffic and never requests a token itself. <see cref="CurrentUrl"/> exposes the URL so the caller can
@@ -48,6 +49,7 @@ public sealed class BrowserSession : IAsyncDisposable
     private readonly string _downloadDirectory;
     private readonly TokenWatcher _tokens;
     private readonly Func<Guid, CancellationToken, Task<string?>>? _codeProvider;
+    private readonly Func<Guid, string, CancellationToken, Task<string?>>? _environmentProvider;
 
     private IPlaywright? _playwright;
     private IBrowserContext? _context;
@@ -71,13 +73,18 @@ public sealed class BrowserSession : IAsyncDisposable
     /// returns the code to fill in, or null when no code will be supplied. It is never called for a headed
     /// session, where the operator completes the challenge in the window.
     /// </param>
+    /// <param name="environmentProvider">
+    /// Resolves a per-account environment variable by account identifier and name, or null when none is
+    /// stored. The password lookup checks it before the process environment variable.
+    /// </param>
     public BrowserSession(
         Guid accountId,
         string emailAddress,
         BrowserOptions options,
         LoginStateMachine? stateMachine = null,
         string? loginUrl = null,
-        Func<Guid, CancellationToken, Task<string?>>? codeProvider = null)
+        Func<Guid, CancellationToken, Task<string?>>? codeProvider = null,
+        Func<Guid, string, CancellationToken, Task<string?>>? environmentProvider = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         if (string.IsNullOrWhiteSpace(emailAddress))
@@ -91,6 +98,7 @@ public sealed class BrowserSession : IAsyncDisposable
         _stateMachine = stateMachine ?? new LoginStateMachine();
         _loginUrl = string.IsNullOrWhiteSpace(loginUrl) ? DefaultLoginUrl : loginUrl.Trim();
         _codeProvider = codeProvider;
+        _environmentProvider = environmentProvider;
 
         string profileRoot = ResolveProfileRoot(options.ProfileRoot);
         _accountDirectory = Path.Combine(profileRoot, accountId.ToString("N", CultureInfo.InvariantCulture));
@@ -822,17 +830,42 @@ public sealed class BrowserSession : IAsyncDisposable
             return true;
         }
 
-        string? password = Environment.GetEnvironmentVariable(PasswordEnvironmentVariable);
+        string? password = null;
+        string passwordSource = PasswordEnvironmentVariable;
+        if (_environmentProvider is not null)
+        {
+            try
+            {
+                password = await _environmentProvider(_accountId, PasswordEnvironmentVariable, cancellationToken).ConfigureAwait(false);
+                if (!string.IsNullOrEmpty(password))
+                {
+                    passwordSource = "the account environment variable " + PasswordEnvironmentVariable;
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                MailBridgeLog.Warn(
+                    NavigationUserAgentLogCategory,
+                    "The account environment variable " + PasswordEnvironmentVariable + " could not be read: " + ex.Message);
+            }
+        }
+
+        if (string.IsNullOrEmpty(password))
+        {
+            password = Environment.GetEnvironmentVariable(PasswordEnvironmentVariable);
+            passwordSource = PasswordEnvironmentVariable;
+        }
+
         if (string.IsNullOrEmpty(password))
         {
             MailBridgeLog.Info(
                 NavigationUserAgentLogCategory,
-                PasswordEnvironmentVariable + " is not set. The password and the login submission are left to the operator.");
+                PasswordEnvironmentVariable + " is not set for the account or the process. The password and the login submission are left to the operator.");
             return true;
         }
 
         await passwordField.FillAsync(password, new LocatorFillOptions { Timeout = 5000 }).ConfigureAwait(false);
-        MailBridgeLog.Info(NavigationUserAgentLogCategory, "Filled the password from " + PasswordEnvironmentVariable + " (value not logged).");
+        MailBridgeLog.Info(NavigationUserAgentLogCategory, "Filled the password from " + passwordSource + " (value not logged).");
         try
         {
             string formInfo = await passwordField.EvaluateAsync<string>(

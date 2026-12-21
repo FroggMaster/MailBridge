@@ -102,6 +102,9 @@ internal static class Program
                 case "code":
                     return await SendCodeAsync(services, options, arguments[1..], cancellation.Token).ConfigureAwait(false);
 
+                case "env":
+                    return await EnvironmentCommands.RunAsync(services, arguments[1..], cancellation.Token).ConfigureAwait(false);
+
                 default:
                     Console.Error.WriteLine("error: unknown command '" + arguments[0] + "'.");
                     PrintUsage(Console.Error);
@@ -265,6 +268,9 @@ internal static class Program
         writer.WriteLine("  mailbridge-cli backup create <archive.zip> [--force]");
         writer.WriteLine("  mailbridge-cli backup restore <archive.zip> [--force]");
         writer.WriteLine("  mailbridge-cli backup verify <archive.zip>");
+        writer.WriteLine("  mailbridge-cli env list <address>");
+        writer.WriteLine("  mailbridge-cli env set <address> <NAME>");
+        writer.WriteLine("  mailbridge-cli env remove <address> <NAME>");
         writer.WriteLine();
         writer.WriteLine("Global option:");
         writer.WriteLine("  --data-dir <dir>   The data directory. Defaults to " + MailBridgePaths.DataDirectoryEnvironmentVariable + " or the platform location.");
@@ -274,6 +280,8 @@ internal static class Program
         writer.WriteLine("pre-restore folder first. Browser profiles and logs are not included in a backup.");
         writer.WriteLine();
         writer.WriteLine("The local protocol password is read from " + PasswordEnvironmentVariable + " when set, otherwise prompted for.");
+        writer.WriteLine("The env set value is read from " + EnvironmentCommands.ValueEnvironmentVariable + " when set, otherwise prompted for.");
+        writer.WriteLine("MAILBRIDGE_PROBE_PASSWORD is the mail.com account password used to fill the sign-in form.");
         writer.WriteLine("The account address may be given as the address or as the account identifier.");
         writer.Flush();
     }
@@ -283,10 +291,11 @@ internal static class Program
 
     /// <summary>Reads a secret the way the commands expect: from the environment, or from a masked prompt.</summary>
     /// <param name="prompt">The prompt shown when input is interactive.</param>
+    /// <param name="environmentVariable">The environment variable to read, or the local password variable when omitted.</param>
     /// <returns>The secret, or null when none was given.</returns>
-    internal static string? ReadSecret(string prompt)
+    internal static string? ReadSecret(string prompt, string? environmentVariable = null)
     {
-        string? fromEnvironment = Environment.GetEnvironmentVariable(PasswordEnvironmentVariable);
+        string? fromEnvironment = Environment.GetEnvironmentVariable(environmentVariable ?? PasswordEnvironmentVariable);
         if (!string.IsNullOrEmpty(fromEnvironment))
         {
             return fromEnvironment;

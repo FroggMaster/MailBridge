@@ -1374,6 +1374,29 @@ public static class SelfCheck
             return Task.FromResult(rule);
         }
 
+        public Task<IReadOnlyList<AccountEnvironmentEntry>> ListAccountEnvironmentAsync(Guid accountId, CancellationToken cancellationToken)
+        {
+            lock (_gate)
+            {
+                return Task.FromResult<IReadOnlyList<AccountEnvironmentEntry>>([]);
+            }
+        }
+
+        public Task SetAccountEnvironmentAsync(Guid accountId, string name, string value, CancellationToken cancellationToken)
+        {
+            return Task.CompletedTask;
+        }
+
+        public Task<bool> RemoveAccountEnvironmentAsync(Guid accountId, string name, CancellationToken cancellationToken)
+        {
+            return Task.FromResult(false);
+        }
+
+        public Task<string?> GetAccountEnvironmentValueAsync(Guid accountId, string name, CancellationToken cancellationToken)
+        {
+            return Task.FromResult<string?>(null);
+        }
+
         private uint AllocateUidLocked(Guid folderId)
         {
             int folderIndex = _folders.FindIndex(folder => folder.Id == folderId);
