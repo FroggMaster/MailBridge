@@ -2206,6 +2206,16 @@ h3 {
     margin-top: 12px;
 }
 
+.environment-password-fields {
+    grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.environment-password-note {
+    margin-top: 8px;
+    color: var(--muted);
+    font-size: 0.72rem;
+}
+
 @keyframes backup-indeterminate {
     from {
         transform: translateX(-110%);
