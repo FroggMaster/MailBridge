@@ -56,9 +56,9 @@ internal static class BackupCommands
         string[] args,
         CancellationToken cancellationToken)
     {
-        if (!TryParseArchiveArguments(args, out string? archive, out bool force))
+        if (!TryParseArchiveArguments(args, allowIncludeSecrets: true, out string? archive, out bool force, out bool includeSecrets))
         {
-            Console.Error.WriteLine("error: usage: backup create <archive.zip> [--force].");
+            Console.Error.WriteLine("error: usage: backup create <archive.zip> [--force] [--include-secrets].");
             return ExitUsage;
         }
 
@@ -68,7 +68,7 @@ internal static class BackupCommands
         await store.InitializeAsync(cancellationToken).ConfigureAwait(false);
 
         BackupSummary summary = await manager
-            .CreateAsync(archive!, force, ApplicationServices.ProductVersion, cancellationToken)
+            .CreateAsync(archive!, force, ApplicationServices.ProductVersion, cancellationToken, includeSecrets: includeSecrets)
             .ConfigureAwait(false);
         BackupManifest manifest = summary.Manifest;
         Console.WriteLine("Backup written to " + summary.ArchivePath + " (" + FormatBytes(summary.ArchiveBytes) + ").");
@@ -83,9 +83,25 @@ internal static class BackupCommands
             + manifest.Counts.BlobFiles.ToString("N0", CultureInfo.InvariantCulture) + " payload files ("
             + FormatBytes(manifest.Counts.BlobBytes) + "), "
             + manifest.Counts.CertificateFiles.ToString("N0", CultureInfo.InvariantCulture) + " certificate file(s).");
-        Console.WriteLine(
-            "The archive contains your mail, account settings (including the local protocol password hash) and the server certificate private key. "
-            + "Browser profiles and logs are not included. Store the archive securely.");
+        if (manifest.IncludesSecretsKey)
+        {
+            Console.WriteLine(
+                "The archive contains your mail, account settings, the server certificate private key and the per-instance account secrets key. "
+                + "Anyone with this archive can decrypt stored environment variables, including the mail.com password. "
+                + "Browser profiles and logs are not included. Store the archive securely.");
+        }
+        else
+        {
+            Console.WriteLine(
+                "The archive contains your mail, account settings (including the local protocol password hash) and the server certificate private key. "
+                + "Browser profiles and logs are not included. Store the archive securely.");
+            if (includeSecrets)
+            {
+                Console.WriteLine(
+                    "No per-instance account secrets key exists in this data directory yet, so the archive does not include one.");
+            }
+        }
+
         return ExitSuccess;
     }
 
@@ -96,7 +112,7 @@ internal static class BackupCommands
         string[] args,
         CancellationToken cancellationToken)
     {
-        if (!TryParseArchiveArguments(args, out string? archive, out bool force))
+        if (!TryParseArchiveArguments(args, allowIncludeSecrets: false, out string? archive, out bool force, out _))
         {
             Console.Error.WriteLine("error: usage: backup restore <archive.zip> [--force].");
             return ExitUsage;
@@ -122,6 +138,12 @@ internal static class BackupCommands
         if (summary.PreRestoreDirectory is not null)
         {
             Console.WriteLine("The previous data was moved to " + summary.PreRestoreDirectory + ".");
+        }
+
+        if (manifest.IncludesSecretsKey)
+        {
+            Console.WriteLine(
+                "The archive's per-instance account secrets key replaced the local key, so stored environment variables from the backup are readable again.");
         }
 
         Console.WriteLine(
@@ -151,18 +173,34 @@ internal static class BackupCommands
             + manifest.Counts.BlobFiles.ToString("N0", CultureInfo.InvariantCulture) + " payload files ("
             + FormatBytes(manifest.Counts.BlobBytes) + "), "
             + manifest.Counts.CertificateFiles.ToString("N0", CultureInfo.InvariantCulture) + " certificate file(s).");
+        if (manifest.IncludesSecretsKey)
+        {
+            Console.WriteLine(
+                "The archive includes the per-instance account secrets key under secrets/account-secrets.key. Anyone with it can decrypt stored environment variables.");
+        }
+
         return ExitSuccess;
     }
 
-    private static bool TryParseArchiveArguments(string[] args, out string? archive, out bool force)
+    private static bool TryParseArchiveArguments(
+        string[] args,
+        bool allowIncludeSecrets,
+        out string? archive,
+        out bool force,
+        out bool includeSecrets)
     {
         archive = null;
         force = false;
+        includeSecrets = false;
         foreach (string argument in args)
         {
             if (string.Equals(argument, "--force", StringComparison.OrdinalIgnoreCase))
             {
                 force = true;
+            }
+            else if (allowIncludeSecrets && string.Equals(argument, "--include-secrets", StringComparison.OrdinalIgnoreCase))
+            {
+                includeSecrets = true;
             }
             else if (argument.StartsWith("--", StringComparison.Ordinal))
             {
