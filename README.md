@@ -123,12 +123,18 @@ stored message and attachment payload and the server certificates. The database
 is snapshotted through SQLite's online backup API, so the backup can run while
 the service is syncing. `backup verify` extracts the archive to a temporary
 directory and checks every entry against its SHA-256 checksum, the manifest
-counts and the database integrity.
+counts and the database integrity. The per-instance account secrets key
+(`secrets/account-secrets.key`) is left out unless `--include-secrets` is passed,
+so the default archive cannot decrypt stored environment variables.
 
 ```powershell
 # Write and check a backup of the default data directory.
 & $cli backup create C:\backups\mailbridge-2026-12-21.zip
 & $cli backup verify C:\backups\mailbridge-2026-12-21.zip
+
+# Include the account secrets key so stored environment variables survive
+# restoring on another instance. The archive can then decrypt them.
+& $cli backup create C:\backups\mailbridge-with-secrets.zip --include-secrets
 
 # Import it on another instance: point --data-dir at that instance's directory.
 & $cli backup restore C:\backups\mailbridge-2026-12-21.zip --data-dir D:\MailBridgeData
@@ -140,29 +146,43 @@ its database is open. Restoring replaces the database, stored payloads and
 certificates. If the target already holds data the restore is refused unless
 `--force` is passed, and with `--force` the existing data is moved into a
 `pre-restore-<timestamp>` folder inside the data directory first (logs and
-browser profiles are left alone).
+browser profiles are left alone). When the archive includes the account secrets
+key, the restore also replaces `<data-dir>/secrets/account-secrets.key` and moves
+the previous key into the pre-restore folder, so the environment values from
+the backup are readable again. An archive without the key leaves the target's
+existing key untouched.
 
 Browser profiles are not part of a backup, so a restored instance has no
 signed-in session and needs `mailbridge-cli login <address>` before it can
 sync; the
 account rows, the local protocol password hash and the IMAP/SMTP certificate
 are restored, so mail clients keep working. The archive contains the mailbox,
-the account settings and the certificate private key, so store it securely.
-Use `--force` on `backup create` to overwrite an existing archive.
+the account settings and the certificate private key, so store it securely; an
+archive created with `--include-secrets` also contains the account secrets key,
+so anyone who gets it can decrypt stored environment variables, including the
+mail.com password. Use `--force` on `backup create` to overwrite an existing
+archive.
 
 The dashboard's **Backup and restore** panel drives the same archive format:
 
 - **Create backup** starts a background backup in the backup folder
   (`<data-dir>/backups` by default) and shows file and byte progress. Recent
   backups are listed with their manifest counts and any archive that cannot be
-  read.
+  read; backups that include the account secrets key are marked **Includes
+  secrets key**. The **Include the account secrets key** checkbox is off by
+  default; when it is ticked, creating a backup first opens a confirmation that
+  warns the archive can decrypt stored environment variables, including the
+  mail.com password.
 - **Restore** on a listed backup, or **Restore from file** with a zip chosen on
   the computer, first asks for confirmation. The dashboard stops the sync
   service, verifies the archive in a staging folder, moves the current
   database, stored payloads and certificates into a
   `pre-restore-<timestamp>` folder, applies the restore, applies any pending
   schema migrations and restarts the sync service if it was running before.
-  Browser profiles and logs are left alone.
+  Browser profiles and logs are left alone. When the selected backup includes
+  the account secrets key, the confirmation warns that the restore replaces the
+  local key; the previous key moves into the pre-restore folder with the old
+  data and the backed-up environment variables become readable again.
 - While a restore runs, other dashboard API calls answer HTTP 503, and the
   dashboard's service and backup controls are disabled until the operation
   finishes. A restore that fails validation leaves the existing data in place
@@ -193,10 +213,14 @@ The dashboard's **Environment** button on an account card does the same over
 may contain letters, digits and underscores, starting with a letter or
 underscore. Values are encrypted at rest with AES-256-GCM using a per-instance
 key stored at `<data-dir>/secrets/account-secrets.key`; the API never returns
-a value. The key is not part of any backup, so entries restored into an
+a value. The key is left out of backups by default, so entries restored into an
 instance with a different key show **Needs re-entry** (`readable: false`)
 until the value is entered again. Restoring on the same instance keeps the
-existing key and its values readable.
+existing key and its values readable. Pass `--include-secrets` to `backup create`
+or tick **Include the account secrets key** in the dashboard to include the key
+in an archive; restoring that archive replaces the target's key and makes the
+backed-up values readable again, but anyone with the archive can decrypt them,
+including the mail.com password.
 
 ### What the service exposes
 
