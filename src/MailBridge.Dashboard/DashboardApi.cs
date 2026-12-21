@@ -494,6 +494,21 @@ public static class DashboardApi
             return Results.Json(result, statusCode: result.Started ? 200 : 409);
         });
 
+        app.MapDelete("/api/v1/backups/{name}", (string name) =>
+        {
+            BackupDeleteResult result = backups.DeleteBackup(name);
+            int statusCode = result.Outcome switch
+            {
+                BackupDeleteOutcome.Removed => StatusCodes.Status200OK,
+                BackupDeleteOutcome.InvalidName => StatusCodes.Status400BadRequest,
+                BackupDeleteOutcome.NotFound => StatusCodes.Status404NotFound,
+                BackupDeleteOutcome.Busy => StatusCodes.Status409Conflict,
+                _ => StatusCodes.Status500InternalServerError,
+            };
+
+            return Results.Json(new { removed = result.Removed, message = result.Message }, statusCode: statusCode);
+        });
+
         app.MapPost("/api/v1/backups/{name}/restore", (string name, RestoreConfirmation? request, CancellationToken ct) =>
         {
             if (request is null || !request.Confirm)

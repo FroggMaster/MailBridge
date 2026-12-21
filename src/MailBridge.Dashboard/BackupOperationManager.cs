@@ -7,6 +7,24 @@ using Microsoft.Data.Sqlite;
 
 namespace MailBridge.Dashboard;
 
+/// <summary>The outcome of an attempt to remove a backup archive from the backup folder.</summary>
+internal enum BackupDeleteOutcome
+{
+    Removed,
+    InvalidName,
+    NotFound,
+    Busy,
+    Failed,
+}
+
+/// <summary>The outcome of removing a backup archive.</summary>
+/// <param name="Outcome">Whether the archive was removed and, if not, why.</param>
+/// <param name="Message">A human readable outcome message.</param>
+internal sealed record BackupDeleteResult(BackupDeleteOutcome Outcome, string Message)
+{
+    internal bool Removed => Outcome == BackupDeleteOutcome.Removed;
+}
+
 /// <summary>The outcome of an attempt to start a backup or restore operation.</summary>
 /// <param name="Started">Whether the operation started.</param>
 /// <param name="Message">A human readable outcome message.</param>
@@ -251,6 +269,39 @@ internal sealed class BackupOperationManager
 
         path = candidate;
         return true;
+    }
+
+    internal BackupDeleteResult DeleteBackup(string? name)
+    {
+        if (!TryResolveBackupName(name, out string archivePath))
+        {
+            return new BackupDeleteResult(BackupDeleteOutcome.InvalidName, "The backup name is not valid.");
+        }
+
+        lock (_gate)
+        {
+            if (_current is { Status: OperationState.Running })
+            {
+                return new BackupDeleteResult(BackupDeleteOutcome.Busy, "Another backup or restore operation is already running.");
+            }
+
+            if (!File.Exists(archivePath))
+            {
+                return new BackupDeleteResult(BackupDeleteOutcome.NotFound, "The backup archive was not found.");
+            }
+
+            try
+            {
+                File.Delete(archivePath);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return new BackupDeleteResult(BackupDeleteOutcome.Failed, "The backup archive could not be removed: " + ex.Message);
+            }
+        }
+
+        MailBridgeLog.Info("Backup", "Dashboard backup removed " + archivePath + ".");
+        return new BackupDeleteResult(BackupDeleteOutcome.Removed, "Backup removed: " + Path.GetFileName(archivePath) + ".");
     }
 
     internal BackupStartResult StartRestoreFromArchive(string archivePath, string archiveName)
