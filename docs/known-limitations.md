@@ -86,7 +86,7 @@ safe to run unattended.
 | Limitation | Detail |
 | --- | --- |
 | Login is interactive | The account has two-factor authentication, so the bridge cannot log in unattended. It enters a state that needs the operator, who completes the second factor in a headed browser. The session is then reused until the provider ends it. |
-| No automatic re-login after an expiry | A failed login stops the account. Repeated wrong passwords cause an IP block keyed to the address, so a retry loop reliably turns a recoverable session expiry into an outage. |
+| No automatic re-login after an expiry | A failed login stops the account. Repeated wrong passwords cause an IP block keyed to the address, so a retry loop reliably turns a recoverable session expiry into an outage. The account therefore waits for the operator: the failure is written to the log once, an unchanged failure stays quiet for fifteen minutes, and the log says that the account needs a person. The recovery is `mailbridge-cli login <address>` followed by a restart of the sync service, which signs in again on its own when the account password is stored. |
 | The initial archive is date-limited | The first synchronisation covers a configurable window, 12 months by default, and it is metadata-first with a paced body fetch. A full backfill is a separate, explicitly confirmed operation. |
 | Forwarding covers new mail only | A rule forwards messages received after it was activated. Forwarding the archive is a separate operation with a preview, a cap and a stop control. |
 | Sending is capped | At most 10 messages per hour and 50 per day per account, shared between direct sends and forwards. The excess is queued rather than dropped. |

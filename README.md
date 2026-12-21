@@ -104,6 +104,29 @@ attaches to its loopback control endpoint on port 18081.
 On Linux use `src/MailBridge.Cli/bin/Release/net10.0/mailbridge-cli` and
 `src/MailBridge.Service/bin/Release/net10.0/mailbridge` in the same way.
 
+### When the provider session ends
+
+mail.com ends a webmail session after some hours. When that happens the sync
+service cannot read the mailbox any more and the account is moved to the state
+that needs the operator. The service never signs in again by itself, because a
+retry loop after a wrong password ends in an IP block for the address.
+
+The failure is written to the log once. An unchanged failure then stays quiet
+for fifteen minutes, so the log is not filled with the same line on every pass,
+and the account card in the dashboard shows the error and the state. The
+recovery is:
+
+```powershell
+# Sign in again in a browser window, with the second factor if the account has one.
+& $cli login you@example.com
+
+# Restart the sync service so it signs in again with the stored password.
+# The dashboard can do this with Stop and Start in the service controls.
+```
+
+A restart of the sync service on its own is enough when the account password
+is stored, because the service signs in automatically with it.
+
 ### Connecting Thunderbird
 
 | Setting | Value |

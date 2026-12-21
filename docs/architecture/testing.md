@@ -198,6 +198,10 @@ verification notes.
 - An authentication failure produces exactly one login attempt, and the
   account then enters the state that needs an operator (`NeedsOperator`).
 - An expired session never triggers a login.
+- A refused automatic attempt keeps the reason that says what happened, so the
+  operator is not told that an attempt started.
+- A failure that repeats unchanged is reported once and then stays quiet until
+  the repeat interval has passed; a failure that changed is reported again.
 - An account with two-factor authentication never attempts a login without an
   operator present.
 - A forwarding rule activated at a given time forwards a message received
