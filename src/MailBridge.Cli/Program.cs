@@ -70,6 +70,13 @@ internal static class Program
                 return ExitSuccess;
             }
 
+            if (command == "backup")
+            {
+                // The backup commands work on the data directory files directly; a restore must not open or
+                // initialize the target database before replacing it.
+                return await BackupCommands.RunAsync(options, paths, arguments[1..], cancellation.Token).ConfigureAwait(false);
+            }
+
             BlobStore blobs = new(paths.MessagesDirectory);
             SqliteMailStore store = new(paths.DatabasePath, blobs);
             await store.InitializeAsync(cancellation.Token).ConfigureAwait(false);
@@ -255,9 +262,16 @@ internal static class Program
         writer.WriteLine("  mailbridge-cli sync [<address>] [--max <messages per folder>] [--days <initial window>]");
         writer.WriteLine("  mailbridge-cli login <address> [--headless]");
         writer.WriteLine("  mailbridge-cli code <email> <2facode>");
+        writer.WriteLine("  mailbridge-cli backup create <archive.zip> [--force]");
+        writer.WriteLine("  mailbridge-cli backup restore <archive.zip> [--force]");
+        writer.WriteLine("  mailbridge-cli backup verify <archive.zip>");
         writer.WriteLine();
         writer.WriteLine("Global option:");
         writer.WriteLine("  --data-dir <dir>   The data directory. Defaults to " + MailBridgePaths.DataDirectoryEnvironmentVariable + " or the platform location.");
+        writer.WriteLine();
+        writer.WriteLine("backup create can run while the service is running. backup restore requires the service and dashboard to be stopped,");
+        writer.WriteLine("replaces the database, stored mail and certificates in the data directory, and moves any existing data to a");
+        writer.WriteLine("pre-restore folder first. Browser profiles and logs are not included in a backup.");
         writer.WriteLine();
         writer.WriteLine("The local protocol password is read from " + PasswordEnvironmentVariable + " when set, otherwise prompted for.");
         writer.WriteLine("The account address may be given as the address or as the account identifier.");

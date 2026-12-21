@@ -7,13 +7,15 @@ namespace MailBridge.Core.Abstractions;
 /// <param name="Version">The version of the sync service.</param>
 /// <param name="Accounts">The runtime state of each account.</param>
 /// <param name="Listeners">The protocol listeners and whether they are up.</param>
+/// <param name="DataDirectory">The data directory the service is using, when the service reports it.</param>
 public sealed record SyncServiceStatus(
     int ProcessId,
     DateTimeOffset StartedUtc,
     long UptimeSeconds,
     string Version,
     IReadOnlyList<SyncAccountState> Accounts,
-    IReadOnlyList<ListenerStatus> Listeners);
+    IReadOnlyList<ListenerStatus> Listeners,
+    string? DataDirectory = null);
 
 /// <summary>The runtime state of one account, as the sync service reports it.</summary>
 /// <param name="Id">The account identifier.</param>

@@ -23,13 +23,15 @@ public static class ControlApi
     /// <param name="syncWorker">The synchronisation worker.</param>
     /// <param name="challenges">The pending second factor code coordinator.</param>
     /// <param name="listeners">The protocol listeners.</param>
+    /// <param name="dataDirectory">The data directory the service is using.</param>
     public static void Map(
         WebApplication app,
         ApplicationServices services,
         RuntimeState runtime,
         SyncWorker syncWorker,
         ChallengeCoordinator challenges,
-        IReadOnlyList<IProtocolListener> listeners)
+        IReadOnlyList<IProtocolListener> listeners,
+        string dataDirectory)
     {
         ConcurrentDictionary<Guid, byte> runningPasses = new();
 
@@ -59,7 +61,8 @@ public static class ControlApi
                 (long)(now - runtime.StartedUtc).TotalSeconds,
                 ApplicationServices.ProductVersion,
                 states,
-                listenerStatuses));
+                listenerStatuses,
+                dataDirectory));
         });
 
         app.MapPost("/control/stop", (IHostApplicationLifetime lifetime) =>

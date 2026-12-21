@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using MailBridge.Core.Abstractions;
@@ -494,6 +495,175 @@ internal static class SelfCheck
             }
 
             Check("blob open throws a MailStoreException when the payload is missing", missingRejected);
+
+            string certificateDirectory = Path.Combine(root, "certs");
+            Directory.CreateDirectory(certificateDirectory);
+            byte[] certificateBytes = Encoding.UTF8.GetBytes("-----BEGIN CERTIFICATE-----\nselftest\n-----END CERTIFICATE-----\n");
+            await File.WriteAllBytesAsync(
+                Path.Combine(certificateDirectory, "mailbridge-self-signed.pem"),
+                certificateBytes,
+                cancellationToken).ConfigureAwait(false);
+
+            string backupArchive = Path.Combine(root, "backup.zip");
+            BackupManager backupManager = new(root, databasePath, blobRoot);
+            BackupSummary createdBackup = await backupManager
+                .CreateAsync(backupArchive, overwrite: false, "0.1.0", cancellationToken)
+                .ConfigureAwait(false);
+            long expectedMessages = Convert.ToInt64(
+                await QueryScalarAsync(databasePath, "SELECT COUNT(*) FROM messages;", cancellationToken).ConfigureAwait(false),
+                CultureInfo.InvariantCulture);
+            long expectedAttachments = Convert.ToInt64(
+                await QueryScalarAsync(databasePath, "SELECT COUNT(*) FROM attachments;", cancellationToken).ConfigureAwait(false),
+                CultureInfo.InvariantCulture);
+            long expectedOutgoing = Convert.ToInt64(
+                await QueryScalarAsync(databasePath, "SELECT COUNT(*) FROM outgoing_queue;", cancellationToken).ConfigureAwait(false),
+                CultureInfo.InvariantCulture);
+            Check(
+                "backup create writes an archive with the manifest counts",
+                File.Exists(backupArchive)
+                && createdBackup.Manifest.Format == BackupManager.FormatName
+                && createdBackup.Manifest.FormatVersion == BackupManager.CurrentFormatVersion
+                && createdBackup.Manifest.Migrations.Count == 2
+                && createdBackup.Manifest.Counts.Accounts == 1
+                && createdBackup.Manifest.Counts.Folders == 2
+                && createdBackup.Manifest.Counts.Messages == expectedMessages
+                && createdBackup.Manifest.Counts.Attachments == expectedAttachments
+                && createdBackup.Manifest.Counts.OutgoingMessages == expectedOutgoing
+                && createdBackup.Manifest.Counts.BlobFiles >= 2
+                && createdBackup.Manifest.Counts.BlobBytes > 0
+                && createdBackup.Manifest.Counts.CertificateFiles == 1
+                && createdBackup.Manifest.Entries.Any(static entry => entry.Path == "mailbridge.db")
+                && createdBackup.Manifest.Entries.Any(static entry => entry.Path == "certs/mailbridge-self-signed.pem"));
+
+            BackupSummary verifiedBackup = await backupManager.VerifyAsync(backupArchive, cancellationToken).ConfigureAwait(false);
+            Check(
+                "backup verify accepts the archive it just wrote",
+                verifiedBackup.Manifest.Entries.Count == createdBackup.Manifest.Entries.Count
+                && verifiedBackup.ArchiveBytes == createdBackup.ArchiveBytes);
+
+            bool duplicateBackupRejected = false;
+            try
+            {
+                await backupManager.CreateAsync(backupArchive, overwrite: false, "0.1.0", cancellationToken).ConfigureAwait(false);
+            }
+            catch (MailStoreException)
+            {
+                duplicateBackupRejected = true;
+            }
+
+            Check("backup create refuses to overwrite an existing archive without force", duplicateBackupRejected);
+            BackupSummary overwrittenBackup = await backupManager
+                .CreateAsync(backupArchive, overwrite: true, "0.1.0", cancellationToken)
+                .ConfigureAwait(false);
+            Check(
+                "backup create overwrites an existing archive with force",
+                overwrittenBackup.Manifest.Counts.Messages == createdBackup.Manifest.Counts.Messages);
+
+            string restoreRoot = Path.Combine(root, "restored");
+            string restoreDatabase = Path.Combine(restoreRoot, "mailbridge.db");
+            string restoreBlobRoot = Path.Combine(restoreRoot, "messages");
+            BackupManager restoreManager = new(restoreRoot, restoreDatabase, restoreBlobRoot);
+            RestoreSummary restored = await restoreManager.RestoreAsync(backupArchive, force: false, cancellationToken).ConfigureAwait(false);
+            Check(
+                "restore into an empty directory succeeds without force",
+                restored.PreRestoreDirectory is null && File.Exists(restoreDatabase));
+
+            SqliteMailStore restoredStore = new(restoreDatabase, new BlobStore(restoreBlobRoot));
+            await restoredStore.InitializeAsync(cancellationToken).ConfigureAwait(false);
+            Account? restoredAccount = await restoredStore.GetAccountAsync(account.Id, cancellationToken).ConfigureAwait(false);
+            Check(
+                "restored store keeps the accounts, folders and messages",
+                restoredAccount is not null
+                && restoredAccount.DisplayName == "Self Check Updated"
+                && restoredAccount.Paused
+                && (await restoredStore.ListFoldersAsync(account.Id, cancellationToken).ConfigureAwait(false)).Count == 2
+                && await restoredStore.CountMessagesAsync(archive.Id, cancellationToken).ConfigureAwait(false) == 1
+                && (await restoredStore.ListOutgoingAsync(null, 10, cancellationToken).ConfigureAwait(false)).Count == 2);
+            Message? restoredMessage = await restoredStore
+                .FindMessageAsync(archive.Id, "provider-message-1", cancellationToken)
+                .ConfigureAwait(false);
+            bool restoredContentMatches = false;
+            if (restoredMessage is not null)
+            {
+                await using Stream restoredStream = await restoredStore
+                    .OpenMessageContentAsync(restoredMessage, cancellationToken)
+                    .ConfigureAwait(false);
+                byte[] roundTripped = await ReadAllBytesAsync(restoredStream, cancellationToken).ConfigureAwait(false);
+                restoredContentMatches = roundTripped.AsSpan().SequenceEqual(content);
+            }
+
+            Check("restored message content matches the original bytes", restoredContentMatches);
+            byte[] restoredCertificate = await File.ReadAllBytesAsync(
+                Path.Combine(restoreRoot, "certs", "mailbridge-self-signed.pem"),
+                cancellationToken).ConfigureAwait(false);
+            Check("restored certificate matches the original bytes", restoredCertificate.AsSpan().SequenceEqual(certificateBytes));
+
+            SqliteConnection.ClearAllPools();
+            bool nonEmptyTargetRejected = false;
+            try
+            {
+                await restoreManager.RestoreAsync(backupArchive, force: false, cancellationToken).ConfigureAwait(false);
+            }
+            catch (MailStoreException)
+            {
+                nonEmptyTargetRejected = true;
+            }
+
+            Check("restore refuses a non-empty target without force", nonEmptyTargetRejected);
+            RestoreSummary forcedRestore = await restoreManager.RestoreAsync(backupArchive, force: true, cancellationToken).ConfigureAwait(false);
+            Check(
+                "restore with force moves the previous data to a pre-restore folder",
+                forcedRestore.PreRestoreDirectory is not null
+                && File.Exists(Path.Combine(forcedRestore.PreRestoreDirectory, "mailbridge.db"))
+                && File.Exists(restoreDatabase));
+
+            string corruptedArchive = Path.Combine(root, "corrupted.zip");
+            File.Copy(backupArchive, corruptedArchive, overwrite: true);
+            using (ZipArchive corruptedZip = ZipFile.Open(corruptedArchive, ZipArchiveMode.Update))
+            {
+                ZipArchiveEntry payloadEntry = corruptedZip.Entries
+                    .First(static entry => entry.FullName.StartsWith("messages/", StringComparison.Ordinal));
+                using Stream payloadStream = payloadEntry.Open();
+                using MemoryStream buffer = new();
+                payloadStream.CopyTo(buffer);
+                byte[] payloadBytes = buffer.ToArray();
+                payloadBytes[0] ^= 0xFF;
+                payloadStream.SetLength(0);
+                payloadStream.Write(payloadBytes, 0, payloadBytes.Length);
+            }
+
+            bool corruptedRejected = false;
+            try
+            {
+                await backupManager.VerifyAsync(corruptedArchive, cancellationToken).ConfigureAwait(false);
+            }
+            catch (MailStoreException)
+            {
+                corruptedRejected = true;
+            }
+
+            Check("backup verify rejects a corrupted payload", corruptedRejected);
+
+            string traversalArchive = Path.Combine(root, "traversal.zip");
+            File.Copy(backupArchive, traversalArchive, overwrite: true);
+            using (ZipArchive traversalZip = ZipFile.Open(traversalArchive, ZipArchiveMode.Update))
+            {
+                ZipArchiveEntry escapeEntry = traversalZip.CreateEntry("../escape.txt");
+                using Stream escapeStream = escapeEntry.Open();
+                escapeStream.WriteByte(0x41);
+            }
+
+            bool traversalRejected = false;
+            try
+            {
+                await backupManager.VerifyAsync(traversalArchive, cancellationToken).ConfigureAwait(false);
+            }
+            catch (MailStoreException)
+            {
+                traversalRejected = true;
+            }
+
+            Check("backup verify rejects an archive with a path traversal entry", traversalRejected);
 
             await store.RemoveAccountAsync(account.Id, cancellationToken).ConfigureAwait(false);
             Check(

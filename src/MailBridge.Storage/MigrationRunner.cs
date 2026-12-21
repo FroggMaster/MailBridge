@@ -89,6 +89,13 @@ public sealed class MigrationRunner
         }
     }
 
+    /// <summary>Lists the versions and checksums of the migrations embedded in this assembly, in version order.</summary>
+    /// <returns>The embedded migration versions paired with their lowercase SHA-256 checksums.</returns>
+    internal static IReadOnlyList<(string Version, string Checksum)> GetEmbeddedMigrationInfo()
+    {
+        return _migrations.Value.Select(static migration => (migration.Version, migration.Checksum)).ToList();
+    }
+
     private static async Task ApplyMigrationAsync(SqliteConnection connection, EmbeddedMigration migration, CancellationToken cancellationToken)
     {
         using SqliteTransaction transaction = connection.BeginTransaction(deferred: false);

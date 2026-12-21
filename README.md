@@ -32,14 +32,14 @@ reproduced unattended.
 | Area | Status |
 | --- | --- |
 | Core domain, storage contracts, MIME reconstruction, IMAP envelope/body structure | Implemented |
-| SQLite metadata store + content-addressed blob store with schema migrations | Implemented, 54-assertion self check |
+| SQLite metadata store + content-addressed blob store with schema migrations | Implemented, 66-assertion self check |
 | Synchronisation engine (date-limited window, paced by the request budget) | Implemented |
 | mail.com web transport (HTTP JSON, bearer tokens) + request budget | Implemented, 16-assertion self check |
 | Browser layer (persistent per-account profile, login detection, token observation) | Implemented; interactive sign-in needs a headed browser |
 | Embedded IMAP4rev1 server | Implemented, verified with MailKit in the end to end test; Thunderbird not yet tested |
 | Embedded SMTP submission server (queue, sender check, size limit) | Implemented, verified with MailKit in the end to end test |
 | Service host: workers, status page and management API | Implemented |
-| Command line tool: account, password, login, sync, status, version | Implemented |
+| Command line tool: account, password, login, sync, status, version, backup/restore | Implemented |
 | POP3 server | Not implemented (deferred) |
 | Forwarding rules, migration to another provider, full backfill workflow | Not implemented |
 | Read/flag changes made in a mail client pushed to the provider | Not implemented (recorded locally as pending) |
@@ -108,6 +108,40 @@ On Linux use `src/MailBridge.Cli/bin/Release/net10.0/mailbridge-cli` and
 
 The listeners use a generated self-signed certificate, so the client asks once
 to accept the certificate exception.
+
+### Backup and restore
+
+`backup create` writes a portable zip containing the metadata database, every
+stored message and attachment payload and the server certificates. The database
+is snapshotted through SQLite's online backup API, so the backup can run while
+the service is syncing. `backup verify` extracts the archive to a temporary
+directory and checks every entry against its SHA-256 checksum, the manifest
+counts and the database integrity.
+
+```powershell
+# Write and check a backup of the default data directory.
+& $cli backup create C:\backups\mailbridge-2026-12-21.zip
+& $cli backup verify C:\backups\mailbridge-2026-12-21.zip
+
+# Import it on another instance: point --data-dir at that instance's directory.
+& $cli backup restore C:\backups\mailbridge-2026-12-21.zip --data-dir D:\MailBridgeData
+```
+
+Stop the sync service and the dashboard before restoring; the command refuses
+to run while the instance for the target data directory is answering, or while
+its database is open. Restoring replaces the database, stored payloads and
+certificates. If the target already holds data the restore is refused unless
+`--force` is passed, and with `--force` the existing data is moved into a
+`pre-restore-<timestamp>` folder inside the data directory first (logs and
+browser profiles are left alone).
+
+Browser profiles are not part of a backup, so a restored instance has no
+signed-in session and needs `mailbridge-cli login <address>` before it can
+sync; the
+account rows, the local protocol password hash and the IMAP/SMTP certificate
+are restored, so mail clients keep working. The archive contains the mailbox,
+the account settings and the certificate private key, so store it securely.
+Use `--force` on `backup create` to overwrite an existing archive.
 
 ### What the service exposes
 

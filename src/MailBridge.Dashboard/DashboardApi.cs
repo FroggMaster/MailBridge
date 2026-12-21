@@ -24,13 +24,15 @@ public static class DashboardApi
     /// <param name="supervisor">The sync service supervisor.</param>
     /// <param name="startedUtc">When the dashboard started.</param>
     /// <param name="logDirectory">The directory the shared log file lives in.</param>
+    /// <param name="dataDirectory">The data directory the dashboard is using.</param>
     public static void Map(
         WebApplication app,
         ApplicationServices services,
         SqliteMailStore store,
         SyncServiceSupervisor supervisor,
         DateTimeOffset startedUtc,
-        string logDirectory)
+        string logDirectory,
+        string dataDirectory)
     {
         app.MapGet("/api/v1/status", async (CancellationToken ct) =>
         {
@@ -128,6 +130,7 @@ public static class DashboardApi
             return Results.Json(new
             {
                 version = ApplicationServices.ProductVersion,
+                dataDirectory,
                 nowUtc = now,
                 dashboard = new
                 {

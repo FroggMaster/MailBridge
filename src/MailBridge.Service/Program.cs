@@ -189,7 +189,7 @@ public static class Program
 
         WebApplication app = builder.Build();
 
-        ControlApi.Map(app, services, runtime, app.Services.GetRequiredService<SyncWorker>(), challenges, listeners);
+        ControlApi.Map(app, services, runtime, app.Services.GetRequiredService<SyncWorker>(), challenges, listeners, paths.DataDirectory);
 
         app.Lifetime.ApplicationStopping.Register(() =>
         {
