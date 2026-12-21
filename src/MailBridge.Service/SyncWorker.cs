@@ -15,7 +15,7 @@ namespace MailBridge.Service;
 /// </summary>
 public sealed class SyncWorker : BackgroundService
 {
-    private const int MessagesPerFolderPerPass = 500;
+    private const int MessagesPerFolderPerPass = 200;
     private const int PausedRetrySeconds = 20;
 
     private readonly RuntimeState _runtime;

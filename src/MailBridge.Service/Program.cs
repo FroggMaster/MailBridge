@@ -154,12 +154,12 @@ public static class Program
 
         builder.WebHost.ConfigureKestrel(kestrel =>
         {
-            if (options.Dashboard.Enabled)
+            if (options.Control.Enabled)
             {
-                System.Net.IPAddress address = options.Dashboard.BindAddress is "localhost" or null or ""
+                System.Net.IPAddress address = options.Control.BindAddress is "localhost" or null or ""
                     ? System.Net.IPAddress.Loopback
-                    : System.Net.IPAddress.Parse(options.Dashboard.BindAddress);
-                kestrel.Listen(address, options.Dashboard.Port);
+                    : System.Net.IPAddress.Parse(options.Control.BindAddress);
+                kestrel.Listen(address, options.Control.Port);
             }
         });
 
@@ -189,7 +189,7 @@ public static class Program
 
         WebApplication app = builder.Build();
 
-        ManagementApi.Map(app, services, runtime, options, listeners);
+        ControlApi.Map(app, services, runtime, app.Services.GetRequiredService<SyncWorker>(), challenges, listeners);
 
         app.Lifetime.ApplicationStopping.Register(() =>
         {

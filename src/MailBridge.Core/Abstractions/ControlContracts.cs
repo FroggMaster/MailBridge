@@ -1,0 +1,31 @@
+namespace MailBridge.Core.Abstractions;
+
+/// <summary>The status the sync service reports on its internal control endpoint.</summary>
+/// <param name="ProcessId">The process identifier of the sync service.</param>
+/// <param name="StartedUtc">When the sync service started.</param>
+/// <param name="UptimeSeconds">How long the sync service has been running.</param>
+/// <param name="Version">The version of the sync service.</param>
+/// <param name="Accounts">The runtime state of each account.</param>
+/// <param name="Listeners">The protocol listeners and whether they are up.</param>
+public sealed record SyncServiceStatus(
+    int ProcessId,
+    DateTimeOffset StartedUtc,
+    long UptimeSeconds,
+    string Version,
+    IReadOnlyList<SyncAccountState> Accounts,
+    IReadOnlyList<ListenerStatus> Listeners);
+
+/// <summary>The runtime state of one account, as the sync service reports it.</summary>
+/// <param name="Id">The account identifier.</param>
+/// <param name="Enabled">Whether the account is enabled.</param>
+/// <param name="Paused">Whether the account is paused.</param>
+/// <param name="AuthenticationState">The authentication state, as a readable phrase.</param>
+/// <param name="LastSyncUtc">When the account last completed a synchronisation pass.</param>
+/// <param name="LastError">The last error, when there is one.</param>
+public sealed record SyncAccountState(
+    Guid Id,
+    bool Enabled,
+    bool Paused,
+    string AuthenticationState,
+    DateTimeOffset? LastSyncUtc,
+    string? LastError);

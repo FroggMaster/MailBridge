@@ -196,10 +196,73 @@ public sealed class SyncEngine
         SyncScope scope,
         CancellationToken cancellationToken)
     {
-        int stored = 0;
-        int updated = 0;
-        int attachments = 0;
-        string? continuation = null;
+        // The pass looks at the newest page or two first so new mail is picked up quickly, then continues
+        // the backfill from where the stored messages end instead of rescanning the whole folder from the
+        // top every time.
+        int existing = await _store.CountMessagesAsync(folder.Id, cancellationToken).ConfigureAwait(false);
+        int startPage = Math.Max(0, existing / PageSize - 1);
+
+        if (startPage > 0)
+        {
+            FolderOutcome recent = await ScanPagesAsync(
+                accountId,
+                folder,
+                scope,
+                startPage: 0,
+                maxPages: 4,
+                pauseAtPageLimit: false,
+                stopWhenPageHasNoNew: true,
+                stored: 0,
+                updated: 0,
+                attachments: 0,
+                cancellationToken).ConfigureAwait(false);
+            if (recent.Paused || !recent.Completed)
+            {
+                return recent;
+            }
+
+            return await ScanPagesAsync(
+                accountId,
+                folder,
+                scope,
+                startPage: startPage,
+                maxPages: MaximumPagesPerFolder,
+                pauseAtPageLimit: true,
+                stopWhenPageHasNoNew: false,
+                stored: recent.Stored,
+                updated: recent.Updated,
+                attachments: recent.Attachments,
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        return await ScanPagesAsync(
+            accountId,
+            folder,
+            scope,
+            startPage: 0,
+            maxPages: MaximumPagesPerFolder,
+            pauseAtPageLimit: true,
+            stopWhenPageHasNoNew: false,
+            stored: 0,
+            updated: 0,
+            attachments: 0,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<FolderOutcome> ScanPagesAsync(
+        Guid accountId,
+        Folder folder,
+        SyncScope scope,
+        int startPage,
+        int maxPages,
+        bool pauseAtPageLimit,
+        bool stopWhenPageHasNoNew,
+        int stored,
+        int updated,
+        int attachments,
+        CancellationToken cancellationToken)
+    {
+        string? continuation = startPage > 0 ? startPage.ToString(CultureInfo.InvariantCulture) : null;
         int pages = 0;
 
         while (true)
@@ -228,6 +291,7 @@ public sealed class SyncEngine
             }
 
             bool reachedOlderThanWindow = false;
+            int newInPage = 0;
 
             foreach (ProviderMessage providerMessage in page.Messages)
             {
@@ -241,9 +305,9 @@ public sealed class SyncEngine
                     continue;
                 }
 
-                Message? existing = await _store.FindMessageAsync(folder.Id, providerMessage.ProviderMessageId, cancellationToken).ConfigureAwait(false);
+                Message? existingMessage = await _store.FindMessageAsync(folder.Id, providerMessage.ProviderMessageId, cancellationToken).ConfigureAwait(false);
 
-                if (existing is null || existing.Ingest is not (IngestState.Complete or IngestState.Failed))
+                if (existingMessage is null || existingMessage.Ingest is not (IngestState.Complete or IngestState.Failed))
                 {
                     StoreOutcome storedOutcome = await StoreMessageAsync(accountId, folder, providerMessage, scope, cancellationToken).ConfigureAwait(false);
                     if (storedOutcome.Throttled)
@@ -259,10 +323,11 @@ public sealed class SyncEngine
                     }
 
                     stored++;
+                    newInPage++;
                     attachments += storedOutcome.Attachments;
                     if (stored >= Math.Max(1, scope.MaxMessagesPerFolder))
                     {
-                        // A paced pause: the next pass skips what is stored now and continues further down.
+                        // A paced pause: the next pass picks up from the stored messages and continues.
                         MailBridgeLog.Info("Sync", "The pass stored its allowance of " + stored.ToString(CultureInfo.InvariantCulture) + " messages in " + folder.FullName + " and paused.");
                         return new FolderOutcome(stored, updated, attachments, true, null, true);
                     }
@@ -270,21 +335,39 @@ public sealed class SyncEngine
                     continue;
                 }
 
-                if (existing.IsRead != providerMessage.IsRead && existing.PendingRead is null)
+                if (existingMessage.IsRead != providerMessage.IsRead && existingMessage.PendingRead is null)
                 {
-                    await _store.UpdateMessageAsync(existing with { IsRead = providerMessage.IsRead, LastSeenUtc = DateTimeOffset.UtcNow }, cancellationToken).ConfigureAwait(false);
+                    await _store.UpdateMessageAsync(existingMessage with { IsRead = providerMessage.IsRead, LastSeenUtc = DateTimeOffset.UtcNow }, cancellationToken).ConfigureAwait(false);
                     updated++;
                 }
-                else if (existing.IsFlagged != providerMessage.IsFlagged && existing.PendingFlagged is null)
+                else if (existingMessage.IsFlagged != providerMessage.IsFlagged && existingMessage.PendingFlagged is null)
                 {
-                    await _store.UpdateMessageAsync(existing with { IsFlagged = providerMessage.IsFlagged, LastSeenUtc = DateTimeOffset.UtcNow }, cancellationToken).ConfigureAwait(false);
+                    await _store.UpdateMessageAsync(existingMessage with { IsFlagged = providerMessage.IsFlagged, LastSeenUtc = DateTimeOffset.UtcNow }, cancellationToken).ConfigureAwait(false);
                     updated++;
                 }
             }
 
             pages++;
-            if (reachedOlderThanWindow || string.IsNullOrEmpty(page.ContinuationToken) || pages >= MaximumPagesPerFolder)
+            if (reachedOlderThanWindow || string.IsNullOrEmpty(page.ContinuationToken))
             {
+                break;
+            }
+
+            if (stopWhenPageHasNoNew && newInPage == 0)
+            {
+                break;
+            }
+
+            if (pages >= Math.Max(1, maxPages))
+            {
+                if (pauseAtPageLimit)
+                {
+                    // More pages remain in this folder. Pause without advancing the window so the next pass
+                    // continues where this one stopped.
+                    MailBridgeLog.Info("Sync", "The pass scanned " + pages.ToString(CultureInfo.InvariantCulture) + " pages of " + folder.FullName + " and paused before the end of the folder.");
+                    return new FolderOutcome(stored, updated, attachments, true, null, true);
+                }
+
                 break;
             }
 

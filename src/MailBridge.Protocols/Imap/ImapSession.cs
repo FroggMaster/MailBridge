@@ -17,6 +17,7 @@ internal sealed class ImapSession
     private const int MaximumLineLength = 64 * 1024;
     private const string FolderDeletedFlag = "\\MailBridgeDeleted";
     private const string ServerVersion = "0.1.0";
+    private static readonly TimeSpan IdlePollInterval = TimeSpan.FromSeconds(5);
 
     private enum SessionState
     {
@@ -1588,7 +1589,24 @@ internal sealed class ImapSession
         }
 
         await WriteLineAsync("+ idling", cancellationToken).ConfigureAwait(false);
-        string? line = await _connection.ReadLineAsync(MaximumLineLength, cancellationToken).ConfigureAwait(false);
+
+        // While the client idles, the selected mailbox is polled so new mail stored by the synchronisation
+        // worker is announced with an untagged EXISTS response; otherwise the client only sees it when it
+        // next re-selects the folder.
+        Task<string?> readTask = _connection.ReadLineAsync(MaximumLineLength, cancellationToken);
+        while (true)
+        {
+            Task finished = await Task.WhenAny(readTask, Task.Delay(IdlePollInterval, cancellationToken)).ConfigureAwait(false);
+            if (ReferenceEquals(finished, readTask))
+            {
+                break;
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            await NotifySelectedMailboxChangesAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        string? line = await readTask.ConfigureAwait(false);
         if (line is null)
         {
             throw new EndOfStreamException("The connection closed while idling.");
@@ -1601,6 +1619,48 @@ internal sealed class ImapSession
         }
 
         await WriteLineAsync(command.Tag + " OK IDLE completed", cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task NotifySelectedMailboxChangesAsync(CancellationToken cancellationToken)
+    {
+        ImapSelectedMailbox? selected = _selected;
+        if (selected is null)
+        {
+            return;
+        }
+
+        IReadOnlyList<Message> stored;
+        try
+        {
+            stored = await _store.ListMessagesAsync(selected.Folder.Id, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return;
+        }
+
+        List<Message> messages = [];
+        foreach (Message message in stored)
+        {
+            if (!message.IsLocallyDeleted)
+            {
+                messages.Add(message);
+            }
+        }
+
+        if (messages.Count == selected.Messages.Count)
+        {
+            return;
+        }
+
+        selected.Messages = messages;
+        uint highestUid = messages.Count == 0 ? 0 : messages.Max(static message => message.LocalUid);
+        if (highestUid >= selected.UidNext)
+        {
+            selected.UidNext = highestUid + 1;
+        }
+
+        await WriteLineAsync("* " + messages.Count.ToString(CultureInfo.InvariantCulture) + " EXISTS", cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<List<Folder>> LoadFoldersAsync(CancellationToken cancellationToken)

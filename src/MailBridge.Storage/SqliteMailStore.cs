@@ -510,6 +510,54 @@ public sealed class SqliteMailStore : IMailStore
             cancellationToken);
     }
 
+    /// <summary>Counts the stored attachments of an account, for the dashboard summary.</summary>
+    /// <param name="accountId">The account.</param>
+    /// <param name="cancellationToken">Cancellation.</param>
+    /// <returns>The number of attachment rows belonging to the account's messages.</returns>
+    public Task<int> CountAttachmentsAsync(Guid accountId, CancellationToken cancellationToken)
+    {
+        return RunAsync(
+            "CountAttachmentsAsync",
+            async (connection, ct) =>
+            {
+                await using SqliteCommand command = CreateCommand(
+                    connection,
+                    null,
+                    "SELECT COUNT(*) FROM attachments a JOIN messages m ON m.id = a.message_id WHERE m.account_id = @account_id;");
+                Bind(command, "@account_id", FormatId(accountId));
+                object? result = await command.ExecuteScalarAsync(ct).ConfigureAwait(false);
+                return result is long count ? (int)count : 0;
+            },
+            cancellationToken);
+    }
+
+    /// <summary>Lists the most recently stored messages across all folders, newest first, for the dashboard.</summary>
+    /// <param name="limit">The maximum number of messages.</param>
+    /// <param name="cancellationToken">Cancellation.</param>
+    /// <returns>The most recently stored messages.</returns>
+    public Task<IReadOnlyList<Message>> ListRecentMessagesAsync(int limit, CancellationToken cancellationToken)
+    {
+        return RunAsync<IReadOnlyList<Message>>(
+            "ListRecentMessagesAsync",
+            async (connection, ct) =>
+            {
+                await using SqliteCommand command = CreateCommand(
+                    connection,
+                    null,
+                    "SELECT " + MessageColumns + " FROM messages WHERE is_locally_deleted = 0 ORDER BY first_seen_utc DESC, id LIMIT @limit;");
+                Bind(command, "@limit", Math.Clamp(limit, 1, 200));
+                await using SqliteDataReader reader = await command.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                List<Message> messages = [];
+                while (await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    messages.Add(ReadMessage(reader));
+                }
+
+                return messages;
+            },
+            cancellationToken);
+    }
+
     /// <inheritdoc/>
     public Task<IReadOnlyList<Message>> ListMessagesAsync(Guid folderId, CancellationToken cancellationToken)
     {

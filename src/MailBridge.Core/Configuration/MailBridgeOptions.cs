@@ -36,6 +36,9 @@ public sealed class MailBridgeOptions
     /// <summary>The dashboard settings.</summary>
     public DashboardOptions Dashboard { get; set; } = new();
 
+    /// <summary>The internal control endpoint the sync service exposes to the dashboard.</summary>
+    public ControlOptions Control { get; set; } = new();
+
     /// <summary>The forwarding settings.</summary>
     public ForwardingOptions Forwarding { get; set; } = new();
 
@@ -174,6 +177,25 @@ public sealed class DashboardOptions
 
     /// <summary>The password that guards the dashboard.</summary>
     public string? AdministratorPassword { get; set; }
+
+    /// <summary>The sync service executable the dashboard starts and stops, when it is not next to the dashboard.</summary>
+    public string? ServiceExePath { get; set; }
+
+    /// <summary>Whether the dashboard starts the sync service when it is not already running.</summary>
+    public bool AutoStartService { get; set; } = true;
+}
+
+/// <summary>The internal control endpoint the sync service exposes to the dashboard on loopback.</summary>
+public sealed class ControlOptions
+{
+    /// <summary>The address the control endpoint binds to.</summary>
+    public string BindAddress { get; set; } = "127.0.0.1";
+
+    /// <summary>The port the control endpoint binds to.</summary>
+    public int Port { get; set; } = 18081;
+
+    /// <summary>Whether the control endpoint is enabled.</summary>
+    public bool Enabled { get; set; } = true;
 }
 
 /// <summary>The forwarding settings.</summary>
