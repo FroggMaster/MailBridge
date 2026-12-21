@@ -954,6 +954,27 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
         CancellationToken cancellationToken)
     {
         RequestBudgetDecision decision = await _budget.TryAcquireAsync(kind, cancellationToken).ConfigureAwait(false);
+        if (!decision.Allowed && !_budget.IsStopped)
+        {
+            // Wait for the rolling window to open and retry the same request, so a pass keeps moving at
+            // the budget's pace instead of stopping at every refusal. A refusal that needs a long wait (the
+            // hourly backfill allowance) is not waited for here: it is reported so the worker resumes later.
+            DateTimeOffset waitDeadline = DateTimeOffset.UtcNow.AddSeconds(90);
+            int waits = 0;
+            while (!decision.Allowed && !_budget.IsStopped && waits < 60 && DateTimeOffset.UtcNow < waitDeadline)
+            {
+                TimeSpan wait = (decision.RetryAfter ?? TimeSpan.FromMilliseconds(500)) + TimeSpan.FromMilliseconds(150);
+                if (DateTimeOffset.UtcNow + wait > waitDeadline)
+                {
+                    break;
+                }
+
+                waits++;
+                await Task.Delay(wait, cancellationToken).ConfigureAwait(false);
+                decision = await _budget.TryAcquireAsync(kind, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
         if (!decision.Allowed)
         {
             string reason = decision.Reason ?? "the request budget refused the request";
@@ -972,7 +993,7 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
             }
 
             // A rolling allowance is a pause, not a failure: the pass stops here and the next pass resumes.
-            throw new ProviderThrottledException("The mail.com request budget deferred " + operation + ": " + reason + ".");
+            throw new ProviderThrottledException("The mail.com request budget deferred " + operation + ": " + reason + ".", decision.RetryAfter);
         }
 
         try

@@ -44,10 +44,10 @@ public sealed class SyncWorker : BackgroundService
 
         while (!stoppingToken.IsCancellationRequested)
         {
-            bool paused = false;
+            (bool paused, TimeSpan? retryAfter) = (false, null);
             try
             {
-                paused = await RunOnceAsync(stoppingToken).ConfigureAwait(false);
+                (paused, retryAfter) = await RunOnceAsync(stoppingToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -60,9 +60,11 @@ public sealed class SyncWorker : BackgroundService
 
             try
             {
-                // A pass that paused because the request budget ran out resumes as soon as the per-minute
-                // window has room again; a pass that completed waits the full interval.
-                int delaySeconds = paused ? PausedRetrySeconds : Math.Max(5, _options.IntervalSeconds);
+                // A pass that paused because the request budget ran out resumes as soon as the budget says
+                // the window has room again; a pass that completed waits the full interval.
+                double delaySeconds = paused
+                    ? (retryAfter is { } wait ? Math.Clamp(wait.TotalSeconds + 1.0, 2.0, 300.0) : PausedRetrySeconds)
+                    : Math.Max(5, _options.IntervalSeconds);
                 await Task.Delay(TimeSpan.FromSeconds(delaySeconds), stoppingToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
@@ -76,11 +78,12 @@ public sealed class SyncWorker : BackgroundService
 
     /// <summary>Runs one pass over every enabled account.</summary>
     /// <param name="cancellationToken">Cancellation.</param>
-    /// <returns>True when at least one account paused at its request budget and should resume soon.</returns>
-    public async Task<bool> RunOnceAsync(CancellationToken cancellationToken)
+    /// <returns>Whether at least one account paused at its request budget, and how long until it should resume.</returns>
+    public async Task<(bool Paused, TimeSpan? RetryAfter)> RunOnceAsync(CancellationToken cancellationToken)
     {
         IReadOnlyList<Account> accounts = await _runtime.Store.ListAccountsAsync(cancellationToken).ConfigureAwait(false);
         bool paused = false;
+        TimeSpan? retryAfter = null;
 
         foreach (Account account in accounts)
         {
@@ -100,9 +103,13 @@ public sealed class SyncWorker : BackgroundService
 
             SyncResult result = await RunAccountAsync(account, transport, cancellationToken).ConfigureAwait(false);
             paused |= result.Paused;
+            if (result.Paused && result.RetryAfter is { } wait && (retryAfter is null || wait > retryAfter.Value))
+            {
+                retryAfter = wait;
+            }
         }
 
-        return paused;
+        return (paused, retryAfter);
     }
 
     /// <summary>Runs one pass for one account.</summary>

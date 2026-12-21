@@ -29,6 +29,7 @@ public sealed record SyncScope(
 /// <param name="Completed">Whether the pass finished without being cut short by a failure.</param>
 /// <param name="StopReason">Why the pass stopped, when it did not complete.</param>
 /// <param name="Paused">Whether the pass stopped because it reached its message allowance and will continue next time.</param>
+/// <param name="RetryAfter">How long until the request budget is expected to allow the next pass, when known.</param>
 public sealed record SyncResult(
     int FoldersSeen,
     int MessagesStored,
@@ -36,7 +37,8 @@ public sealed record SyncResult(
     int AttachmentsStored,
     bool Completed,
     string? StopReason,
-    bool Paused = false);
+    bool Paused = false,
+    TimeSpan? RetryAfter = null);
 
 /// <summary>
 /// Pulls the mailbox from the provider and writes it into the local archive.
@@ -95,7 +97,7 @@ public sealed class SyncEngine
         catch (ProviderThrottledException ex)
         {
             MailBridgeLog.Info("Sync", "The folder list is deferred by the request budget: " + ex.Message);
-            return new SyncResult(0, 0, 0, 0, true, null, Paused: true);
+            return new SyncResult(0, 0, 0, 0, true, null, Paused: true, RetryAfter: ex.RetryAfter);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -140,6 +142,7 @@ public sealed class SyncEngine
         string? stopReason = null;
         bool completed = true;
         bool paused = false;
+        TimeSpan? retryAfter = null;
 
         foreach (Folder folder in folders)
         {
@@ -171,6 +174,7 @@ public sealed class SyncEngine
             if (outcome.Paused)
             {
                 paused = true;
+                retryAfter = outcome.RetryAfter;
                 break;
             }
         }
@@ -183,7 +187,7 @@ public sealed class SyncEngine
             + (!completed ? "stopped: " + stopReason : paused ? "paused at its message allowance." : "completed."),
             new Dictionary<string, object?> { ["accountId"] = accountId.ToString("N") });
 
-        return new SyncResult(folders.Count, stored, updated, attachmentsStored, completed, stopReason, paused);
+        return new SyncResult(folders.Count, stored, updated, attachmentsStored, completed, stopReason, paused, retryAfter);
     }
 
     private async Task<FolderOutcome> SyncFolderAsync(
@@ -210,7 +214,7 @@ public sealed class SyncEngine
             catch (ProviderThrottledException ex)
             {
                 MailBridgeLog.Info("Sync", "The message list of folder " + folder.FullName + " is deferred by the request budget: " + ex.Message);
-                return new FolderOutcome(stored, updated, attachments, true, null, true);
+                return new FolderOutcome(stored, updated, attachments, true, null, true, ex.RetryAfter);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -246,7 +250,7 @@ public sealed class SyncEngine
                     {
                         // The budget ran out before this message could be fetched; it stays unstored and
                         // the next pass picks it up again from the same place.
-                        return new FolderOutcome(stored, updated, attachments, true, null, true);
+                        return new FolderOutcome(stored, updated, attachments, true, null, true, storedOutcome.RetryAfter);
                     }
 
                     if (storedOutcome.Failure is not null)
@@ -308,7 +312,7 @@ public sealed class SyncEngine
             catch (ProviderThrottledException ex)
             {
                 MailBridgeLog.Info("Sync", "The headers of message " + providerMessage.ProviderMessageId + " are deferred by the request budget: " + ex.Message);
-                return new StoreOutcome(0, null, true);
+                return new StoreOutcome(0, null, true, ex.RetryAfter);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -330,7 +334,7 @@ public sealed class SyncEngine
             catch (ProviderThrottledException ex)
             {
                 MailBridgeLog.Info("Sync", "The body of message " + detail.ProviderMessageId + " is deferred by the request budget: " + ex.Message);
-                return new StoreOutcome(0, null, true);
+                return new StoreOutcome(0, null, true, ex.RetryAfter);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -364,7 +368,7 @@ public sealed class SyncEngine
                 catch (ProviderThrottledException ex)
                 {
                     MailBridgeLog.Info("Sync", "An attachment of message " + detail.ProviderMessageId + " is deferred by the request budget: " + ex.Message);
-                    return new StoreOutcome(0, null, true);
+                    return new StoreOutcome(0, null, true, ex.RetryAfter);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
@@ -473,7 +477,7 @@ public sealed class SyncEngine
         return new StoreOutcome(mimeAttachments.Count, null);
     }
 
-    private readonly record struct FolderOutcome(int Stored, int Updated, int Attachments, bool Completed, string? StopReason, bool Paused = false);
+    private readonly record struct FolderOutcome(int Stored, int Updated, int Attachments, bool Completed, string? StopReason, bool Paused = false, TimeSpan? RetryAfter = null);
 
-    private readonly record struct StoreOutcome(int Attachments, string? Failure, bool Throttled = false);
+    private readonly record struct StoreOutcome(int Attachments, string? Failure, bool Throttled = false, TimeSpan? RetryAfter = null);
 }

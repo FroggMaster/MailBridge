@@ -9,8 +9,13 @@ public sealed class ProviderThrottledException : Exception
 {
     /// <summary>Initializes a new instance of the <see cref="ProviderThrottledException"/> class.</summary>
     /// <param name="message">A description of which request was deferred and why.</param>
-    public ProviderThrottledException(string message)
+    /// <param name="retryAfter">How long until the allowance is expected to open, when the budget knows.</param>
+    public ProviderThrottledException(string message, TimeSpan? retryAfter = null)
         : base(message)
     {
+        RetryAfter = retryAfter;
     }
+
+    /// <summary>How long until the allowance is expected to open, when the budget knows.</summary>
+    public TimeSpan? RetryAfter { get; }
 }
