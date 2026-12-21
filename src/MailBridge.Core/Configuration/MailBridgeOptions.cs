@@ -167,7 +167,7 @@ public sealed class DashboardOptions
     public string BindAddress { get; set; } = "127.0.0.1";
 
     /// <summary>The port the dashboard binds to.</summary>
-    public int Port { get; set; } = 8080;
+    public int Port { get; set; } = 18080;
 
     /// <summary>Whether the dashboard is enabled.</summary>
     public bool Enabled { get; set; } = true;

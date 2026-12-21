@@ -90,7 +90,7 @@ Remove-Item Env:\MAILBRIDGE_PROBE_PASSWORD
 # 4. Optional: a bounded foreground sync before starting the service.
 & $cli sync you@example.com --days 7 --max 10
 
-# 5. Run the service. Dashboard: http://127.0.0.1:8080  API: http://127.0.0.1:8080/api/v1/status
+# 5. Run the service. Dashboard: http://127.0.0.1:18080  API: http://127.0.0.1:18080/api/v1/status
 dotnet run --project src\MailBridge.Service -c Release
 ```
 
@@ -111,9 +111,9 @@ to accept the certificate exception.
 
 ### What the service exposes
 
-- `http://127.0.0.1:8080/` is a small status page (accounts, listener state,
+- `http://127.0.0.1:18080/` is a small status page (accounts, listener state,
   stored message count, last sync, last error).
-- `http://127.0.0.1:8080/api/v1/...` is the management API: status, accounts
+- `http://127.0.0.1:18080/api/v1/...` is the management API: status, accounts
   (add, remove, enable, disable, password), folders, stored messages, queue and
   a manual sync trigger. It binds to loopback and has no authentication in this
   build; do not expose the port.
