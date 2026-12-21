@@ -162,7 +162,34 @@
             </button>
         </div>
 
-        <section class="overview-section" aria-labelledby="overview-title">
+        <div id="dashboard-tablist" class="tab-bar" role="tablist" aria-label="Dashboard sections">
+            <button id="tab-overview" class="tab-button" type="button" role="tab" aria-selected="true" aria-controls="panel-overview" tabindex="0" data-tab="overview">
+                <svg class="icon" aria-hidden="true"><use href="#icon-inbox"></use></svg>
+                <span>Overview</span>
+            </button>
+            <button id="tab-accounts" class="tab-button" type="button" role="tab" aria-selected="false" aria-controls="panel-accounts" tabindex="-1" data-tab="accounts">
+                <svg class="icon" aria-hidden="true"><use href="#icon-users"></use></svg>
+                <span>Accounts</span>
+                <span id="accounts-tab-count" class="tab-count" hidden></span>
+            </button>
+            <button id="tab-mail" class="tab-button" type="button" role="tab" aria-selected="false" aria-controls="panel-mail" tabindex="-1" data-tab="mail">
+                <svg class="icon" aria-hidden="true"><use href="#icon-mail"></use></svg>
+                <span>Mail</span>
+                <span id="mail-tab-count" class="tab-count is-warning" hidden></span>
+            </button>
+            <button id="tab-backups" class="tab-button" type="button" role="tab" aria-selected="false" aria-controls="panel-backups" tabindex="-1" data-tab="backups">
+                <svg class="icon" aria-hidden="true"><use href="#icon-server"></use></svg>
+                <span>Backups</span>
+                <span id="backups-tab-count" class="tab-count" hidden></span>
+                <span id="backups-tab-dot" class="tab-status-dot" title="A backup or restore operation is running" hidden></span>
+            </button>
+            <button id="tab-logs" class="tab-button" type="button" role="tab" aria-selected="false" aria-controls="panel-logs" tabindex="-1" data-tab="logs">
+                <svg class="icon" aria-hidden="true"><use href="#icon-code"></use></svg>
+                <span>Logs</span>
+            </button>
+        </div>
+
+        <section id="panel-overview" class="tab-panel" role="tabpanel" aria-labelledby="tab-overview">
             <div class="page-heading">
                 <div>
                     <p class="eyebrow">System overview</p>
@@ -229,7 +256,7 @@
             </div>
         </section>
 
-        <section class="accounts-section" aria-labelledby="accounts-title">
+        <section id="panel-accounts" class="tab-panel" role="tabpanel" aria-labelledby="tab-accounts" hidden>
             <div class="section-heading">
                 <div class="section-title-group">
                     <h2 id="accounts-title">Accounts</h2>
@@ -280,7 +307,7 @@
             </div>
         </section>
 
-        <div class="mail-grid">
+        <section id="panel-mail" class="tab-panel mail-grid" role="tabpanel" aria-labelledby="tab-mail" hidden>
             <section class="panel" aria-labelledby="recent-title">
                 <div class="panel-heading">
                     <div>
@@ -314,9 +341,9 @@
                     </div>
                 </div>
             </section>
-        </div>
+        </section>
 
-        <section id="backups-section" class="panel backups-section" aria-labelledby="backups-title">
+        <section id="panel-backups" class="tab-panel panel backups-section" role="tabpanel" aria-labelledby="tab-backups" hidden>
             <div class="panel-heading backups-heading">
                 <div>
                     <h2 id="backups-title">Backup and restore</h2>
@@ -394,7 +421,7 @@
             </div>
         </section>
 
-        <section id="logs-section" class="panel logs-section" aria-labelledby="logs-title">
+        <section id="panel-logs" class="tab-panel panel logs-section" role="tabpanel" aria-labelledby="tab-logs" hidden>
             <div class="panel-heading logs-heading">
                 <div>
                     <div class="logs-title-row">
@@ -554,6 +581,37 @@
                 <button id="restore-confirm" class="button button-danger" type="submit">
                     <svg class="icon" aria-hidden="true"><use href="#icon-restart"></use></svg>
                     <span>Restore backup</span>
+                </button>
+            </div>
+        </form>
+    </dialog>
+
+    <dialog id="backup-remove-dialog" class="modal modal-small" aria-labelledby="backup-remove-title">
+        <form id="backup-remove-form" class="modal-shell">
+            <div class="modal-header">
+                <div>
+                    <p class="eyebrow danger-text">Permanent action</p>
+                    <h2 id="backup-remove-title">Remove backup?</h2>
+                </div>
+                <button class="icon-button" type="button" data-close-dialog aria-label="Close remove backup confirmation">
+                    <svg class="icon" aria-hidden="true"><use href="#icon-close"></use></svg>
+                </button>
+            </div>
+            <div class="modal-body">
+                <p class="modal-description">This permanently deletes the backup archive from the backup folder. This action cannot be undone.</p>
+                <p id="backup-remove-target" class="modal-account"></p>
+                <p id="backup-remove-secrets-note" class="modal-warning" hidden></p>
+                <ul class="restore-details">
+                    <li>Only the archive file is removed; the current mailbox, account settings, certificates and secrets key are not changed.</li>
+                    <li>If you may still need this backup, create a new one before removing it.</li>
+                </ul>
+                <p id="backup-remove-error" class="inline-error" role="alert" hidden></p>
+            </div>
+            <div class="modal-footer">
+                <button class="button" type="button" data-close-dialog>Keep backup</button>
+                <button id="backup-remove-confirm" class="button button-danger" type="submit">
+                    <svg class="icon" aria-hidden="true"><use href="#icon-trash"></use></svg>
+                    <span>Remove backup</span>
                 </button>
             </div>
         </form>

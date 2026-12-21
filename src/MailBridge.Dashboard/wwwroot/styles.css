@@ -319,17 +319,108 @@ h3 {
     padding-block: 30px 48px;
 }
 
-.main-content > section,
-.main-content > .mail-grid {
+.tab-panel {
     animation: enter 400ms ease both;
 }
 
-.main-content > section:nth-child(3) {
-    animation-delay: 45ms;
+.tab-bar {
+    position: sticky;
+    top: var(--topbar-height, 82px);
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 20px;
+    padding: 6px;
+    overflow-x: auto;
+    border: 1px solid var(--border-soft);
+    border-radius: var(--radius-large);
+    background: var(--surface);
+    scrollbar-color: var(--border) transparent;
+    scrollbar-width: thin;
 }
 
-.main-content > .mail-grid {
-    animation-delay: 90ms;
+.tab-button {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 40px;
+    flex: 0 0 auto;
+    padding: 8px 14px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-medium);
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+    font-size: 0.82rem;
+    font-weight: 650;
+    white-space: nowrap;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.tab-button:hover:not([aria-selected="true"]) {
+    background: var(--surface-hover);
+    color: var(--text-soft);
+}
+
+.tab-button[aria-selected="true"] {
+    border-color: var(--accent-border);
+    background: var(--accent-surface);
+    color: var(--accent-strong);
+}
+
+.tab-button .icon {
+    width: 16px;
+    height: 16px;
+}
+
+.tab-count {
+    display: inline-grid;
+    min-width: 20px;
+    height: 19px;
+    place-items: center;
+    padding-inline: 6px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--surface-raised);
+    color: var(--muted);
+    font-size: 0.66rem;
+    font-variant-numeric: tabular-nums;
+    font-weight: 650;
+}
+
+.tab-button[aria-selected="true"] .tab-count {
+    border-color: var(--accent-border);
+    background: rgba(140, 175, 255, 0.16);
+    color: var(--accent-strong);
+}
+
+.tab-count.is-warning {
+    border-color: var(--warning-border);
+    background: var(--warning-surface);
+    color: var(--warning);
+}
+
+.tab-status-dot {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    flex: 0 0 auto;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-surface);
+    animation: tab-pulse 1.8s ease-in-out infinite;
+}
+
+@keyframes tab-pulse {
+    0%,
+    100% {
+        opacity: 1;
+    }
+
+    50% {
+        opacity: 0.35;
+    }
 }
 
 .connection-banner {
@@ -560,10 +651,6 @@ h3 {
     font-weight: 650;
 }
 
-.accounts-section {
-    margin-top: 32px;
-}
-
 .section-heading {
     display: flex;
     align-items: center;
@@ -613,6 +700,7 @@ h3 {
     font-weight: 650;
     line-height: 1.2;
     text-decoration: none;
+    white-space: nowrap;
     transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 140ms ease;
 }
 
@@ -1131,7 +1219,7 @@ h3 {
     grid-template-columns: minmax(0, 1.3fr) minmax(320px, 0.85fr);
     align-items: start;
     gap: 14px;
-    margin-top: 30px;
+    margin-top: 0;
 }
 
 .panel {
@@ -1614,7 +1702,7 @@ h3 {
 }
 
 .backups-section {
-    margin-top: 14px;
+    margin-top: 0;
 }
 
 .backup-operation {
@@ -1854,8 +1942,18 @@ h3 {
     overflow-wrap: anywhere;
 }
 
-.backup-item > .button {
+.backup-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
     flex: 0 0 auto;
+    flex-wrap: wrap;
+    gap: 7px;
+}
+
+.backup-actions .button {
+    flex: 0 0 auto;
+    white-space: nowrap;
 }
 
 .backup-upload-panel {
@@ -2028,7 +2126,7 @@ h3 {
 }
 
 .logs-section {
-    margin-top: 14px;
+    margin-top: 0;
 }
 
 .logs-title-row {
@@ -2447,6 +2545,11 @@ h3 {
         grid-template-columns: minmax(0, 1fr);
     }
 
+    .tab-button {
+        padding: 7px 10px;
+        font-size: 0.76rem;
+    }
+
     .add-account-actions {
         grid-column: auto;
         align-items: stretch;
@@ -2549,6 +2652,23 @@ h3 {
     .environment-row {
         align-items: flex-start;
         flex-direction: column;
+    }
+
+    .backup-actions {
+        width: 100%;
+        justify-content: flex-start;
+    }
+
+    .tab-bar {
+        gap: 4px;
+        margin-bottom: 16px;
+        padding: 5px;
+    }
+
+    .tab-button {
+        min-height: 38px;
+        padding: 7px 11px;
+        font-size: 0.79rem;
     }
 
     .backup-operation-details {

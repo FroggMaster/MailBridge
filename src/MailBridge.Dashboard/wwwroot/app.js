@@ -10,6 +10,13 @@
     const LOG_LINE_LIMIT = 200;
     const LOG_FOLLOW_THRESHOLD_PX = 30;
     const ENVIRONMENT_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+    const TAB_CONFIG = [
+        { name: 'overview', buttonRef: 'tabOverview', panelRef: 'panelOverview' },
+        { name: 'accounts', buttonRef: 'tabAccounts', panelRef: 'panelAccounts' },
+        { name: 'mail', buttonRef: 'tabMail', panelRef: 'panelMail' },
+        { name: 'backups', buttonRef: 'tabBackups', panelRef: 'panelBackups' },
+        { name: 'logs', buttonRef: 'tabLogs', panelRef: 'panelLogs' }
+    ];
 
     const state = {
         status: null,
@@ -17,6 +24,7 @@
         connectionError: null,
         statusLoading: false,
         pending: new Set(),
+        activeTab: 'overview',
         credential: null,
         removeAccount: null,
         folderBrowser: null,
@@ -37,6 +45,8 @@
         backupFile: null,
         restore: null,
         restoreBusy: false,
+        removeBackup: null,
+        removeBackupBusy: false,
         environment: null,
         environmentRequest: 0,
         logs: {
@@ -44,7 +54,8 @@
             error: null,
             loading: false,
             paused: false,
-            follow: true
+            follow: true,
+            scrollTop: 0
         }
     };
 
@@ -397,6 +408,84 @@
         }
     }
 
+    function tabNameFromLocation() {
+        const hash = window.location.hash.replace(/^#/, '').toLowerCase();
+        return TAB_CONFIG.some((item) => item.name === hash) ? hash : 'overview';
+    }
+
+    function activateTab(name, { focus = false, updateLocation = true, scroll = true } = {}) {
+        const target = TAB_CONFIG.find((item) => item.name === name) || TAB_CONFIG[0];
+        const previous = state.activeTab;
+
+        if (previous === 'logs' && target.name !== 'logs' && refs.logOutput) {
+            state.logs.scrollTop = refs.logOutput.scrollTop;
+        }
+
+        state.activeTab = target.name;
+        TAB_CONFIG.forEach((item) => {
+            const selected = item.name === target.name;
+            const button = refs[item.buttonRef];
+            const panel = refs[item.panelRef];
+            button.setAttribute('aria-selected', String(selected));
+            button.tabIndex = selected ? 0 : -1;
+            panel.hidden = !selected;
+        });
+
+        if (focus) {
+            refs[target.buttonRef].focus();
+        }
+
+        const activeButton = refs[target.buttonRef];
+        if (activeButton && typeof activeButton.scrollIntoView === 'function') {
+            // Keeps the selected tab reachable when the tab bar scrolls on narrow screens.
+            activeButton.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        }
+
+        if (updateLocation) {
+            const hash = target.name === 'overview' ? '' : `#${target.name}`;
+            const nextLocation = `${window.location.pathname}${window.location.search}${hash}`;
+            const currentLocation = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+            if (currentLocation !== nextLocation) {
+                window.history.replaceState(null, '', nextLocation);
+            }
+        }
+
+        if (target.name === 'logs') {
+            window.requestAnimationFrame(() => {
+                if (state.activeTab !== 'logs') {
+                    return;
+                }
+                refs.logOutput.scrollTop = state.logs.follow
+                    ? refs.logOutput.scrollHeight
+                    : state.logs.scrollTop;
+                updateLogFollowIndicator();
+            });
+        }
+
+        if (scroll && window.scrollY > 0) {
+            try {
+                window.scrollTo({ top: 0, behavior: 'instant' });
+            } catch {
+                window.scrollTo(0, 0);
+            }
+        }
+    }
+
+    function syncTopbarOffset() {
+        const topbar = document.querySelector('.topbar');
+        if (!topbar) {
+            return;
+        }
+        const height = Math.round(topbar.getBoundingClientRect().height);
+        if (height > 0) {
+            document.documentElement.style.setProperty('--topbar-height', height + 'px');
+        }
+    }
+
+    function initializeTabs() {
+        activateTab(tabNameFromLocation(), { updateLocation: false, scroll: false });
+    }
+
     function render() {
         const activeElement = document.activeElement;
         const focusKey = activeElement && activeElement.dataset
@@ -719,7 +808,7 @@
                 onClick: () => openCredentialDialog(account, 'password')
             }),
             createButton({
-                label: 'Environment',
+                label: 'Environment Variables',
                 iconName: 'server',
                 focusKey: `account-${id}-environment`,
                 disabled: !id,
@@ -756,12 +845,15 @@
     function renderAccounts() {
         if (!state.status) {
             refs.accountCount.textContent = '0';
+            refs.accountsTabCount.hidden = true;
             refs.accountsList.replaceChildren(createLoadingState('Loading account details...'));
             return;
         }
 
         const accounts = Array.isArray(state.status.accounts) ? state.status.accounts : [];
         refs.accountCount.textContent = formatCount(accounts.length);
+        refs.accountsTabCount.textContent = formatCount(accounts.length);
+        refs.accountsTabCount.hidden = false;
         if (accounts.length === 0) {
             refs.accountsList.replaceChildren(createEmptyState(
                 'users',
@@ -875,12 +967,18 @@
         refs.outgoingQueue.setAttribute('aria-busy', String(!state.status));
         if (!state.status) {
             refs.queueCount.textContent = '0 queued';
+            refs.mailTabCount.hidden = true;
             replaceContents(refs.outgoingQueue, createLoadingState('Loading outgoing queue...'));
             return;
         }
 
         const queue = Array.isArray(state.status.queue) ? state.status.queue : [];
         refs.queueCount.textContent = `${formatCount(queue.length)} queued`;
+        refs.mailTabCount.hidden = queue.length === 0;
+        if (queue.length > 0) {
+            refs.mailTabCount.textContent = formatCount(queue.length);
+            refs.mailTabCount.title = `${formatCount(queue.length)} ${plural(queue.length, 'message')} waiting in the outgoing queue`;
+        }
         if (queue.length === 0) {
             replaceContents(refs.outgoingQueue, createEmptyState(
                 'send',
@@ -897,7 +995,10 @@
     }
 
     function isBackupControlsBusy() {
-        return isBackupOperationRunning() || state.backups.requesting === true || state.restoreBusy === true;
+        return isBackupOperationRunning()
+            || state.backups.requesting === true
+            || state.restoreBusy === true
+            || state.removeBackupBusy === true;
     }
 
     function syncBusyStates() {
@@ -927,8 +1028,14 @@
         refs.backupSecretsDialog.querySelectorAll('[data-close-dialog]').forEach((button) => {
             button.disabled = state.backups.requesting === true;
         });
-        refs.backupList.querySelectorAll('[data-backup-restore]').forEach((button) => {
+        refs.backupList.querySelectorAll('[data-backup-restore], [data-backup-remove]').forEach((button) => {
             button.disabled = backupBusy;
+        });
+
+        refs.backupRemoveConfirm.disabled = state.removeBackupBusy;
+        setBusy(refs.backupRemoveConfirm, state.removeBackupBusy);
+        refs.backupRemoveDialog.querySelectorAll('[data-close-dialog]').forEach((button) => {
+            button.disabled = state.removeBackupBusy;
         });
 
         refs.restoreConfirm.disabled = state.restoreBusy;
@@ -1020,6 +1127,7 @@
 
     function renderBackupOperation() {
         const operation = state.backups.operation;
+        refs.backupsTabDot.hidden = !(operation && operation.status === 'running');
         if (!operation) {
             refs.backupOperation.hidden = true;
             refs.backupProgress.classList.remove('is-indeterminate');
@@ -1078,6 +1186,10 @@
 
         const items = Array.isArray(state.backups.items) ? state.backups.items : [];
         refs.backupCount.textContent = `${formatCount(items.length)} ${plural(items.length, 'backup')}`;
+        refs.backupsTabCount.hidden = !state.backups.loaded || Boolean(state.backups.listError);
+        if (state.backups.loaded && !state.backups.listError) {
+            refs.backupsTabCount.textContent = formatCount(items.length);
+        }
 
         if (state.backups.listError) {
             refs.backupList.replaceChildren(createErrorState(
@@ -1150,6 +1262,7 @@
                 main.append(errorNode);
             }
 
+            const actions = element('div', 'backup-actions');
             const restoreButton = createButton({
                 label: 'Restore',
                 iconName: 'restart',
@@ -1160,7 +1273,19 @@
                 onClick: () => openRestoreDialog({ kind: 'library', name })
             });
             restoreButton.dataset.backupRestore = name;
-            row.append(main, restoreButton);
+
+            const removeButton = createButton({
+                label: 'Remove',
+                iconName: 'trash',
+                className: 'button button-danger-ghost button-small',
+                focusKey: `backup-${name}-remove`,
+                disabled: busy,
+                title: `Remove ${name}`,
+                onClick: () => openRemoveBackupDialog(item)
+            });
+            removeButton.dataset.backupRemove = name;
+            actions.append(restoreButton, removeButton);
+            row.append(main, actions);
             return row;
         });
         replaceContents(refs.backupList, ...rows);
@@ -1446,6 +1571,66 @@
         } finally {
             state.restoreBusy = false;
             renderBackups();
+            syncBusyStates();
+        }
+    }
+
+    function openRemoveBackupDialog(item) {
+        if (!item || isBackupControlsBusy()) {
+            return;
+        }
+        const name = String(item.name || '');
+        if (!name) {
+            return;
+        }
+
+        const includesSecretsKey = item.includesSecretsKey === true;
+        state.removeBackup = { name, includesSecretsKey };
+        state.removeBackupBusy = false;
+        refs.backupRemoveTarget.textContent = `${name} (${formatBytes(item.sizeBytes)})`;
+        refs.backupRemoveSecretsNote.hidden = !includesSecretsKey;
+        refs.backupRemoveSecretsNote.textContent = includesSecretsKey
+            ? 'This archive includes the account secrets key. Removing it discards that copy of the key, so stored environment variables can no longer be recovered from this archive.'
+            : '';
+        setInlineError(refs.backupRemoveError, '');
+        openDialog(refs.backupRemoveDialog);
+        syncBusyStates();
+    }
+
+    async function handleRemoveBackupSubmit(event) {
+        event.preventDefault();
+        const target = state.removeBackup;
+        if (!target || state.removeBackupBusy) {
+            return;
+        }
+
+        state.removeBackupBusy = true;
+        setInlineError(refs.backupRemoveError, '');
+        syncBusyStates();
+        try {
+            const { response, data } = await fetchJson(`/api/v1/backups/${encodeURIComponent(target.name)}`, {
+                method: 'DELETE'
+            });
+            if (response.ok && data && data.removed === true) {
+                state.backups.error = null;
+                if (refs.backupRemoveDialog.open) {
+                    refs.backupRemoveDialog.close();
+                }
+                showToast(responseMessage(data) || `Backup removed: ${target.name}.`, 'success');
+                void loadBackups();
+                return;
+            }
+
+            const message = responseMessage(data)
+                || `The backup could not be removed (HTTP ${response.status}).`;
+            setInlineError(refs.backupRemoveError, message);
+            if (response.status === 404) {
+                void loadBackups();
+            }
+        } catch (error) {
+            setInlineError(refs.backupRemoveError, `The remove request could not reach MailBridge. ${errorMessage(error)}`);
+        } finally {
+            state.removeBackupBusy = false;
             syncBusyStates();
         }
     }
@@ -1897,6 +2082,9 @@
         if (dialog === refs.backupSecretsDialog) {
             return state.backups.requesting === true;
         }
+        if (dialog === refs.backupRemoveDialog) {
+            return state.removeBackupBusy === true;
+        }
         if (dialog === refs.environmentDialog) {
             return state.environment !== null && state.environment.busy === true;
         }
@@ -2080,6 +2268,9 @@
     }
 
     function isLogNearBottom() {
+        if (state.activeTab !== 'logs' || refs.panelLogs.hidden) {
+            return false;
+        }
         const output = refs.logOutput;
         return output.scrollHeight - output.clientHeight - output.scrollTop <= LOG_FOLLOW_THRESHOLD_PX;
     }
@@ -2225,6 +2416,50 @@
     }
 
     function bindEvents() {
+        syncTopbarOffset();
+        window.addEventListener('resize', syncTopbarOffset, { passive: true });
+        if (typeof ResizeObserver === 'function') {
+            const topbar = document.querySelector('.topbar');
+            if (topbar) {
+                new ResizeObserver(syncTopbarOffset).observe(topbar);
+            }
+        }
+
+        TAB_CONFIG.forEach((item) => {
+            refs[item.buttonRef].addEventListener('click', () => activateTab(item.name));
+        });
+        refs.tabBar.addEventListener('keydown', (event) => {
+            const target = event.target;
+            if (!(target instanceof Element)) {
+                return;
+            }
+            const button = target.closest('[role="tab"]');
+            if (!button || !refs.tabBar.contains(button)) {
+                return;
+            }
+            const currentIndex = TAB_CONFIG.findIndex((item) => refs[item.buttonRef] === button);
+            if (currentIndex < 0) {
+                return;
+            }
+            let nextIndex;
+            if (event.key === 'ArrowRight') {
+                nextIndex = (currentIndex + 1) % TAB_CONFIG.length;
+            } else if (event.key === 'ArrowLeft') {
+                nextIndex = (currentIndex - 1 + TAB_CONFIG.length) % TAB_CONFIG.length;
+            } else if (event.key === 'Home') {
+                nextIndex = 0;
+            } else if (event.key === 'End') {
+                nextIndex = TAB_CONFIG.length - 1;
+            } else {
+                return;
+            }
+            event.preventDefault();
+            activateTab(TAB_CONFIG[nextIndex].name, { focus: true });
+        });
+        window.addEventListener('hashchange', () => {
+            activateTab(tabNameFromLocation(), { updateLocation: false });
+        });
+
         refs.serviceStart.addEventListener('click', () => void performAction({
             key: 'service:start',
             path: '/api/service/start'
@@ -2293,6 +2528,7 @@
             }
         });
         refs.restoreForm.addEventListener('submit', (event) => void handleRestoreSubmit(event));
+        refs.backupRemoveForm.addEventListener('submit', (event) => void handleRemoveBackupSubmit(event));
         refs.environmentForm.addEventListener('submit', (event) => void handleEnvironmentSubmit(event));
 
         refs.togglePassword.addEventListener('click', () => {
@@ -2346,6 +2582,15 @@
             setInlineError(refs.backupSecretsError, '');
             syncBusyStates();
         });
+        refs.backupRemoveDialog.addEventListener('close', () => {
+            state.removeBackup = null;
+            state.removeBackupBusy = false;
+            refs.backupRemoveTarget.textContent = '';
+            refs.backupRemoveSecretsNote.hidden = true;
+            refs.backupRemoveSecretsNote.textContent = '';
+            setInlineError(refs.backupRemoveError, '');
+            syncBusyStates();
+        });
         refs.environmentDialog.addEventListener('close', () => {
             state.environmentRequest += 1;
             state.environment = null;
@@ -2394,7 +2639,13 @@
             'restore-secrets-note', 'restore-error', 'restore-confirm',
             'environment-dialog', 'environment-account', 'environment-error',
             'environment-count', 'environment-list', 'environment-form', 'environment-name',
-            'environment-value', 'environment-save'
+            'environment-value', 'environment-save',
+            'dashboard-tablist', 'tab-overview', 'panel-overview', 'tab-accounts',
+            'panel-accounts', 'accounts-tab-count', 'tab-mail', 'panel-mail',
+            'mail-tab-count', 'tab-backups', 'panel-backups', 'backups-tab-count',
+            'backups-tab-dot', 'tab-logs', 'panel-logs',
+            'backup-remove-dialog', 'backup-remove-form', 'backup-remove-target',
+            'backup-remove-secrets-note', 'backup-remove-error', 'backup-remove-confirm'
         ];
         const refNames = {
             versionLabel: 'version-label',
@@ -2508,7 +2759,28 @@
             environmentForm: 'environment-form',
             environmentName: 'environment-name',
             environmentValue: 'environment-value',
-            environmentSave: 'environment-save'
+            environmentSave: 'environment-save',
+            tabBar: 'dashboard-tablist',
+            tabOverview: 'tab-overview',
+            panelOverview: 'panel-overview',
+            tabAccounts: 'tab-accounts',
+            panelAccounts: 'panel-accounts',
+            accountsTabCount: 'accounts-tab-count',
+            tabMail: 'tab-mail',
+            panelMail: 'panel-mail',
+            mailTabCount: 'mail-tab-count',
+            tabBackups: 'tab-backups',
+            panelBackups: 'panel-backups',
+            backupsTabCount: 'backups-tab-count',
+            backupsTabDot: 'backups-tab-dot',
+            tabLogs: 'tab-logs',
+            panelLogs: 'panel-logs',
+            backupRemoveDialog: 'backup-remove-dialog',
+            backupRemoveForm: 'backup-remove-form',
+            backupRemoveTarget: 'backup-remove-target',
+            backupRemoveSecretsNote: 'backup-remove-secrets-note',
+            backupRemoveError: 'backup-remove-error',
+            backupRemoveConfirm: 'backup-remove-confirm'
         };
 
         ids.forEach((id) => {
@@ -2530,6 +2802,7 @@
 
     function init() {
         cacheRefs();
+        initializeTabs();
         bindEvents();
         render();
         renderLogs();
