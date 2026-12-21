@@ -659,7 +659,7 @@
                             <dt><code>MAILBRIDGE_DATA_DIR</code></dt>
                             <dd>The data directory the service, dashboard and CLI use when <code>--data-dir</code> is not passed.</dd>
                             <dt><code>MAILBRIDGE_LOCAL_PASSWORD</code></dt>
-                            <dd>The local protocol password <code>mailbridge-cli password set</code> uses instead of prompting. It is stored hashed into the account, not as a variable.</dd>
+                            <dd>Supplies the local protocol password to <code>mailbridge-cli password set</code> in scripts instead of prompting for it. The password itself is stored hashed in the account row, not as a variable.</dd>
                             <dt><code>MAILBRIDGE_ENV_VALUE</code></dt>
                             <dd>The value <code>mailbridge-cli env set</code> stores instead of prompting for it.</dd>
                         </dl>
@@ -693,7 +693,7 @@
                             <span>Save</span>
                         </button>
                     </div>
-                    <p class="environment-note">The local protocol password a mail client uses is separate from these variables; set it with <strong>Set password</strong> on the account card.</p>
+                    <p class="environment-note">Your mail client's local protocol password is not stored here: set it with <strong>Set password</strong> on the account card, or with <code>mailbridge-cli password set</code>. <code>MAILBRIDGE_LOCAL_PASSWORD</code> only feeds that command in scripts.</p>
                 </form>
             </div>
         </div>
