@@ -11,6 +11,7 @@ using MailBridge.Core.Mime;
 using MailBridge.Core.Security;
 using MailBridge.Protocols;
 using MailBridge.Storage;
+using MailBridge.Sync;
 using MailKit;
 using MailKit.Net.Imap;
 using MailKit.Net.Smtp;
@@ -108,29 +109,6 @@ internal static class Program
                 .SetPasswordAsync(account.Id, Password, cancellationToken)
                 .ConfigureAwait(false);
             Check("storage.password.set", passwordResult.Succeeded, passwordResult.Message);
-
-            RepeatedFailureReporter failures = new(TimeSpan.FromMinutes(15));
-            DateTimeOffset failureStart = DateTimeOffset.UtcNow;
-            FailureReportKind firstFailure = failures.Report(account.Id, "the folder list could not be read", failureStart);
-            FailureReportKind sameFailure = failures.Report(account.Id, "the folder list could not be read", failureStart.AddMinutes(1));
-            FailureReportKind laterFailure = failures.Report(account.Id, "the folder list could not be read", failureStart.AddMinutes(16));
-            FailureReportKind changedFailure = failures.Report(account.Id, "a different failure", failureStart.AddMinutes(17));
-            bool recovered = failures.Clear(account.Id);
-            bool emptyAfterRecovery = failures.TrackedCount == 0;
-            Check(
-                "application.failure.repeat-quiet",
-                firstFailure == FailureReportKind.First
-                && sameFailure == FailureReportKind.Silent
-                && laterFailure == FailureReportKind.Repeat
-                && changedFailure == FailureReportKind.First
-                && recovered
-                && emptyAfterRecovery,
-                "first=" + firstFailure.ToString()
-                    + " same=" + sameFailure.ToString()
-                    + " later=" + laterFailure.ToString()
-                    + " changed=" + changedFailure.ToString()
-                    + " recovered=" + recovered.ToString(CultureInfo.InvariantCulture)
-                    + " tracked=" + failures.TrackedCount.ToString(CultureInfo.InvariantCulture));
 
             Account? withPassword = await store.FindAccountByAddressAsync(AccountAddress, cancellationToken).ConfigureAwait(false);
             bool passwordHashed = withPassword is not null
@@ -919,6 +897,57 @@ internal static class Program
                 !smtpServer.IsRunning,
                 "isRunning=" + smtpServer.IsRunning.ToString(CultureInfo.InvariantCulture));
 
+            RepeatedFailureReporter failures = new(TimeSpan.FromMinutes(15));
+            DateTimeOffset failureStart = DateTimeOffset.UtcNow;
+            FailureReportKind firstFailure = failures.Report(account.Id, "the folder list could not be read", failureStart);
+            FailureReportKind sameFailure = failures.Report(account.Id, "the folder list could not be read", failureStart.AddMinutes(1));
+            FailureReportKind laterFailure = failures.Report(account.Id, "the folder list could not be read", failureStart.AddMinutes(16));
+            FailureReportKind changedFailure = failures.Report(account.Id, "a different failure", failureStart.AddMinutes(17));
+            bool recovered = failures.Clear(account.Id);
+            bool emptyAfterRecovery = failures.TrackedCount == 0;
+            Check(
+                "application.failure.repeat-quiet",
+                firstFailure == FailureReportKind.First
+                && sameFailure == FailureReportKind.Silent
+                && laterFailure == FailureReportKind.Repeat
+                && changedFailure == FailureReportKind.First
+                && recovered
+                && emptyAfterRecovery,
+                "first=" + firstFailure.ToString()
+                    + " same=" + sameFailure.ToString()
+                    + " later=" + laterFailure.ToString()
+                    + " changed=" + changedFailure.ToString()
+                    + " recovered=" + recovered.ToString(CultureInfo.InvariantCulture)
+                    + " tracked=" + failures.TrackedCount.ToString(CultureInfo.InvariantCulture));
+
+            // The stop reason names the step that failed and changes between passes, so the engine
+            // reports a stable key for the cause and the worker can keep the repeat quiet.
+            SyncEngine engine = new(store, blobs, new NeedsOperatorTransport(failFolders: true));
+            SyncScope scope = new(Since: null, MaxMessagesPerFolder: 10, FetchBodies: true, FetchAttachments: true);
+            SyncResult folderFailure = await engine.RunAsync(account.Id, scope, cancellationToken).ConfigureAwait(false);
+            SyncEngine folderEngine = new(store, blobs, new NeedsOperatorTransport(failFolders: false));
+            SyncResult messageFailure = await folderEngine.RunAsync(account.Id, scope, cancellationToken).ConfigureAwait(false);
+            bool sameKey = string.Equals(folderFailure.FailureKey, messageFailure.FailureKey, StringComparison.Ordinal);
+            bool keyIsOperator = string.Equals(folderFailure.FailureKey, SyncFailureKeys.NeedsOperator, StringComparison.Ordinal);
+            bool reasonsDiffer = !string.Equals(folderFailure.StopReason, messageFailure.StopReason, StringComparison.Ordinal);
+            RepeatedFailureReporter keyed = new(TimeSpan.FromMinutes(15));
+            FailureReportKind keyedFirst = keyed.Report(account.Id, folderFailure.FailureKey ?? string.Empty, DateTimeOffset.UtcNow);
+            FailureReportKind keyedSecond = keyed.Report(account.Id, messageFailure.FailureKey ?? string.Empty, DateTimeOffset.UtcNow);
+            Check(
+                "application.failure.stable-key",
+                !folderFailure.Completed
+                && !messageFailure.Completed
+                && keyIsOperator
+                && sameKey
+                && reasonsDiffer
+                && keyedFirst == FailureReportKind.First
+                && keyedSecond == FailureReportKind.Silent,
+                "folderKey=" + (folderFailure.FailureKey ?? "none")
+                    + " messageKey=" + (messageFailure.FailureKey ?? "none")
+                    + " reasonsDiffer=" + reasonsDiffer.ToString(CultureInfo.InvariantCulture)
+                    + " first=" + keyedFirst.ToString()
+                    + " second=" + keyedSecond.ToString());
+
             bool imapRefused = false;
             string imapRefusedDetail = string.Empty;
             ImapClient probe = new();
@@ -1083,5 +1112,83 @@ internal static class Program
                 return;
             }
         }
+    }
+
+    /// <summary>
+    /// A transport that always says the account needs a person. It fails either while the folders are
+    /// listed or while the messages of the folder are listed, so the two passes stop with a different
+    /// reason but for the same cause.
+    /// </summary>
+    private sealed class NeedsOperatorTransport : IProviderTransport
+    {
+        private readonly bool _failFolders;
+
+        /// <summary>Creates the transport.</summary>
+        /// <param name="failFolders">Whether the folder list fails instead of the message list.</param>
+        internal NeedsOperatorTransport(bool failFolders)
+        {
+            _failFolders = failFolders;
+        }
+
+        /// <inheritdoc />
+        public string TransportId => "e2e-needs-operator";
+
+        /// <inheritdoc />
+        public Task<bool> IsAvailableAsync(Guid accountId, CancellationToken cancellationToken)
+            => Task.FromResult(true);
+
+        /// <inheritdoc />
+        public Task<IReadOnlyList<ProviderFolder>> ListFoldersAsync(Guid accountId, CancellationToken cancellationToken)
+        {
+            if (_failFolders)
+            {
+                throw new ProviderAuthenticationRequiredException("The session for the account ended.");
+            }
+
+            IReadOnlyList<ProviderFolder> folders =
+            [
+                new ProviderFolder(
+                    "folder-inbox",
+                    "INBOX",
+                    "INBOX",
+                    "INBOX",
+                    [],
+                    true,
+                    false,
+                    false,
+                    null,
+                    10,
+                    null),
+            ];
+            return Task.FromResult(folders);
+        }
+
+        /// <inheritdoc />
+        public Task<ProviderMessagePage> ListMessagesAsync(Guid accountId, string providerFolderId, string? continuationToken, int limit, CancellationToken cancellationToken)
+            => throw new ProviderAuthenticationRequiredException("The session for the account ended.");
+
+        /// <inheritdoc />
+        public Task<ProviderMessage?> GetMessageAsync(Guid accountId, string providerFolderId, string providerMessageId, CancellationToken cancellationToken)
+            => throw new NotSupportedException();
+
+        /// <inheritdoc />
+        public Task<ProviderBody?> GetBodyAsync(Guid accountId, string providerMessageId, CancellationToken cancellationToken)
+            => throw new NotSupportedException();
+
+        /// <inheritdoc />
+        public Task<ProviderAttachmentData?> GetAttachmentAsync(Guid accountId, string providerMessageId, string providerAttachmentId, CancellationToken cancellationToken)
+            => throw new NotSupportedException();
+
+        /// <inheritdoc />
+        public Task SetReadStateAsync(Guid accountId, string providerMessageId, bool isRead, CancellationToken cancellationToken)
+            => throw new NotSupportedException();
+
+        /// <inheritdoc />
+        public Task SetFlaggedStateAsync(Guid accountId, string providerMessageId, bool isFlagged, CancellationToken cancellationToken)
+            => throw new NotSupportedException();
+
+        /// <inheritdoc />
+        public Task<ProviderSubmissionResult> SubmitAsync(Guid accountId, ProviderOutgoingMessage message, CancellationToken cancellationToken)
+            => throw new NotSupportedException();
     }
 }

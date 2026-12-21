@@ -30,6 +30,11 @@ public sealed record SyncScope(
 /// <param name="StopReason">Why the pass stopped, when it did not complete.</param>
 /// <param name="Paused">Whether the pass stopped because it reached its message allowance and will continue next time.</param>
 /// <param name="RetryAfter">How long until the request budget is expected to allow the next pass, when known.</param>
+/// <param name="FailureKey">
+/// A stable name for the kind of failure, when the caller needs to recognise that the same failure
+/// repeats. The stop reason names the step that failed and can change between passes, so the key
+/// names the cause instead.
+/// </param>
 public sealed record SyncResult(
     int FoldersSeen,
     int MessagesStored,
@@ -38,7 +43,8 @@ public sealed record SyncResult(
     bool Completed,
     string? StopReason,
     bool Paused = false,
-    TimeSpan? RetryAfter = null);
+    TimeSpan? RetryAfter = null,
+    string? FailureKey = null);
 
 /// <summary>
 /// Pulls the mailbox from the provider and writes it into the local archive.
@@ -99,6 +105,19 @@ public sealed class SyncEngine
             MailBridgeLog.Info("Sync", "The folder list is deferred by the request budget: " + ex.Message);
             return new SyncResult(0, 0, 0, 0, true, null, Paused: true, RetryAfter: ex.RetryAfter);
         }
+        catch (ProviderAuthenticationRequiredException ex)
+        {
+            // The account needs a person, so the caller reports it once and keeps it quiet until the
+            // operator signs in again.
+            return new SyncResult(
+                0,
+                0,
+                0,
+                0,
+                false,
+                "the folder list could not be read: " + ex.Message,
+                FailureKey: SyncFailureKeys.NeedsOperator);
+        }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             // The caller logs the failure and keeps it quiet while it repeats, so the engine
@@ -143,6 +162,7 @@ public sealed class SyncEngine
         int updated = 0;
         int attachmentsStored = 0;
         string? stopReason = null;
+        string? failureKey = null;
         bool completed = true;
         bool paused = false;
         TimeSpan? retryAfter = null;
@@ -171,6 +191,7 @@ public sealed class SyncEngine
             {
                 completed = false;
                 stopReason = outcome.StopReason;
+                failureKey = outcome.FailureKey;
                 break;
             }
 
@@ -190,7 +211,7 @@ public sealed class SyncEngine
             + (!completed ? "stopped: " + stopReason : paused ? "paused at its message allowance." : "completed."),
             new Dictionary<string, object?> { ["accountId"] = accountId.ToString("N") });
 
-        return new SyncResult(folders.Count, stored, updated, attachmentsStored, completed, stopReason, paused, retryAfter);
+        return new SyncResult(folders.Count, stored, updated, attachmentsStored, completed, stopReason, paused, retryAfter, failureKey);
     }
 
     private async Task<FolderOutcome> SyncFolderAsync(
@@ -281,6 +302,18 @@ public sealed class SyncEngine
             {
                 MailBridgeLog.Info("Sync", "The message list of folder " + folder.FullName + " is deferred by the request budget: " + ex.Message);
                 return new FolderOutcome(stored, updated, attachments, true, null, true, ex.RetryAfter);
+            }
+            catch (ProviderAuthenticationRequiredException ex)
+            {
+                // The account needs a person, so the caller reports it once and keeps it quiet until
+                // the operator signs in again.
+                return new FolderOutcome(
+                    stored,
+                    updated,
+                    attachments,
+                    false,
+                    "the message list of " + folder.FullName + " could not be read: " + ex.Message,
+                    FailureKey: SyncFailureKeys.NeedsOperator);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -567,7 +600,7 @@ public sealed class SyncEngine
         return new StoreOutcome(mimeAttachments.Count, null);
     }
 
-    private readonly record struct FolderOutcome(int Stored, int Updated, int Attachments, bool Completed, string? StopReason, bool Paused = false, TimeSpan? RetryAfter = null);
+    private readonly record struct FolderOutcome(int Stored, int Updated, int Attachments, bool Completed, string? StopReason, bool Paused = false, TimeSpan? RetryAfter = null, string? FailureKey = null);
 
     private readonly record struct StoreOutcome(int Attachments, string? Failure, bool Throttled = false, TimeSpan? RetryAfter = null);
 }

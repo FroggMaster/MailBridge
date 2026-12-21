@@ -163,7 +163,7 @@ public sealed class SyncWorker : BackgroundService
                 }
 
                 _tracker.SetError(account.Id, result.StopReason);
-                ReportFailure(account, result.StopReason);
+                ReportFailure(account, result.StopReason, result.FailureKey);
             }
 
             return result;
@@ -187,10 +187,14 @@ public sealed class SyncWorker : BackgroundService
     /// </summary>
     /// <param name="account">The account whose pass failed.</param>
     /// <param name="reason">Why the pass failed.</param>
-    private void ReportFailure(Account account, string? reason)
+    /// <param name="failureKey">
+    /// The stable name of the cause, when the pass reported one. The reason names the step that
+    /// failed and can change between passes, so the key decides whether the failure is a repeat.
+    /// </param>
+    private void ReportFailure(Account account, string? reason, string? failureKey)
     {
         string message = string.IsNullOrWhiteSpace(reason) ? "the pass did not complete" : reason;
-        FailureReportKind kind = _failures.Report(account.Id, message, DateTimeOffset.UtcNow);
+        FailureReportKind kind = _failures.Report(account.Id, failureKey ?? message, DateTimeOffset.UtcNow);
 
         if (kind == FailureReportKind.First)
         {

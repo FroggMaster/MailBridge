@@ -1,10 +1,12 @@
 namespace MailBridge.Providers.MailCom;
 
+using MailBridge.Core.Abstractions;
+
 /// <summary>
 /// Raised when the mail.com session is missing, expired or rejected by the provider, so an operator must
 /// authenticate before the operation can be retried. No automatic re-login is attempted.
 /// </summary>
-public sealed class MailComAuthenticationRequiredException : Exception
+public sealed class MailComAuthenticationRequiredException : ProviderAuthenticationRequiredException
 {
     /// <summary>Initializes a new instance of the <see cref="MailComAuthenticationRequiredException"/> class.</summary>
     public MailComAuthenticationRequiredException()
