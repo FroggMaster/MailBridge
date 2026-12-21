@@ -917,10 +917,16 @@
 
         refs.backupCreate.disabled = backupBusy;
         refs.backupRefresh.disabled = backupBusy || state.backups.loading;
+        refs.backupIncludeSecrets.disabled = backupBusy;
         refs.backupFile.disabled = backupBusy;
         refs.backupUpload.disabled = backupBusy || !state.backupFile;
         setBusy(refs.backupCreate, state.backups.requesting);
         setBusy(refs.backupRefresh, state.backups.loading);
+        refs.backupSecretsConfirm.disabled = backupBusy;
+        setBusy(refs.backupSecretsConfirm, state.backups.requesting);
+        refs.backupSecretsDialog.querySelectorAll('[data-close-dialog]').forEach((button) => {
+            button.disabled = state.backups.requesting === true;
+        });
         refs.backupList.querySelectorAll('[data-backup-restore]').forEach((button) => {
             button.disabled = backupBusy;
         });
@@ -1115,6 +1121,12 @@
             if (item.applicationVersion) {
                 meta.append(element('span', '', `MailBridge ${item.applicationVersion}`));
             }
+            if (item.includesSecretsKey === true) {
+                const secretsBadge = createStatusBadge('Includes secrets key', 'warning');
+                secretsBadge.classList.add('backup-secrets-badge');
+                secretsBadge.title = 'This archive contains the account secrets key and can decrypt stored environment variables.';
+                meta.append(secretsBadge);
+            }
             main.append(meta);
 
             const counts = item.counts;
@@ -1256,16 +1268,19 @@
         }
     }
 
-    async function startBackup() {
+    async function startBackup(includeSecrets = false) {
         if (isBackupControlsBusy()) {
-            return;
+            return false;
         }
         state.backups.requesting = true;
         state.backups.error = null;
         state.backups.statusError = null;
         syncBusyStates();
         try {
-            const { response, data } = await fetchJson('/api/v1/backups', { method: 'POST' });
+            const { response, data } = await fetchJson('/api/v1/backups', {
+                method: 'POST',
+                body: JSON.stringify({ includeSecrets: includeSecrets === true })
+            });
             if (data && typeof data === 'object' && data.operation && typeof data.operation === 'object') {
                 state.backups.operation = data.operation;
             }
@@ -1273,21 +1288,47 @@
                 state.backups.error = null;
                 showToast(responseMessage(data) || 'Backup started.', 'success');
                 void pollBackupOperation();
-            } else {
-                const message = responseMessage(data) || `The backup could not be started (HTTP ${response.status}).`;
-                if (!isBackupOperationRunning()) {
-                    state.backups.error = message;
-                }
-                showToast(message, 'error');
+                return true;
             }
+            const message = responseMessage(data) || `The backup could not be started (HTTP ${response.status}).`;
+            if (!isBackupOperationRunning()) {
+                state.backups.error = message;
+            }
+            showToast(message, 'error');
+            return false;
         } catch (error) {
             const message = `The backup request could not reach MailBridge. ${errorMessage(error)}`;
             state.backups.error = message;
             showToast(message, 'error');
+            return false;
         } finally {
             state.backups.requesting = false;
             renderBackups();
             syncBusyStates();
+        }
+    }
+
+    function openBackupSecretsDialog() {
+        if (isBackupControlsBusy()) {
+            return;
+        }
+        setInlineError(refs.backupSecretsError, '');
+        openDialog(refs.backupSecretsDialog);
+        syncBusyStates();
+    }
+
+    async function handleBackupSecretsSubmit(event) {
+        event.preventDefault();
+        if (isBackupControlsBusy() || state.backups.requesting) {
+            return;
+        }
+        setInlineError(refs.backupSecretsError, '');
+        const started = await startBackup(true);
+        if (started) {
+            refs.backupIncludeSecrets.checked = false;
+            refs.backupSecretsDialog.close();
+        } else {
+            setInlineError(refs.backupSecretsError, state.backups.error || 'The backup could not be started.');
         }
     }
 
@@ -1324,6 +1365,14 @@
         refs.restoreTarget.textContent = target.kind === 'upload'
             ? `Uploaded file: ${target.name}`
             : `Archive: ${target.name}`;
+        const selectedItem = target.kind === 'library' && Array.isArray(state.backups.items)
+            ? state.backups.items.find((item) => item && item.name === target.name)
+            : null;
+        const includesSecretsKey = Boolean(selectedItem && selectedItem.includesSecretsKey === true);
+        refs.restoreSecretsNote.hidden = !includesSecretsKey;
+        refs.restoreSecretsNote.textContent = includesSecretsKey
+            ? 'This backup includes the account secrets key. Restoring it will replace the local key and make stored environment variables from the backup readable again.'
+            : '';
         setInlineError(refs.restoreError, '');
         refs.restoreDialog.showModal();
         syncBusyStates();
@@ -1845,6 +1894,9 @@
         if (dialog === refs.restoreDialog) {
             return state.restoreBusy === true;
         }
+        if (dialog === refs.backupSecretsDialog) {
+            return state.backups.requesting === true;
+        }
         if (dialog === refs.environmentDialog) {
             return state.environment !== null && state.environment.busy === true;
         }
@@ -2222,8 +2274,18 @@
         refs.credentialForm.addEventListener('submit', (event) => void handleCredentialSubmit(event));
         refs.removeForm.addEventListener('submit', (event) => void handleRemoveAccount(event));
 
-        refs.backupCreate.addEventListener('click', () => void startBackup());
+        refs.backupCreate.addEventListener('click', () => {
+            if (isBackupControlsBusy()) {
+                return;
+            }
+            if (refs.backupIncludeSecrets.checked) {
+                openBackupSecretsDialog();
+            } else {
+                void startBackup(false);
+            }
+        });
         refs.backupRefresh.addEventListener('click', () => void loadBackups());
+        refs.backupSecretsForm.addEventListener('submit', (event) => void handleBackupSecretsSubmit(event));
         refs.backupFile.addEventListener('change', handleBackupFileChange);
         refs.backupUpload.addEventListener('click', () => {
             if (state.backupFile && !isBackupControlsBusy()) {
@@ -2276,6 +2338,12 @@
             state.restore = null;
             state.restoreBusy = false;
             setInlineError(refs.restoreError, '');
+            refs.restoreSecretsNote.hidden = true;
+            refs.restoreSecretsNote.textContent = '';
+            syncBusyStates();
+        });
+        refs.backupSecretsDialog.addEventListener('close', () => {
+            setInlineError(refs.backupSecretsError, '');
             syncBusyStates();
         });
         refs.environmentDialog.addEventListener('close', () => {
@@ -2315,13 +2383,15 @@
             'remove-address', 'remove-error', 'remove-confirm', 'folders-dialog',
             'folders-title', 'folders-subtitle', 'folder-list', 'folder-messages-title',
             'folder-messages-subtitle', 'folder-messages-list',
-            'backup-create', 'backup-refresh', 'backup-directory', 'backup-operation',
-            'backup-operation-kind', 'backup-operation-stage', 'backup-operation-percent',
-            'backup-progress', 'backup-progress-bar', 'backup-operation-message',
-            'backup-operation-files', 'backup-operation-bytes', 'backup-restore-note',
-            'backup-error', 'backup-count', 'backup-list', 'backup-file',
-            'backup-file-selection', 'backup-upload', 'restore-dialog', 'restore-form',
-            'restore-title', 'restore-target', 'restore-error', 'restore-confirm',
+            'backup-create', 'backup-refresh', 'backup-include-secrets', 'backup-directory',
+            'backup-operation', 'backup-operation-kind', 'backup-operation-stage',
+            'backup-operation-percent', 'backup-progress', 'backup-progress-bar',
+            'backup-operation-message', 'backup-operation-files', 'backup-operation-bytes',
+            'backup-restore-note', 'backup-error', 'backup-count', 'backup-list', 'backup-file',
+            'backup-file-selection', 'backup-upload', 'backup-secrets-dialog',
+            'backup-secrets-form', 'backup-secrets-error', 'backup-secrets-confirm',
+            'restore-dialog', 'restore-form', 'restore-title', 'restore-target',
+            'restore-secrets-note', 'restore-error', 'restore-confirm',
             'environment-dialog', 'environment-account', 'environment-error',
             'environment-count', 'environment-list', 'environment-form', 'environment-name',
             'environment-value', 'environment-save'
@@ -2401,6 +2471,7 @@
             folderMessagesList: 'folder-messages-list',
             backupCreate: 'backup-create',
             backupRefresh: 'backup-refresh',
+            backupIncludeSecrets: 'backup-include-secrets',
             backupDirectory: 'backup-directory',
             backupOperation: 'backup-operation',
             backupOperationKind: 'backup-operation-kind',
@@ -2418,10 +2489,15 @@
             backupFile: 'backup-file',
             backupFileSelection: 'backup-file-selection',
             backupUpload: 'backup-upload',
+            backupSecretsDialog: 'backup-secrets-dialog',
+            backupSecretsForm: 'backup-secrets-form',
+            backupSecretsError: 'backup-secrets-error',
+            backupSecretsConfirm: 'backup-secrets-confirm',
             restoreDialog: 'restore-dialog',
             restoreForm: 'restore-form',
             restoreTitle: 'restore-title',
             restoreTarget: 'restore-target',
+            restoreSecretsNote: 'restore-secrets-note',
             restoreError: 'restore-error',
             restoreConfirm: 'restore-confirm',
             environmentDialog: 'environment-dialog',

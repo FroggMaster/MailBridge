@@ -338,6 +338,16 @@
                 <code id="backup-directory" class="log-file-path">Waiting for backup status</code>
             </div>
 
+            <div class="backup-options">
+                <label class="backup-option" for="backup-include-secrets">
+                    <input id="backup-include-secrets" type="checkbox">
+                    <span class="backup-option-copy">
+                        <strong>Include the account secrets key</strong>
+                        <span>Adds <code>secrets/account-secrets.key</code> to the next backup so stored environment variables stay readable after restoring on another instance. Anyone with the archive can then decrypt values such as the mail.com password. Off by default; you will be asked to confirm before the backup starts.</span>
+                    </span>
+                </label>
+            </div>
+
             <div id="backup-operation" class="backup-operation" aria-label="Backup operation" hidden>
                 <div class="backup-operation-top">
                     <div>
@@ -486,6 +496,36 @@
         </form>
     </dialog>
 
+    <dialog id="backup-secrets-dialog" class="modal modal-small" aria-labelledby="backup-secrets-title">
+        <form id="backup-secrets-form" class="modal-shell">
+            <div class="modal-header">
+                <div>
+                    <p class="eyebrow danger-text">Sensitive archive</p>
+                    <h2 id="backup-secrets-title">Include the account secrets key?</h2>
+                </div>
+                <button class="icon-button" type="button" data-close-dialog aria-label="Close secrets key confirmation">
+                    <svg class="icon" aria-hidden="true"><use href="#icon-close"></use></svg>
+                </button>
+            </div>
+            <div class="modal-body">
+                <p class="modal-description">This backup will include <code>secrets/account-secrets.key</code>.</p>
+                <p class="modal-warning">Anyone who gets the archive can decrypt stored environment variables, including the mail.com password. Store it securely and share it only with people who should have that access.</p>
+                <ul class="restore-details">
+                    <li>Restoring this archive onto another MailBridge instance replaces that instance's account secrets key so the backed-up environment variables are readable there.</li>
+                    <li>Leave this option off unless you need stored environment variables to survive a restore elsewhere.</li>
+                </ul>
+                <p id="backup-secrets-error" class="inline-error" role="alert" hidden></p>
+            </div>
+            <div class="modal-footer">
+                <button class="button" type="button" data-close-dialog>Cancel</button>
+                <button id="backup-secrets-confirm" class="button button-danger" type="submit">
+                    <svg class="icon" aria-hidden="true"><use href="#icon-check"></use></svg>
+                    <span>Create backup with key</span>
+                </button>
+            </div>
+        </form>
+    </dialog>
+
     <dialog id="restore-dialog" class="modal modal-small" aria-labelledby="restore-title">
         <form id="restore-form" class="modal-shell">
             <div class="modal-header">
@@ -499,11 +539,13 @@
             </div>
             <div class="modal-body">
                 <p id="restore-target" class="modal-account"></p>
+                <p id="restore-secrets-note" class="modal-warning" hidden></p>
                 <p class="modal-description">The sync service will be stopped. The local database, stored mail and certificates will be replaced.</p>
                 <ul class="restore-details">
                     <li>Existing data is moved to a <code>pre-restore-&lt;timestamp&gt;</code> folder first.</li>
                     <li>Browser profiles and logs are untouched.</li>
                     <li>Browser sign-in may be needed again afterwards.</li>
+                    <li>If the backup includes the account secrets key, restoring it replaces the local key and makes stored environment variables from the backup readable again.</li>
                 </ul>
                 <p id="restore-error" class="inline-error" role="alert" hidden></p>
             </div>
