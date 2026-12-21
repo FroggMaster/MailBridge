@@ -344,7 +344,7 @@ public sealed class SqliteMailStore : IMailStore
                 await using SqliteCommand command = CreateCommand(
                     connection,
                     null,
-                    "SELECT " + AccountColumns + " FROM accounts WHERE address = @address LIMIT 1;");
+                    "SELECT " + AccountColumns + " FROM accounts WHERE address = @address COLLATE NOCASE LIMIT 1;");
                 Bind(command, "@address", address);
                 await using SqliteDataReader reader = await command.ExecuteReaderAsync(ct).ConfigureAwait(false);
                 return await reader.ReadAsync(ct).ConfigureAwait(false) ? ReadAccount(reader) : null;
