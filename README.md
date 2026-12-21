@@ -32,14 +32,15 @@ reproduced unattended.
 | Area | Status |
 | --- | --- |
 | Core domain, storage contracts, MIME reconstruction, IMAP envelope/body structure | Implemented |
-| SQLite metadata store + content-addressed blob store with schema migrations | Implemented, 66-assertion self check |
-| Synchronisation engine (date-limited window, paced by the request budget) | Implemented |
+| SQLite metadata store + content-addressed blob store with schema migrations | Implemented, 76-assertion self check |
+| Synchronisation engine (whole-mailbox scan, paced by the request budget) | Implemented |
 | mail.com web transport (HTTP JSON, bearer tokens) + request budget | Implemented, 16-assertion self check |
 | Browser layer (persistent per-account profile, login detection, token observation) | Implemented; interactive sign-in needs a headed browser |
 | Embedded IMAP4rev1 server | Implemented, verified with MailKit in the end to end test; Thunderbird not yet tested |
 | Embedded SMTP submission server (queue, sender check, size limit) | Implemented, verified with MailKit in the end to end test |
-| Service host: workers, status page and management API | Implemented |
-| Command line tool: account, password, login, sync, status, version, backup/restore | Implemented |
+| Sync service host: workers, embedded servers and loopback control API | Implemented |
+| Dashboard web service: status, account actions, logs, backup/restore, environment variables | Implemented |
+| Command line tool: account, password, login, env, sync, status, version, backup/restore | Implemented |
 | POP3 server | Not implemented (deferred) |
 | Forwarding rules, migration to another provider, full backfill workflow | Not implemented |
 | Read/flag changes made in a mail client pushed to the provider | Not implemented (recorded locally as pending) |
@@ -82,7 +83,8 @@ $env:MAILBRIDGE_LOCAL_PASSWORD = "choose-a-local-password"
 Remove-Item Env:\MAILBRIDGE_LOCAL_PASSWORD
 
 # 3. Sign in once in a visible browser. The operator completes the second factor in the window.
-#    MAILBRIDGE_PROBE_PASSWORD is optional; when set, the password field is filled automatically.
+#    The mail.com password can be set for this account with `env set` (see below);
+#    the MAILBRIDGE_PROBE_PASSWORD process variable is used as a fallback.
 $env:MAILBRIDGE_PROBE_PASSWORD = "the-mailcom-password"
 & $cli login you@example.com
 Remove-Item Env:\MAILBRIDGE_PROBE_PASSWORD
@@ -90,9 +92,14 @@ Remove-Item Env:\MAILBRIDGE_PROBE_PASSWORD
 # 4. Optional: a bounded foreground sync before starting the service.
 & $cli sync you@example.com --days 7 --max 10
 
-# 5. Run the service. Dashboard: http://127.0.0.1:18080  API: http://127.0.0.1:18080/api/v1/status
-dotnet run --project src\MailBridge.Service -c Release
+# 5. Run the dashboard. It starts the sync service as a child process.
+#    Dashboard: http://127.0.0.1:18080/  API: http://127.0.0.1:18080/api/v1/status
+src\MailBridge.Dashboard\bin\Release\net10.0\mailbridge-dashboard.exe
 ```
+
+The sync service can also be run directly with
+`dotnet run --project src\MailBridge.Service -c Release`; the dashboard then
+attaches to its loopback control endpoint on port 18081.
 
 On Linux use `src/MailBridge.Cli/bin/Release/net10.0/mailbridge-cli` and
 `src/MailBridge.Service/bin/Release/net10.0/mailbridge` in the same way.
@@ -143,17 +150,70 @@ are restored, so mail clients keep working. The archive contains the mailbox,
 the account settings and the certificate private key, so store it securely.
 Use `--force` on `backup create` to overwrite an existing archive.
 
+The dashboard's **Backup and restore** panel drives the same archive format:
+
+- **Create backup** starts a background backup in the backup folder
+  (`<data-dir>/backups` by default) and shows file and byte progress. Recent
+  backups are listed with their manifest counts and any archive that cannot be
+  read.
+- **Restore** on a listed backup, or **Restore from file** with a zip chosen on
+  the computer, first asks for confirmation. The dashboard stops the sync
+  service, verifies the archive in a staging folder, moves the current
+  database, stored payloads and certificates into a
+  `pre-restore-<timestamp>` folder, applies the restore, applies any pending
+  schema migrations and restarts the sync service if it was running before.
+  Browser profiles and logs are left alone.
+- While a restore runs, other dashboard API calls answer HTTP 503, and the
+  dashboard's service and backup controls are disabled until the operation
+  finishes. A restore that fails validation leaves the existing data in place
+  and restarts the sync service. Uploaded files are saved only in the system
+  temporary folder during the restore and are removed afterwards. The dashboard
+  accepts uploads up to 16 GiB.
+
+### Per-account environment variables
+
+Sign-in inputs can be stored with an account instead of in the process
+environment. `MAILBRIDGE_PROBE_PASSWORD` is the mail.com password the browser
+transport fills into the sign-in form; a stored value takes precedence over a
+process environment variable of the same name, which remains the fallback.
+
+```powershell
+# List names and states (values are never shown).
+& $cli env list you@example.com
+
+# Set a value: read from MAILBRIDGE_ENV_VALUE or prompted with masked input.
+& $cli env set you@example.com MAILBRIDGE_PROBE_PASSWORD
+
+# Remove a value.
+& $cli env remove you@example.com MAILBRIDGE_PROBE_PASSWORD
+```
+
+The dashboard's **Environment** button on an account card does the same over
+`/api/v1/accounts/{id}/environment`. Names are normalized to upper case and
+may contain letters, digits and underscores, starting with a letter or
+underscore. Values are encrypted at rest with AES-256-GCM using a per-instance
+key stored at `<data-dir>/secrets/account-secrets.key`; the API never returns
+a value. The key is not part of any backup, so entries restored into an
+instance with a different key show **Needs re-entry** (`readable: false`)
+until the value is entered again. Restoring on the same instance keeps the
+existing key and its values readable.
+
 ### What the service exposes
 
-- `http://127.0.0.1:18080/` is a small status page (accounts, listener state,
-  stored message count, last sync, last error).
-- `http://127.0.0.1:18080/api/v1/...` is the management API: status, accounts
-  (add, remove, enable, disable, password), folders, stored messages, queue and
-  a manual sync trigger. It binds to loopback and has no authentication in this
-  build; do not expose the port.
-- `appsettings.json` next to the service binary configures ports, the sync
-  interval, the initial window in days and the request budget. See
-  `src/MailBridge.Service/appsettings.json` for the defaults.
+- `http://127.0.0.1:18080/` is the dashboard web service: account status,
+  stored mail, logs, backup and restore, and per-account environment
+  variables. It starts the sync service when it is not running and can start,
+  stop or restart it.
+- `http://127.0.0.1:18080/api/v1/...` is the dashboard's management API:
+  status, accounts (add, remove, enable, disable, password, environment),
+  folders, stored messages, queue, logs, backup and restore, and a manual sync
+  trigger. The sync service's own control API is on loopback port 18081 and is
+  used by the dashboard. Both bind to loopback and have no authentication in
+  this build; do not expose the ports.
+- `src\MailBridge.Dashboard\appsettings.json` configures the dashboard port and
+  whether it starts the sync service; `src\MailBridge.Service\appsettings.json`
+  configures the sync interval, initial window in days, request budget, browser
+  and protocol listeners, and the control endpoint.
 
 ### Tests and self checks
 
@@ -187,8 +247,9 @@ MailBridge/
     MailBridge.Browser/          Playwright browser layer: profiles, login detection, token observation
     MailBridge.Providers.MailCom/ mail.com HTTP transport, request budget, transport factory, self check
     MailBridge.Protocols/        Embedded IMAP4rev1 and SMTP submission servers, self check
-    MailBridge.Service/          Host: workers, status page, management API, appsettings.json
-    MailBridge.Cli/              Command line tool
+    MailBridge.Service/          Sync service host: workers, embedded servers, loopback control API, appsettings.json
+    MailBridge.Dashboard/        Dashboard web service and static UI: status, logs, backup/restore, environment variables
+    MailBridge.Cli/              Command line tool: account, login, env, backup/restore, sync
     MailBridge.ProviderProbe/    Live provider observation tool (milestone 1 and 2)
   tests/
     MailBridge.EndToEnd/         Integration test: real store + real servers + MailKit clients
