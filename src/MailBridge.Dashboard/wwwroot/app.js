@@ -581,8 +581,8 @@
 
         let storedMessagesNote = 'Waiting for status';
         if (status && isKnownNumber(totals.providerTotal)) {
-            storedMessagesNote = `of ${formatCount(totals.providerTotal)}`;
-            if (isKnownNumber(totals.remainingToSync)) {
+            storedMessagesNote = `of ${formatCount(totals.providerTotal)} on the provider`;
+            if (isKnownNumber(totals.remainingToSync) && totals.remainingToSync > 0) {
                 storedMessagesNote += ` · ${formatCount(totals.remainingToSync)} left`;
             }
         } else if (status && isKnownNumber(totals.storedMessages) && totals.storedMessages === 0) {
@@ -668,23 +668,25 @@
         const hasInboxTotal = isKnownNumber(account.inboxTotal);
         const hasProviderTotal = isKnownNumber(account.providerTotal);
 
+        // The stored count covers every local folder, so the provider counts are named
+        // instead of being phrased as a part of it.
+        details.push('Across all folders');
+
         if (hasInboxTotal) {
-            details.push(`of ${formatCount(account.inboxTotal)} in INBOX`);
+            details.push(`Provider INBOX: ${formatCount(account.inboxTotal)}`);
         }
         if (hasProviderTotal && (!hasInboxTotal || account.providerTotal !== account.inboxTotal)) {
-            details.push(hasInboxTotal
-                ? `Provider total: ${formatCount(account.providerTotal)} across folders`
-                : `of ${formatCount(account.providerTotal)} across folders`);
+            details.push(`Provider folders: ${formatCount(account.providerTotal)}`);
         }
         if (isKnownNumber(account.remainingToSync)) {
-            details.push(`${formatCount(account.remainingToSync)} left to sync`);
+            details.push(account.remainingToSync > 0
+                ? `${formatCount(account.remainingToSync)} left to sync`
+                : 'Nothing left to sync');
         }
 
         return {
             details,
-            title: details.length > 0
-                ? details.join('. ')
-                : 'Provider message counts have not been reported yet'
+            title: details.join('. ') + '.'
         };
     }
 
@@ -727,7 +729,7 @@
         const messageStats = accountMessageStats(account);
         stats.append(
             createAccountStat(
-                'Messages',
+                'Stored messages',
                 formatCount(account.messagesStored),
                 messageStats.title,
                 messageStats.details
