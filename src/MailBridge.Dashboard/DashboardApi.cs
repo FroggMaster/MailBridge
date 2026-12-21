@@ -77,8 +77,11 @@ public static class DashboardApi
             }
 
             IReadOnlyList<OutgoingMessage> allQueued = await services.Store.ListOutgoingAsync(null, 1000, ct).ConfigureAwait(false);
-            int queuedMessages = allQueued.Count(static m => m.State is OutgoingState.Pending or OutgoingState.Processing or OutgoingState.RetryScheduled);
-            List<QueuedMessage> queue = allQueued
+            // The queue shows only messages that are still waiting for delivery or need operator attention;
+            // delivered, cancelled and permanently failed rows are history, not queue.
+            List<OutgoingMessage> active = allQueued.Where(static m => IsActive(m.State)).ToList();
+            int queuedMessages = active.Count;
+            List<QueuedMessage> queue = active
                 .OrderByDescending(static m => m.CreatedUtc)
                 .Take(25)
                 .Select(static m => new QueuedMessage(m.Id, m.AccountId, m.Subject, m.To, m.State.ToString(), m.Attempts, m.CreatedUtc, m.LastError))
@@ -241,5 +244,14 @@ public static class DashboardApi
             IReadOnlyList<OutgoingMessage> queued = await services.Store.ListOutgoingAsync(null, Math.Clamp(limit ?? 100, 1, 1000), ct).ConfigureAwait(false);
             return Results.Json(queued.Select(static m => new QueuedMessage(m.Id, m.AccountId, m.Subject, m.To, m.State.ToString(), m.Attempts, m.CreatedUtc, m.LastError)));
         });
+    }
+
+    private static bool IsActive(OutgoingState state)
+    {
+        return state is OutgoingState.Pending
+            or OutgoingState.Processing
+            or OutgoingState.RetryScheduled
+            or OutgoingState.AuthenticationRequired
+            or OutgoingState.Uncertain;
     }
 }

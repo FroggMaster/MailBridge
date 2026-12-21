@@ -169,13 +169,14 @@ public sealed class ApplicationServices
         }
 
         IReadOnlyList<OutgoingMessage> queued = await _store.ListOutgoingAsync(null, 1000, cancellationToken).ConfigureAwait(false);
+        int activeQueued = queued.Count(static m => m.State is OutgoingState.Pending or OutgoingState.Processing or OutgoingState.RetryScheduled or OutgoingState.AuthenticationRequired or OutgoingState.Uncertain);
 
         return new ServiceStatus(
             ProductVersion,
             startedUtc,
             (long)(DateTimeOffset.UtcNow - startedUtc).TotalSeconds,
             statuses,
-            queued.Count,
+            activeQueued,
             storedMessages,
             0,
             listeners);
