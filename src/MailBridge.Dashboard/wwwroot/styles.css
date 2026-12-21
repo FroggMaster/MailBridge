@@ -1293,6 +1293,10 @@ h3 {
     color: var(--text-soft);
 }
 
+.folder-row[data-fetching="true"] .folder-name {
+    color: var(--accent-strong);
+}
+
 .folder-row-header {
     background: var(--surface-soft);
     color: var(--subtle);

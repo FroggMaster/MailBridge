@@ -172,6 +172,7 @@ public static class DashboardApi
                     {
                         id = folder.Id,
                         name = folder.Name,
+                        fullName = folder.FullName,
                         type = folder.Type,
                         isVirtual = folder.Virtual,
                         storedMessages = folderMessages,
@@ -209,6 +210,9 @@ public static class DashboardApi
                     inboxTotal,
                     providerTotal = accountProviderTotal,
                     remainingToSync = accountProviderTotal is { } accountTotal ? Math.Max(0, accountTotal - messages) : (int?)null,
+                    pendingFolders = states.TryGetValue(account.Id, out SyncAccountState? pendingState)
+                        ? pendingState.PendingFolders ?? []
+                        : [],
                     folderDetails,
                     environmentVariables = await services.Store.ListAccountEnvironmentAsync(account.Id, ct).ConfigureAwait(false),
                 });

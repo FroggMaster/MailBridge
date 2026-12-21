@@ -24,10 +24,12 @@ public sealed record SyncServiceStatus(
 /// <param name="AuthenticationState">The authentication state, as a readable phrase.</param>
 /// <param name="LastSyncUtc">When the account last completed a synchronisation pass.</param>
 /// <param name="LastError">The last error, when there is one.</param>
+/// <param name="PendingFolders">The folders whose mail is still being fetched.</param>
 public sealed record SyncAccountState(
     Guid Id,
     bool Enabled,
     bool Paused,
     string AuthenticationState,
     DateTimeOffset? LastSyncUtc,
-    string? LastError);
+    string? LastError,
+    IReadOnlyList<string>? PendingFolders = null);

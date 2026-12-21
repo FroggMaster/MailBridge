@@ -139,6 +139,7 @@ public sealed class SyncWorker : BackgroundService
             {
                 _tracker.SetAuthentication(account.Id, "connected");
                 _tracker.SetError(account.Id, null);
+                _tracker.SetPendingFolders(account.Id, []);
 
                 // The last sync time is when the account last ran a pass to its end without an error, whether
                 // the pass finished the folder scan or paused at its message allowance; a pass cut short by a
@@ -163,6 +164,7 @@ public sealed class SyncWorker : BackgroundService
                 }
 
                 _tracker.SetError(account.Id, result.StopReason);
+                _tracker.SetPendingFolders(account.Id, result.PendingFolders ?? []);
                 ReportFailure(account, result.StopReason, result.FailureKey);
             }
 

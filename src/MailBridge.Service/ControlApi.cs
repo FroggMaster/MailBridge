@@ -47,7 +47,8 @@ public static class ControlApi
                     account.Paused,
                     services.States.StateOf(account.Id),
                     services.States.LastSyncOf(account.Id),
-                    services.States.LastErrorOf(account.Id)));
+                    services.States.LastErrorOf(account.Id),
+                    services.States.PendingFoldersOf(account.Id)));
             }
 
             IReadOnlyList<ListenerStatus> listenerStatuses = listeners

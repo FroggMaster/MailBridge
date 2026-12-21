@@ -930,6 +930,8 @@ internal static class Program
             bool sameKey = string.Equals(folderFailure.FailureKey, messageFailure.FailureKey, StringComparison.Ordinal);
             bool keyIsOperator = string.Equals(folderFailure.FailureKey, SyncFailureKeys.NeedsOperator, StringComparison.Ordinal);
             bool reasonsDiffer = !string.Equals(folderFailure.StopReason, messageFailure.StopReason, StringComparison.Ordinal);
+            IReadOnlyList<string> pending = messageFailure.PendingFolders ?? [];
+            bool pendingNamesFolder = pending.Contains("INBOX", StringComparer.Ordinal);
             RepeatedFailureReporter keyed = new(TimeSpan.FromMinutes(15));
             FailureReportKind keyedFirst = keyed.Report(account.Id, folderFailure.FailureKey ?? string.Empty, DateTimeOffset.UtcNow);
             FailureReportKind keyedSecond = keyed.Report(account.Id, messageFailure.FailureKey ?? string.Empty, DateTimeOffset.UtcNow);
@@ -940,11 +942,13 @@ internal static class Program
                 && keyIsOperator
                 && sameKey
                 && reasonsDiffer
+                && pendingNamesFolder
                 && keyedFirst == FailureReportKind.First
                 && keyedSecond == FailureReportKind.Silent,
                 "folderKey=" + (folderFailure.FailureKey ?? "none")
                     + " messageKey=" + (messageFailure.FailureKey ?? "none")
                     + " reasonsDiffer=" + reasonsDiffer.ToString(CultureInfo.InvariantCulture)
+                    + " pending=" + string.Join(",", pending)
                     + " first=" + keyedFirst.ToString()
                     + " second=" + keyedSecond.ToString());
 

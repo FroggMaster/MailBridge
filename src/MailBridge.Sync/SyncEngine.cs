@@ -35,6 +35,11 @@ public sealed record SyncScope(
 /// repeats. The stop reason names the step that failed and can change between passes, so the key
 /// names the cause instead.
 /// </param>
+/// <param name="PendingFolders">
+/// The folders the pass did not finish, so the caller can say which mail is still being fetched. The
+/// provider's own folder counters are not used for this, because they do not always match the number
+/// of messages a folder holds.
+/// </param>
 public sealed record SyncResult(
     int FoldersSeen,
     int MessagesStored,
@@ -44,7 +49,8 @@ public sealed record SyncResult(
     string? StopReason,
     bool Paused = false,
     TimeSpan? RetryAfter = null,
-    string? FailureKey = null);
+    string? FailureKey = null,
+    IReadOnlyList<string>? PendingFolders = null);
 
 /// <summary>
 /// Pulls the mailbox from the provider and writes it into the local archive.
@@ -166,6 +172,7 @@ public sealed class SyncEngine
         bool completed = true;
         bool paused = false;
         TimeSpan? retryAfter = null;
+        List<string> pendingFolders = [];
 
         foreach (Folder folder in folders)
         {
@@ -192,6 +199,8 @@ public sealed class SyncEngine
                 completed = false;
                 stopReason = outcome.StopReason;
                 failureKey = outcome.FailureKey;
+                pendingFolders.Add(folder.FullName);
+                CollectPendingFolders(folders, folder, pendingFolders);
                 break;
             }
 
@@ -199,6 +208,8 @@ public sealed class SyncEngine
             {
                 paused = true;
                 retryAfter = outcome.RetryAfter;
+                pendingFolders.Add(folder.FullName);
+                CollectPendingFolders(folders, folder, pendingFolders);
                 break;
             }
         }
@@ -211,7 +222,33 @@ public sealed class SyncEngine
             + (!completed ? "stopped: " + stopReason : paused ? "paused at its message allowance." : "completed."),
             new Dictionary<string, object?> { ["accountId"] = accountId.ToString("N") });
 
-        return new SyncResult(folders.Count, stored, updated, attachmentsStored, completed, stopReason, paused, retryAfter, failureKey);
+        return new SyncResult(folders.Count, stored, updated, attachmentsStored, completed, stopReason, paused, retryAfter, failureKey, pendingFolders);
+    }
+
+    /// <summary>Names the folders that the pass did not reach, so the caller can say what is still missing.</summary>
+    /// <param name="folders">The folders of the account in the order they were visited.</param>
+    /// <param name="current">The folder the pass stopped at.</param>
+    /// <param name="pending">The list to add the remaining folders to.</param>
+    private static void CollectPendingFolders(IReadOnlyList<Folder> folders, Folder current, List<string> pending)
+    {
+        bool reachedCurrent = false;
+        foreach (Folder folder in folders)
+        {
+            if (!reachedCurrent)
+            {
+                if (ReferenceEquals(folder, current))
+                {
+                    reachedCurrent = true;
+                }
+
+                continue;
+            }
+
+            if (!folder.Virtual)
+            {
+                pending.Add(folder.FullName);
+            }
+        }
     }
 
     private async Task<FolderOutcome> SyncFolderAsync(

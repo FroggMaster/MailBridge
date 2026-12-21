@@ -196,6 +196,7 @@ public sealed class AccountStateTracker
     private readonly Dictionary<Guid, string> _authentication = [];
     private readonly Dictionary<Guid, DateTimeOffset?> _lastSync = [];
     private readonly Dictionary<Guid, string?> _lastError = [];
+    private readonly Dictionary<Guid, IReadOnlyList<string>> _pendingFolders = [];
 
     /// <summary>Records the authentication state of an account.</summary>
     public void Register(Guid accountId, string state)
@@ -237,5 +238,20 @@ public sealed class AccountStateTracker
     public string? LastErrorOf(Guid accountId)
     {
         return _lastError.TryGetValue(accountId, out string? error) ? error : null;
+    }
+
+    /// <summary>Records the folders whose mail is still being fetched.</summary>
+    /// <param name="accountId">The account.</param>
+    /// <param name="folders">The folders that were not finished, or an empty list when none are.</param>
+    public void SetPendingFolders(Guid accountId, IReadOnlyList<string> folders)
+    {
+        ArgumentNullException.ThrowIfNull(folders);
+        _pendingFolders[accountId] = folders;
+    }
+
+    /// <summary>The folders whose mail is still being fetched.</summary>
+    public IReadOnlyList<string> PendingFoldersOf(Guid accountId)
+    {
+        return _pendingFolders.TryGetValue(accountId, out IReadOnlyList<string>? folders) ? folders : [];
     }
 }

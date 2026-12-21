@@ -267,7 +267,9 @@ including the mail.com password.
   draft and deleted mail that mail.com does not count. The **Folders** panel in
   the **Mail** tab lists every folder with both numbers and marks the folders
   where they differ; mail.com's count for Drafts, for example, is not the
-  number of messages the folder holds.
+  number of messages the folder holds. A folder that the synchronisation is
+  still filling is marked **Still fetching**, because what is missing is
+  decided by what was fetched and not by the provider's counters.
 - `http://127.0.0.1:18080/api/v1/...` is the dashboard's management API:
   status, accounts (add, remove, enable, disable, password, environment),
   folders, stored messages, queue, logs, backup and restore, a manual sync

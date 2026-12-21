@@ -683,6 +683,7 @@
         const hasInboxTotal = isKnownNumber(account.inboxTotal);
         const hasProviderTotal = isKnownNumber(account.providerTotal);
         const stored = isKnownNumber(account.messagesStored) ? account.messagesStored : null;
+        const pending = Array.isArray(account.pendingFolders) ? account.pendingFolders : [];
 
         // The mailbox total is the provider's count and grows with the inbox. The local archive also
         // holds sent, draft and deleted mail, so its size is named separately.
@@ -693,7 +694,9 @@
         if (hasInboxTotal) {
             details.push(`Provider INBOX: ${formatCount(account.inboxTotal)}`);
         }
-        if (isKnownNumber(account.remainingToSync)) {
+        if (pending.length > 0) {
+            details.push(`Still fetching: ${pending.join(', ')}`);
+        } else if (isKnownNumber(account.remainingToSync)) {
             details.push(account.remainingToSync > 0
                 ? `${formatCount(account.remainingToSync)} left to sync`
                 : 'Nothing left to sync');
@@ -967,9 +970,10 @@
             }
 
             folderCount += details.length;
+            const pending = new Set(Array.isArray(account.pendingFolders) ? account.pendingFolders : []);
             const rows = details
                 .filter((folder) => folder.isVirtual !== true)
-                .map((folder) => createFolderRow(folder));
+                .map((folder) => createFolderRow(folder, pending));
             if (rows.length === 0) {
                 return;
             }
@@ -1011,14 +1015,17 @@
         return row;
     }
 
-    function createFolderRow(folder) {
+    function createFolderRow(folder, pending) {
         const stored = Number(folder.storedMessages);
         const providerTotal = isKnownNumber(folder.providerTotal) ? Number(folder.providerTotal) : null;
         const name = String(folder.name || 'Folder');
+        const fullName = String(folder.fullName || name);
         const differs = providerTotal !== null && providerTotal !== stored;
+        const fetching = pending instanceof Set && pending.has(fullName);
 
         const row = element('div', 'folder-row');
         row.dataset.differs = String(differs);
+        row.dataset.fetching = String(fetching);
 
         const nameCell = element('div', 'folder-name', name);
         nameCell.title = name;
@@ -1032,7 +1039,11 @@
         providerCell.title = 'What the provider counts for this folder';
         row.append(providerCell);
 
-        if (differs) {
+        if (fetching) {
+            const badge = createStatusBadge('Still fetching', 'accent', false);
+            badge.title = 'The synchronisation is still fetching this folder';
+            row.append(badge);
+        } else if (differs) {
             const difference = providerTotal === null ? 0 : stored - providerTotal;
             const badge = createStatusBadge(
                 difference > 0 ? `+${formatCount(difference)} here` : `-${formatCount(Math.abs(difference))} here`,
