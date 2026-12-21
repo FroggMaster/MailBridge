@@ -1080,7 +1080,7 @@
         row.append(element('div', 'folder-name', 'Folder'));
         row.append(element('div', 'folder-number', 'Stored here'));
         row.append(element('div', 'folder-number', 'Provider'));
-        row.append(element('div', 'folder-number', 'Difference'));
+        row.append(element('div', 'folder-status', 'Difference'));
         return row;
     }
 
@@ -1108,10 +1108,11 @@
         providerCell.title = 'What the provider counts for this folder';
         row.append(providerCell);
 
+        const statusCell = element('div', 'folder-status');
         if (fetching) {
             const badge = createStatusBadge('Still fetching', 'accent', false);
             badge.title = 'The synchronisation is still fetching this folder';
-            row.append(badge);
+            statusCell.append(badge);
         } else if (differs) {
             const difference = providerTotal === null ? 0 : stored - providerTotal;
             const badge = createStatusBadge(
@@ -1122,8 +1123,9 @@
             badge.title = difference > 0
                 ? 'The local archive holds more messages than the provider counts for this folder'
                 : 'The provider counts more messages than are stored here';
-            row.append(badge);
+            statusCell.append(badge);
         }
+        row.append(statusCell);
 
         return row;
     }

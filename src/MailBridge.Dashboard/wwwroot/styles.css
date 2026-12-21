@@ -1250,20 +1250,29 @@ h3 {
 }
 
 .folder-rows {
-    border: 1px solid var(--border-soft);
+    border: 1px solid var(--border);
     border-radius: var(--radius-medium);
     overflow: hidden;
 }
 
 .folder-row {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) 110px 130px auto;
+    grid-template-columns: minmax(0, 1fr) 110px 130px 130px;
     align-items: center;
-    gap: 12px;
     min-width: 0;
-    padding: 9px 13px;
-    border-top: 1px solid var(--border-soft);
+    padding: 0;
+    border-top: 1px solid var(--border);
     font-size: 0.72rem;
+}
+
+.folder-row > * {
+    min-width: 0;
+    padding: 9px 12px;
+    border-left: 1px solid var(--border-soft);
+}
+
+.folder-row > :first-child {
+    border-left: 0;
 }
 
 .folder-row:first-child {
@@ -1289,6 +1298,12 @@ h3 {
     text-align: right;
 }
 
+.folder-status {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
 .folder-row[data-differs="true"] .folder-number {
     color: var(--text-soft);
 }
@@ -1310,6 +1325,10 @@ h3 {
     color: var(--subtle);
     font-family: var(--font-sans);
     font-size: inherit;
+}
+
+.folder-row-header .folder-status {
+    color: var(--subtle);
 }
 
 .panel {
@@ -2812,13 +2831,17 @@ h3 {
     }
 
     .folder-row {
-        grid-template-columns: minmax(0, 1fr) 80px 90px;
-        gap: 8px;
+        grid-template-columns: minmax(0, 1fr) 64px 76px 92px;
+    }
+
+    .folder-row > * {
+        padding: 8px 6px;
     }
 
     .folder-row .status-badge {
-        grid-column: 1 / -1;
-        justify-self: start;
+        min-height: 20px;
+        padding: 2px 5px;
+        font-size: 0.6rem;
     }
 
     .backup-operation-details {
