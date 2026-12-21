@@ -923,6 +923,9 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
 
     private async Task<BrowserSession> GetSessionAsync(Guid accountId, CancellationToken cancellationToken)
     {
+        string address = _addresses.TryGetValue(accountId, out string? registered) && registered is not null
+            ? registered
+            : string.Empty;
         BrowserSession? existing = _browserSessions.FindSession(accountId);
         if (existing is not null)
         {
@@ -933,10 +936,11 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
             }
 
             throw new MailComAuthenticationRequiredException(
-                "The mail.com browser session is not authenticated (state: " + existing.LoginState.ToString() + ").");
+                "The mail.com browser session is not authenticated (state: " + existing.LoginState.ToString() + ")."
+                + OperatorAdvice(address));
         }
 
-        if (!_addresses.TryGetValue(accountId, out string? address) || string.IsNullOrWhiteSpace(address))
+        if (string.IsNullOrWhiteSpace(address))
         {
             throw new InvalidOperationException(
                 "No mail.com address is registered for account " + accountId.ToString("N", CultureInfo.InvariantCulture)
@@ -956,13 +960,28 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
         catch (BrowserAuthenticationRequiredException ex)
         {
             throw new MailComAuthenticationRequiredException(
-                "The mail.com browser session requires the operator (" + ex.State.ToString() + "): " + ex.Message,
+                "The mail.com browser session requires the operator (" + ex.State.ToString() + "): " + ex.Message
+                + OperatorAdvice(address),
                 ex);
         }
         catch (BrowserUnavailableException ex)
         {
             throw new MailComTemporaryException("The mail.com browser session could not be started: " + ex.Message, ex);
         }
+    }
+
+    /// <summary>What the operator has to do when the provider session needs a person.</summary>
+    /// <param name="address">The account address, when it is known.</param>
+    /// <returns>The advice to append to the message, or an empty string when the address is unknown.</returns>
+    private static string OperatorAdvice(string address)
+    {
+        if (string.IsNullOrWhiteSpace(address))
+        {
+            return string.Empty;
+        }
+
+        return " Sign in again with mailbridge-cli login " + address
+            + " and restart the sync service; the service does not sign in again by itself.";
     }
 
     private async Task<string> GetTokenAsync(Guid accountId, string scope, CancellationToken cancellationToken)

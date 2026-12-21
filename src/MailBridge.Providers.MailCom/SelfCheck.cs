@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using MailBridge.Browser;
 using MailBridge.Core.Abstractions;
 using MailBridge.Core.Configuration;
 using MailBridge.Core.Domain;
@@ -249,6 +250,7 @@ public static class SelfCheck
             RunMessageModelChecks(Check);
             RunHeaderConverterCheck(Check);
             RunRequestShapeChecks(Check);
+            RunLoginStateChecks(Check);
             await RunRequestBudgetChecksAsync(Check, cancellationToken).ConfigureAwait(false);
             await RunTransportFactoryCheckAsync(Check).ConfigureAwait(false);
         }
@@ -658,5 +660,31 @@ public static class SelfCheck
             ok
                 ? "MailComTransportFactory has the mailcom provider id and returns the same mailcom-web transport for repeated Create calls for one account"
                 : "MailComTransportFactory did not return the expected transport");
+    }
+
+    private static void RunLoginStateChecks(Action<string, bool, string> check)
+    {
+        LoginStateMachine machine = new();
+        bool firstAttempt = machine.TryBeginAuthentication(operatorInitiated: false, "Automatic session establishment started.");
+        machine.MarkAuthenticated("The mailbox session is established.");
+        machine.MarkSessionExpired("The provider session ended.");
+        string expiredReason = machine.Reason ?? string.Empty;
+
+        // The automatic attempt after the expiry is refused and must not replace the reason that
+        // tells the operator what happened.
+        bool secondAttempt = machine.TryBeginAuthentication(operatorInitiated: false, "Automatic session establishment started.");
+        string reasonAfterRefusal = machine.Reason ?? string.Empty;
+
+        check(
+            "login.expiry-needs-operator",
+            firstAttempt && !secondAttempt && machine.State == LoginState.NeedsOperator,
+            machine.State == LoginState.NeedsOperator
+                ? "the account needs the operator after the session expired and no automatic attempt is started again"
+                : "the account did not move to the state that needs the operator");
+        check(
+            "login.refusal-keeps-reason",
+            expiredReason.Contains("provider session ended", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(expiredReason, reasonAfterRefusal, StringComparison.Ordinal),
+            "the reason after the refused attempt is: " + reasonAfterRefusal);
     }
 }

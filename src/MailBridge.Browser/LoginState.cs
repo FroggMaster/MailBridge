@@ -140,8 +140,10 @@ public sealed class LoginStateMachine
                     newState = _state;
                     newReason = _reason;
                 }
-                else
+                else if (string.IsNullOrWhiteSpace(_reason))
                 {
+                    // The reason that says what the operator has to do is kept; a refused
+                    // automatic attempt must not replace it with the reason of the attempt.
                     _reason = reason ?? (_state == LoginState.NeedsOperator
                         ? "Login is not retried automatically after a failure; an operator must authenticate."
                         : "Login is not retried automatically; an operator must authenticate.");
