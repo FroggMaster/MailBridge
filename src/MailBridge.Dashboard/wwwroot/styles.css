@@ -2213,6 +2213,10 @@ h3 {
     background: var(--surface-soft);
 }
 
+.environment-help:first-child {
+    margin-top: 0;
+}
+
 .environment-help > summary {
     padding: 9px 12px;
     color: var(--accent-strong);

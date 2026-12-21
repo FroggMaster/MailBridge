@@ -1868,10 +1868,11 @@
             const row = element('div', 'environment-row');
             const main = element('div', 'environment-variable-main');
             const nameLine = element('div', 'environment-name-line');
-            nameLine.append(
-                element('span', 'environment-name', name),
-                createStatusBadge(readable ? 'Saved' : 'Needs re-entry', readable ? 'success' : 'warning')
-            );
+            const stateBadge = createStatusBadge(readable ? 'Saved' : 'Needs re-entry', readable ? 'success' : 'warning');
+            stateBadge.title = readable
+                ? 'The value is stored encrypted and readable by this instance'
+                : 'The value was encrypted by another MailBridge instance and must be entered again';
+            nameLine.append(element('span', 'environment-name', name), stateBadge);
             const updatedText = `Updated ${formatDate(entry.updatedUtc, 'unknown')}`;
             const updated = element('div', 'environment-updated', updatedText);
             updated.title = updatedText;

@@ -645,17 +645,15 @@
                 </button>
             </div>
             <div class="modal-body environment-body">
-                <p class="modal-description"><code>MAILBRIDGE_PROBE_PASSWORD</code> is the mail.com account password used to fill the sign-in form. Values are encrypted and never shown again.</p>
-                <p class="environment-note">Needs re-entry means the value was encrypted by another instance and must be re-entered.</p>
-
                 <details class="environment-help">
                     <summary>Which variables can I set?</summary>
                     <div class="environment-help-body">
-                        <p class="environment-note">Set here, per account. Values are encrypted and never shown again:</p>
+                        <p class="environment-note">Set here, per account. Stored values are encrypted and never shown again:</p>
                         <dl class="environment-help-list">
                             <dt><code>MAILBRIDGE_PROBE_PASSWORD</code></dt>
                             <dd>The mail.com account password that the browser fills into the sign-in form. It is needed for the headless sign-in and must be the account password, not an app password. A value stored here takes precedence over a process environment variable of the same name.</dd>
                         </dl>
+                        <p class="environment-note">Needs re-entry means the stored value was encrypted by another MailBridge instance and must be entered again.</p>
                         <p class="environment-note">Set in the environment of the sync service or the CLI process instead, not here:</p>
                         <dl class="environment-help-list">
                             <dt><code>MAILBRIDGE_DATA_DIR</code></dt>
