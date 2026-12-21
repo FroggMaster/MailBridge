@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using MailBridge.Application;
 using MailBridge.Core.Abstractions;
@@ -17,6 +18,80 @@ namespace MailBridge.Dashboard;
 public static class DashboardApi
 {
     private static readonly JsonSerializerOptions _web = new(JsonSerializerDefaults.Web);
+
+    private static async Task<(BackupCreateRequest? Request, IResult? Error)> ReadBackupCreateRequestAsync(
+        HttpRequest request,
+        CancellationToken cancellationToken)
+    {
+        const int maximumBytes = 16 * 1024;
+        if (!request.HasJsonContentType())
+        {
+            // Older clients posted no body at all. Treat that as an empty request and reject only
+            // payloads that actually carry data in another content type.
+            bool hasBody = request.ContentLength is > 0
+                || (request.ContentLength is null && request.Headers.TransferEncoding.Count > 0);
+            return hasBody
+                ? (null, Results.Json(
+                    new BackupStartResult(false, "The backup request body must be JSON.", null),
+                    statusCode: 415))
+                : (null, null);
+        }
+
+        if (request.ContentLength is > maximumBytes)
+        {
+            return (null, Results.Json(
+                new BackupStartResult(false, "The backup request body is too large.", null),
+                statusCode: 413));
+        }
+
+        string body;
+        using (StreamReader reader = new(
+            request.Body,
+            Encoding.UTF8,
+            detectEncodingFromByteOrderMarks: false,
+            bufferSize: 1024,
+            leaveOpen: true))
+        {
+            char[] buffer = new char[maximumBytes + 1];
+            int total = 0;
+            while (total <= maximumBytes)
+            {
+                int read = await reader.ReadAsync(buffer.AsMemory(total, buffer.Length - total), cancellationToken).ConfigureAwait(false);
+                if (read == 0)
+                {
+                    break;
+                }
+
+                total += read;
+            }
+
+            if (total > maximumBytes)
+            {
+                return (null, Results.Json(
+                    new BackupStartResult(false, "The backup request body is too large.", null),
+                    statusCode: 413));
+            }
+
+            body = new string(buffer, 0, total);
+        }
+
+        if (string.IsNullOrWhiteSpace(body))
+        {
+            return (null, null);
+        }
+
+        try
+        {
+            BackupCreateRequest? createRequest = JsonSerializer.Deserialize<BackupCreateRequest>(body, _web);
+            return (createRequest, null);
+        }
+        catch (JsonException)
+        {
+            return (null, Results.Json(
+                new BackupStartResult(false, "The backup request body is not valid JSON.", null),
+                statusCode: 400));
+        }
+    }
 
     /// <summary>Maps the dashboard endpoints on the application.</summary>
     /// <param name="app">The web application.</param>
@@ -407,9 +482,15 @@ public static class DashboardApi
             return Results.Json(new { operation = backups.GetOperation() });
         });
 
-        app.MapPost("/api/v1/backups", () =>
+        app.MapPost("/api/v1/backups", async (HttpRequest request, CancellationToken ct) =>
         {
-            BackupStartResult result = backups.StartBackup();
+            (BackupCreateRequest? createRequest, IResult? error) = await ReadBackupCreateRequestAsync(request, ct).ConfigureAwait(false);
+            if (error is not null)
+            {
+                return error;
+            }
+
+            BackupStartResult result = backups.StartBackup(createRequest?.IncludeSecrets == true);
             return Results.Json(result, statusCode: result.Started ? 200 : 409);
         });
 
@@ -624,5 +705,7 @@ public static class DashboardApi
 }
 
 internal sealed record RestoreConfirmation(bool Confirm);
+
+internal sealed record BackupCreateRequest(bool IncludeSecrets);
 
 internal sealed record SetEnvironmentVariableRequest(string? Value);

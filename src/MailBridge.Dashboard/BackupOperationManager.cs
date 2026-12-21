@@ -30,6 +30,8 @@ internal sealed class BackupListItemView
 
     public BackupCounts? Counts { get; init; }
 
+    public bool IncludesSecretsKey { get; init; }
+
     public string? Error { get; init; }
 }
 
@@ -71,6 +73,8 @@ internal sealed class BackupOperationView
     public string? PreRestoreDirectory { get; init; }
 
     public bool ServiceRestarted { get; init; }
+
+    public bool IncludesSecretsKey { get; init; }
 }
 
 /// <summary>Runs dashboard backup and restore operations one at a time in the background.</summary>
@@ -175,6 +179,7 @@ internal sealed class BackupOperationManager
                 CreatedUtc = manifest?.CreatedUtc,
                 ApplicationVersion = manifest?.ApplicationVersion,
                 Counts = manifest?.Counts,
+                IncludesSecretsKey = manifest?.IncludesSecretsKey == true,
                 Error = info.Error,
             });
         }
@@ -182,7 +187,7 @@ internal sealed class BackupOperationManager
         return items;
     }
 
-    internal BackupStartResult StartBackup()
+    internal BackupStartResult StartBackup(bool includeSecrets)
     {
         OperationState operation;
         lock (_gate)
@@ -208,7 +213,10 @@ internal sealed class BackupOperationManager
                 archiveName,
                 archivePath,
                 "Starting backup",
-                "Backup started.");
+                includeSecrets
+                    ? "Backup started, including the account secrets key."
+                    : "Backup started.");
+            operation.IncludesSecretsKey = includeSecrets;
             _current = operation;
         }
 
@@ -332,9 +340,16 @@ internal sealed class BackupOperationManager
     {
         try
         {
+            bool includeSecretsRequested = operation.IncludesSecretsKey;
             IProgress<BackupProgress> progress = new InlineProgress(item => ApplyProgress(operation, item));
             BackupSummary summary = await _backups
-                .CreateAsync(operation.ArchivePath, overwrite: false, ApplicationServices.ProductVersion, _shutdownToken, progress)
+                .CreateAsync(
+                    operation.ArchivePath,
+                    overwrite: false,
+                    ApplicationServices.ProductVersion,
+                    _shutdownToken,
+                    progress,
+                    includeSecretsRequested)
                 .ConfigureAwait(false);
             lock (_gate)
             {
@@ -343,13 +358,28 @@ internal sealed class BackupOperationManager
                     return;
                 }
 
+                bool includesSecretsKey = summary.Manifest.IncludesSecretsKey;
                 operation.Status = OperationState.Succeeded;
                 operation.Stage = "Finished";
                 operation.Percent = 100;
                 operation.FinishedUtc = DateTimeOffset.UtcNow;
                 operation.Counts = summary.Manifest.Counts;
-                operation.Message = "Backup created: " + summary.ArchivePath + " ("
-                    + FormatBytes(summary.ArchiveBytes) + "). Store the archive securely because it contains account settings and certificates.";
+                operation.IncludesSecretsKey = includesSecretsKey;
+                string message = "Backup created: " + summary.ArchivePath + " (" + FormatBytes(summary.ArchiveBytes) + ").";
+                if (includesSecretsKey)
+                {
+                    message += " The archive includes the account secrets key, so anyone who has it can decrypt stored environment variables, including the mail.com password. Store it securely.";
+                }
+                else if (includeSecretsRequested)
+                {
+                    message += " The account secrets key was requested but no key exists in the data directory yet, so the archive does not include one. Store the archive securely because it contains account settings and certificates.";
+                }
+                else
+                {
+                    message += " Store the archive securely because it contains account settings and certificates.";
+                }
+
+                operation.Message = message;
             }
 
             MailBridgeLog.Info(
@@ -404,6 +434,11 @@ internal sealed class BackupOperationManager
                 message += " The previous data was moved to " + summary.PreRestoreDirectory + ".";
             }
 
+            if (summary.Manifest.IncludesSecretsKey)
+            {
+                message += " The archive's account secrets key replaced the local key, so stored environment variables from the backup are readable again.";
+            }
+
             SetStage(operation, "Restarting the sync service", 100);
             if (wasRunning)
             {
@@ -437,6 +472,7 @@ internal sealed class BackupOperationManager
                 operation.Counts = summary.Manifest.Counts;
                 operation.PreRestoreDirectory = summary.PreRestoreDirectory;
                 operation.ServiceRestarted = restarted;
+                operation.IncludesSecretsKey = summary.Manifest.IncludesSecretsKey;
                 operation.Message = message;
             }
 
@@ -692,6 +728,8 @@ internal sealed class BackupOperationManager
 
         internal bool ServiceRestarted { get; set; }
 
+        internal bool IncludesSecretsKey { get; set; }
+
         internal static OperationState Start(string kind, string archiveName, string archivePath, string stage, string message)
         {
             return new OperationState(kind, archiveName, archivePath, stage, message);
@@ -728,6 +766,7 @@ internal sealed class BackupOperationManager
                 Counts = Counts,
                 PreRestoreDirectory = PreRestoreDirectory,
                 ServiceRestarted = ServiceRestarted,
+                IncludesSecretsKey = IncludesSecretsKey,
             };
         }
     }
