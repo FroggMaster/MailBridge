@@ -567,6 +567,24 @@
         }
     }
 
+    function differingFolderNames(accounts) {
+        const names = [];
+        (Array.isArray(accounts) ? accounts : []).forEach((account) => {
+            const details = Array.isArray(account.folderDetails) ? account.folderDetails : [];
+            details.forEach((folder) => {
+                if (folder.isVirtual === true) {
+                    return;
+                }
+                const stored = Number(folder.storedMessages);
+                const providerTotal = isKnownNumber(folder.providerTotal) ? Number(folder.providerTotal) : null;
+                if (providerTotal !== null && providerTotal !== stored && !names.includes(folder.name)) {
+                    names.push(folder.name);
+                }
+            });
+        });
+        return names;
+    }
+
     function renderSummary() {
         const status = state.status;
         const totals = status && status.totals ? status.totals : {};
@@ -580,33 +598,34 @@
         refs.totalQueued.textContent = status ? formatCount(totals.queuedMessages) : 'N/A';
         refs.totalAccounts.textContent = status ? formatCount(totals.accounts) : 'N/A';
 
-        // The mailbox total is the provider's count and grows with the inbox. The local archive also
-        // holds sent, draft and deleted mail, so its size is named separately.
+        // The headline is the number of messages the mailbox holds, which is what the archive has
+        // and what the local mail server serves. The provider's own counters are named separately,
+        // because they do not always match the folders they count.
         const providerTotal = status && isKnownNumber(totals.providerTotal) ? totals.providerTotal : null;
         const stored = status && isKnownNumber(totals.storedMessages) ? totals.storedMessages : null;
-        if (providerTotal !== null) {
-            refs.totalMessagesLabel.textContent = 'Messages in the mailbox';
-            refs.totalMessages.textContent = formatCount(providerTotal);
-        } else {
-            refs.totalMessagesLabel.textContent = 'Stored messages';
-            refs.totalMessages.textContent = status ? formatCount(totals.storedMessages) : 'N/A';
-        }
+        refs.totalMessagesLabel.textContent = 'Messages in the mailbox';
+        refs.totalMessages.textContent = stored === null ? 'N/A' : formatCount(stored);
 
         let storedMessagesNote = 'Waiting for status';
+        let storedMessagesTitle = storedMessagesNote;
         if (providerTotal !== null && stored !== null && stored !== providerTotal) {
-            storedMessagesNote = `${formatCount(stored)} stored locally`;
+            storedMessagesNote = `mail.com reports ${formatCount(providerTotal)}`;
+            const differing = differingFolderNames(accounts);
+            storedMessagesTitle = `The mailbox holds ${formatCount(stored)} messages. `
+                + `mail.com reports ${formatCount(providerTotal)}`
+                + (differing.length > 0
+                    ? `; the counts differ for ${differing.join(', ')}.`
+                    : '.');
             if (isKnownNumber(totals.remainingToSync) && totals.remainingToSync > 0) {
                 storedMessagesNote += ` · ${formatCount(totals.remainingToSync)} left`;
             }
-        } else if (status && isKnownNumber(totals.providerTotal)) {
-            storedMessagesNote = 'All provider mail stored';
-        } else if (status && isKnownNumber(totals.storedMessages) && totals.storedMessages === 0) {
+        } else if (status && stored === 0) {
             storedMessagesNote = 'Nothing stored yet';
         } else if (status) {
             storedMessagesNote = 'Across local folders';
         }
         refs.storedMessagesNote.textContent = storedMessagesNote;
-        refs.storedMessagesNote.title = storedMessagesNote;
+        refs.storedMessagesNote.title = storedMessagesTitle;
 
         refs.queuedSummaryCard.classList.toggle('has-queue', Number.isFinite(queued) && queued > 0);
         refs.queueSummaryNote.textContent = !status
@@ -685,10 +704,11 @@
         const stored = isKnownNumber(account.messagesStored) ? account.messagesStored : null;
         const pending = Array.isArray(account.pendingFolders) ? account.pendingFolders : [];
 
-        // The mailbox total is the provider's count and grows with the inbox. The local archive also
-        // holds sent, draft and deleted mail, so its size is named separately.
+        // The headline is the number of messages the account holds, which is what the archive has
+        // and what the local mail server serves. The provider's counters are named separately,
+        // because they do not always match the folders they count.
         if (hasProviderTotal && stored !== null && stored !== account.providerTotal) {
-            details.push(`${formatCount(stored)} stored locally`);
+            details.push(`mail.com reports ${formatCount(account.providerTotal)}`);
         }
 
         if (hasInboxTotal) {
@@ -702,11 +722,17 @@
                 : 'Nothing left to sync');
         }
 
+        const differing = differingFolderNames([account]);
+        const title = details.join('. ') + '.'
+            + (differing.length > 0 && stored !== null
+                ? ' The counts differ for ' + differing.join(', ') + '.'
+                : '');
+
         return {
-            label: hasProviderTotal ? 'Messages in the mailbox' : 'Stored messages',
-            value: hasProviderTotal ? account.providerTotal : stored,
+            label: 'Messages in the mailbox',
+            value: stored,
             details,
-            title: details.join('. ') + '.'
+            title
         };
     }
 
@@ -717,6 +743,7 @@
         const address = String(account.address || 'No email address');
         const displayName = String(account.displayName || address);
         const codeRequired = accountState.toLowerCase() === 'code required';
+        const needsOperator = accountState.toLowerCase() === 'needs operator';
         const card = element('article', `account-card${enabled ? '' : ' is-disabled'}`);
 
         const header = element('div', 'account-header');
@@ -750,7 +777,7 @@
         stats.append(
             createAccountStat(
                 messageStats.label,
-                formatCount(messageStats.value),
+                messageStats.value === null ? 'N/A' : formatCount(messageStats.value),
                 messageStats.title,
                 messageStats.details
             ),
@@ -775,6 +802,32 @@
             errorCopy.title = errorText;
             errorRow.append(icon('warning'), errorCopy);
             body.append(errorRow);
+        }
+
+        if (needsOperator) {
+            // The provider session ended and the bridge does not sign in again by itself. Restarting
+            // the sync service is the operator's way to let it sign in again with the stored password.
+            const alert = element('div', 'account-alert');
+            const alertCopy = element('div', 'account-alert-copy');
+            alertCopy.append(
+                element('strong', '', 'The provider session ended'),
+                element('span', '', 'Restart the sync service to sign in again. It signs in on its own when the account password is stored.')
+            );
+            const restartButton = createButton({
+                label: 'Sign in again',
+                iconName: 'restart',
+                className: 'button button-warning button-small',
+                focusKey: `account-${id}-signin`,
+                disabled: state.pending.has('service:restart'),
+                busy: state.pending.has('service:restart'),
+                title: 'Restart the sync service',
+                onClick: () => performAction({
+                    key: 'service:restart',
+                    path: '/api/service/restart'
+                })
+            });
+            alert.append(icon('warning'), alertCopy, restartButton);
+            body.append(alert);
         }
 
         if (codeRequired) {
