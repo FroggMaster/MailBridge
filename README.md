@@ -183,6 +183,13 @@ The dashboard's **Backup and restore** panel drives the same archive format:
   the account secrets key, the confirmation warns that the restore replaces the
   local key; the previous key moves into the pre-restore folder with the old
   data and the backed-up environment variables become readable again.
+- **Remove** on a listed backup asks for confirmation, names the archive and
+  warns that the deletion is permanent. Only the archive file is deleted; the
+  mailbox, account settings, certificates and secrets key are untouched. An
+  archive that includes the account secrets key is marked with an extra warning,
+  because removing it discards that copy of the key. The dashboard refuses the
+  removal while a backup or restore is running and reports a missing archive
+  instead of silently succeeding.
 - While a restore runs, other dashboard API calls answer HTTP 503, and the
   dashboard's service and backup controls are disabled until the operation
   finishes. A restore that fails validation leaves the existing data in place
@@ -208,8 +215,8 @@ process environment variable of the same name, which remains the fallback.
 & $cli env remove you@example.com MAILBRIDGE_PROBE_PASSWORD
 ```
 
-The dashboard's **Environment** button on an account card does the same over
-`/api/v1/accounts/{id}/environment`. Names are normalized to upper case and
+The dashboard's **Environment Variables** button on an account card does the same
+over `/api/v1/accounts/{id}/environment`. Names are normalized to upper case and
 may contain letters, digits and underscores, starting with a letter or
 underscore. Values are encrypted at rest with AES-256-GCM using a per-instance
 key stored at `<data-dir>/secrets/account-secrets.key`; the API never returns
@@ -227,11 +234,15 @@ including the mail.com password.
 - `http://127.0.0.1:18080/` is the dashboard web service: account status,
   stored mail, logs, backup and restore, and per-account environment
   variables. It starts the sync service when it is not running and can start,
-  stop or restart it.
+  stop or restart it. The page is split into the tabs **Overview**, **Accounts**,
+  **Mail**, **Backups** and **Logs**; the tab bar stays visible while the page
+  scrolls, the arrow keys move between tabs, and the active tab is kept in the
+  address bar so a tab can be linked or reloaded.
 - `http://127.0.0.1:18080/api/v1/...` is the dashboard's management API:
   status, accounts (add, remove, enable, disable, password, environment),
-  folders, stored messages, queue, logs, backup and restore, and a manual sync
-  trigger. The sync service's own control API is on loopback port 18081 and is
+  folders, stored messages, queue, logs, backup and restore, a manual sync
+  trigger, and backup removal (`DELETE /api/v1/backups/{name}`). The sync
+  service's own control API is on loopback port 18081 and is
   used by the dashboard. Both bind to loopback and have no authentication in
   this build; do not expose the ports.
 - `src\MailBridge.Dashboard\appsettings.json` configures the dashboard port and
