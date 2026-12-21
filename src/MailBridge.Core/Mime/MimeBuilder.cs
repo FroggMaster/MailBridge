@@ -68,37 +68,23 @@ public static class MimeBuilder
         MimeMessage message = new()
         {
             Subject = input.Subject ?? string.Empty,
-            MessageId = string.IsNullOrWhiteSpace(input.MessageId)
-                ? BuildMessageId(input.ProviderId, input.ProviderMessageId)
-                : input.MessageId,
+            MessageId = NormalizeMessageId(input.MessageId, input.ProviderId, input.ProviderMessageId),
             Date = input.DateUtc.UtcDateTime,
         };
 
-        if (!string.IsNullOrWhiteSpace(input.From))
-        {
-            message.From.Add(MailboxAddress.Parse(PossiblyQuote(input.From)));
-        }
+        AddAddresses(message.From, input.From);
 
         foreach (string recipient in input.To)
         {
-            if (!string.IsNullOrWhiteSpace(recipient))
-            {
-                message.To.Add(MailboxAddress.Parse(PossiblyQuote(recipient)));
-            }
+            AddAddresses(message.To, recipient);
         }
 
         foreach (string recipient in input.Cc)
         {
-            if (!string.IsNullOrWhiteSpace(recipient))
-            {
-                message.Cc.Add(MailboxAddress.Parse(PossiblyQuote(recipient)));
-            }
+            AddAddresses(message.Cc, recipient);
         }
 
-        if (!string.IsNullOrWhiteSpace(input.ReplyTo))
-        {
-            message.ReplyTo.Add(MailboxAddress.Parse(PossiblyQuote(input.ReplyTo)));
-        }
+        AddAddresses(message.ReplyTo, input.ReplyTo);
 
         bool hasPlain = input.PlainTextBody is { Length: > 0 };
         bool hasHtml = input.HtmlBody is { Length: > 0 };
@@ -220,6 +206,111 @@ public static class MimeBuilder
         }
 
         return true;
+    }
+
+    private static string NormalizeMessageId(string? messageId, string providerId, string providerMessageId)
+    {
+        string trimmed = messageId?.Trim() ?? string.Empty;
+        if (trimmed.Length >= 5 && trimmed.StartsWith('<') && trimmed.EndsWith('>') && trimmed.Contains('@'))
+        {
+            return trimmed;
+        }
+
+        if (trimmed.Contains('@') && !trimmed.Any(static c => char.IsWhiteSpace(c) || char.IsControl(c)))
+        {
+            return "<" + trimmed.Trim('<', '>') + ">";
+        }
+
+        return BuildMessageId(providerId, providerMessageId);
+    }
+
+    /// <summary>
+    /// Adds every mailbox in an address header value to the list. Group addresses are flattened to their
+    /// members and a value the parser rejects falls back to its bare address, so a malformed header never
+    /// stops a message from being stored.
+    /// </summary>
+    private static void AddAddresses(InternetAddressList target, string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return;
+        }
+
+        string trimmed = value.Trim();
+        try
+        {
+            InternetAddressList parsed = InternetAddressList.Parse(PossiblyQuote(trimmed));
+            bool added = false;
+            foreach (InternetAddress address in parsed)
+            {
+                if (address is MailboxAddress mailbox)
+                {
+                    target.Add(mailbox);
+                    added = true;
+                }
+                else if (address is GroupAddress group)
+                {
+                    foreach (InternetAddress member in group.Members)
+                    {
+                        if (member is MailboxAddress groupMember)
+                        {
+                            target.Add(groupMember);
+                            added = true;
+                        }
+                    }
+                }
+            }
+
+            if (added)
+            {
+                return;
+            }
+        }
+        catch (ParseException)
+        {
+        }
+        catch (FormatException)
+        {
+        }
+
+        string fallback = ExtractAddress(trimmed);
+        if (fallback.Length == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            target.Add(new MailboxAddress(string.Empty, fallback));
+        }
+        catch (Exception ex) when (ex is ParseException or FormatException or ArgumentException)
+        {
+        }
+    }
+
+    private static string ExtractAddress(string value)
+    {
+        int open = value.LastIndexOf('<');
+        int close = value.LastIndexOf('>');
+        if (open >= 0 && close > open)
+        {
+            return value[(open + 1)..close].Trim();
+        }
+
+        int colon = value.IndexOf(':');
+        if (colon >= 0)
+        {
+            value = value[(colon + 1)..];
+        }
+
+        value = value.Trim().TrimEnd(';');
+        int comma = value.IndexOf(',');
+        if (comma >= 0)
+        {
+            value = value[..comma];
+        }
+
+        return value.Trim();
     }
 
     private static string BuildMessageId(string providerId, string providerMessageId)
