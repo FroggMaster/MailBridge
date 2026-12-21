@@ -131,7 +131,21 @@ public static class MimeBuilder
                 part.ContentDisposition = new ContentDisposition(
                     attachment.IsInline ? ContentDisposition.Inline : ContentDisposition.Attachment);
                 part.FileName = attachment.FileName;
-                part.ContentId = attachment.IsInline ? attachment.ContentId ?? attachment.FileName : attachment.ContentId;
+                string? contentId = attachment.ContentId?.Trim();
+                if (!string.IsNullOrEmpty(contentId))
+                {
+                    // The provider reports an empty or bare content id; MimeKit requires a msg-id form.
+                    if (contentId.StartsWith('<') && contentId.EndsWith('>') && contentId.Contains('@'))
+                    {
+                        part.ContentId = contentId;
+                    }
+                    else
+                    {
+                        string inner = contentId.Trim('<', '>');
+                        part.ContentId = inner.Contains('@') ? "<" + inner + ">" : "<" + inner + "@mailbridge.local>";
+                    }
+                }
+
                 part.Content = new MimeContent(new MemoryStream(attachment.Content, writable: false));
                 mixed.Add(part);
             }

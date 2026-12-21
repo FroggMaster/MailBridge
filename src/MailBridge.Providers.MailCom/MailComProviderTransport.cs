@@ -32,12 +32,14 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
     private const string MailListUrl = "https://maillist.mail.com/Mailbox/Mail";
     private const string MailHeaderBaseUrl = "https://webmail-cats-live.mail.com/mailbox/primary/mailheader/";
     private const string MailBodyBaseUrl = "https://mailcom.mailbody-ui.de/Mail/";
+    private const string AttachmentDownloadBase = "https://attachment-download.mail.com";
     private const string CollectorTriggerUrl = "https://mailcollector.mail.com/mailcollectors/trigger";
     private const string WebmailerOrigin = "https://webmailer.mail.com";
     private const string WebmailerReferer = "https://webmailer.mail.com/";
     private const string SidebarUiApp = "mailcom.webmailer.mail-sidebar/5.3.9";
     private const string MailListUiApp = "mailcom.webmailer.mail-list/8.10.3";
     private const string MailDetailUiApp = "mailcom.maildetail";
+    private const string AttachmentUiApp = "mailcom.webmailer.mail-detail/8.15.2";
     private const string FoldersAccept = "application/vnd.ui.trinity.folders-v4+json; charset=utf-8";
     private const string MailListAccept = "application/vnd.1and1.mms.unified-maillist-v1+json; charset=utf-8";
     private const string MailListContentType = "application/vnd.1and1.mms.inboxadrequest-v1+json; charset=utf-8";
@@ -300,60 +302,218 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
             return null;
         }
 
-        MailBridgeLog.Info(
-            "MailCom",
-            "Attachment download diagnostics.",
-            new Dictionary<string, object?>
-            {
-                ["messageId"] = providerMessageId,
-                ["wantedAttachmentId"] = providerAttachmentId,
-                ["attachmentsUri"] = data.Attachments.AttachmentsUri ?? string.Empty,
-                ["attachments"] = string.Join(" ; ", (data.Attachments.Attachment ?? []).Select(static a => "id=" + (a.Identifier ?? "-") + " uri=" + (a.AttachmentUri ?? "-") + " temp=" + (a.TemporaryUriFactoryUri ?? "-") + " name=" + (a.FileName ?? "-"))),
-            });
-
         MailComAttachment? attachment = FindAttachment(data.Attachments, providerAttachmentId);
-        string? attachmentUrl = ResolveAttachmentUrl(data.Attachments, attachment, providerAttachmentId);
-        if (attachmentUrl is null)
+        if (attachment is null)
         {
-            if (string.IsNullOrWhiteSpace(data.Attachments.AttachmentsUri)
-                && string.IsNullOrWhiteSpace(attachment?.AttachmentUri))
-            {
-                throw new MailComProviderChangedException("The mail.com message did not provide an attachmentsURI or attachmentURI for its attachments.");
-            }
+            MailBridgeLog.Warn(
+                "MailCom",
+                "The requested attachment was not present in the message header.",
+                new Dictionary<string, object?> { ["messageId"] = providerMessageId, ["attachmentId"] = providerAttachmentId });
+            return null;
+        }
 
+        string attachmentUri = attachment.AttachmentUri?.Trim() ?? string.Empty;
+        if (attachmentUri.Length == 0)
+        {
+            MailBridgeLog.Warn(
+                "MailCom",
+                "The attachment carried no attachmentURI.",
+                new Dictionary<string, object?> { ["messageId"] = providerMessageId, ["attachmentId"] = providerAttachmentId });
             return null;
         }
 
         string attachmentToken = await GetTokenAsync(accountId, ScopeAttachmentRead, cancellationToken).ConfigureAwait(false);
-        using HttpRequestMessage request = CreateApiRequest(HttpMethod.Get, attachmentUrl, attachmentToken, "*/*", MailDetailUiApp);
-        using HttpResponseMessage response = await SendWithBudgetAsync(
-            accountId,
-            request,
-            RequestKind.Backfill,
-            "get attachment",
-            cancellationToken).ConfigureAwait(false);
-        if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone)
+        byte[]? bytes = null;
+        string? contentTypeFromResponse = null;
+        string? fileNameFromResponse = null;
+
+        if (Uri.TryCreate(attachmentUri, UriKind.Absolute, out Uri? absoluteAttachment))
         {
+            (bytes, contentTypeFromResponse, fileNameFromResponse) = await TryDownloadAttachmentAsync(
+                accountId, absoluteAttachment.AbsoluteUri, attachmentToken, AttachmentUiApp, "*/*", "get attachment", cancellationToken).ConfigureAwait(false);
+        }
+
+        if (bytes is null)
+        {
+            // The webmail authorises the download first (PUT .../Mail/{mailId}/Attachments), which answers
+            // with the path under which the attachment is served, and then fetches the file from the
+            // download host as {path}/{attachmentURI}.
+            string? downloadPath = null;
+            try
+            {
+                string authorizeUrl = AttachmentDownloadBase + "/mailbox/primary/Mail/" + Uri.EscapeDataString(providerMessageId) + "/Attachments?absoluteURI=false";
+                using HttpRequestMessage authorize = new(HttpMethod.Put, authorizeUrl);
+
+                // The webmail sends this endpoint the raw access token without the "Bearer " prefix, unlike
+                // every other API call.
+                authorize.Headers.TryAddWithoutValidation("Authorization", attachmentToken);
+                authorize.Headers.TryAddWithoutValidation("Accept", "*/*");
+                authorize.Headers.TryAddWithoutValidation("X-UI-App", AttachmentUiApp);
+                authorize.Headers.TryAddWithoutValidation("Origin", WebmailerOrigin);
+                authorize.Headers.TryAddWithoutValidation("Referer", WebmailerReferer);
+                authorize.Headers.TryAddWithoutValidation("Cache-Control", "no-cache");
+                authorize.Headers.TryAddWithoutValidation("X-Request-Id", Guid.NewGuid().ToString());
+                using HttpResponseMessage authorizeResponse = await SendWithBudgetAsync(
+                    accountId,
+                    authorize,
+                    RequestKind.Backfill,
+                    "authorize attachment download",
+                    cancellationToken).ConfigureAwait(false);
+                if (authorizeResponse.IsSuccessStatusCode)
+                {
+                    byte[] authorizeBody = await ReadBodyBytesAsync(authorizeResponse, "authorize attachment download", cancellationToken).ConfigureAwait(false);
+                    downloadPath = ReadDownloadPath(authorizeBody);
+                }
+            }
+            catch (MailComTemporaryException ex)
+            {
+                MailBridgeLog.Info("MailCom", "The attachment download authorisation was refused; trying the direct attachment endpoints.", new Dictionary<string, object?> { ["reason"] = ex.Message });
+            }
+
+            if (!string.IsNullOrWhiteSpace(downloadPath))
+            {
+                string downloadUrl = AttachmentDownloadBase.TrimEnd('/') + "/" + downloadPath.Trim('/') + "/" + attachmentUri.Trim('/');
+                (bytes, contentTypeFromResponse, fileNameFromResponse) = await TryDownloadAttachmentAsync(
+                    accountId, downloadUrl, attachmentToken, AttachmentUiApp, "*/*", "get attachment", cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        if (bytes is null)
+        {
+            // Direct attachment endpoints, keyed by the last segment of the attachment URI and then by the
+            // whole URI. These are tried with the attachment token first; the mailbox token is only a
+            // fallback because the endpoint answers insufficient_scope for it.
+            string directBase = MailHeaderBaseUrl.Replace("mailheader/", "mailattachment/", StringComparison.Ordinal);
+            string lastSegment = attachmentUri.TrimEnd('/');
+            int slash = lastSegment.LastIndexOf('/');
+            if (slash >= 0)
+            {
+                lastSegment = lastSegment[(slash + 1)..];
+            }
+
+            string[] candidates =
+            [
+                directBase + Uri.EscapeDataString(lastSegment) + "?absoluteURI=false&no_cache=" + NoCacheToken(),
+                directBase + Uri.EscapeDataString(attachmentUri) + "?absoluteURI=false&no_cache=" + NoCacheToken(),
+                directBase + attachmentUri.Trim('/') + "?absoluteURI=false&no_cache=" + NoCacheToken(),
+            ];
+
+            foreach (string candidate in candidates)
+            {
+                (bytes, contentTypeFromResponse, fileNameFromResponse) = await TryDownloadAttachmentAsync(
+                    accountId, candidate, attachmentToken, AttachmentUiApp, "*/*", "get attachment", cancellationToken).ConfigureAwait(false);
+                if (bytes is not null)
+                {
+                    break;
+                }
+            }
+        }
+
+        if (bytes is null)
+        {
+            MailBridgeLog.Warn(
+                "MailCom",
+                "The attachment could not be downloaded from any known endpoint.",
+                new Dictionary<string, object?> { ["messageId"] = providerMessageId, ["attachmentUri"] = attachmentUri });
             return null;
         }
 
-        if (!response.IsSuccessStatusCode)
-        {
-            ThrowForUnexpectedStatus(response, "get attachment");
-        }
-
-        byte[] bytes = await ReadBodyBytesAsync(response, "get attachment", cancellationToken).ConfigureAwait(false);
-        string fileName = attachment?.FileName ?? string.Empty;
+        string fileName = attachment.FileName ?? string.Empty;
         if (string.IsNullOrWhiteSpace(fileName))
         {
-            fileName = response.Content.Headers.ContentDisposition?.FileName?.Trim('"') ?? string.Empty;
+            fileName = fileNameFromResponse ?? string.Empty;
         }
 
-        string contentType = !string.IsNullOrWhiteSpace(attachment?.ContentType)
-            ? attachment!.ContentType!
-            : (response.Content.Headers.ContentType?.MediaType ?? "application/octet-stream");
+        string contentType = !string.IsNullOrWhiteSpace(attachment.ContentType)
+            ? attachment.ContentType!
+            : (contentTypeFromResponse ?? "application/octet-stream");
 
         return new ProviderAttachmentData(fileName, contentType, bytes);
+    }
+
+    private async Task<(byte[]? Bytes, string? ContentType, string? FileName)> TryDownloadAttachmentAsync(
+        Guid accountId,
+        string url,
+        string token,
+        string uiApp,
+        string accept,
+        string operation,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            using HttpRequestMessage request = CreateApiRequest(HttpMethod.Get, url, token, accept, uiApp);
+            using HttpResponseMessage response = await SendWithBudgetAsync(
+                accountId,
+                request,
+                RequestKind.Backfill,
+                operation,
+                cancellationToken).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+            {
+                if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone or HttpStatusCode.BadRequest)
+                {
+                    return (null, null, null);
+                }
+
+                byte[] errorBody = await ReadBodyBytesAsync(response, operation, cancellationToken).ConfigureAwait(false);
+                MailBridgeLog.Info(
+                    "MailCom",
+                    "An attachment endpoint refused the download.",
+                    new Dictionary<string, object?>
+                    {
+                        ["status"] = (int)response.StatusCode,
+                        ["body"] = Preview(errorBody),
+                        ["path"] = DescribeUrlForLog(url),
+                    });
+                return (null, null, null);
+            }
+
+            byte[] bytes = await ReadBodyBytesAsync(response, operation, cancellationToken).ConfigureAwait(false);
+            string? fileName = response.Content.Headers.ContentDisposition?.FileName?.Trim('"');
+            string? contentType = response.Content.Headers.ContentType?.MediaType;
+            return (bytes, contentType, fileName);
+        }
+        catch (MailComTemporaryException ex)
+        {
+            MailBridgeLog.Info("MailCom", "An attachment endpoint failed; trying the next one.", new Dictionary<string, object?> { ["reason"] = ex.Message, ["path"] = DescribeUrlForLog(url) });
+            return (null, null, null);
+        }
+        catch (MailComProviderChangedException ex)
+        {
+            MailBridgeLog.Info("MailCom", "An attachment endpoint returned an unexpected response; trying the next one.", new Dictionary<string, object?> { ["reason"] = ex.Message, ["path"] = DescribeUrlForLog(url) });
+            return (null, null, null);
+        }
+    }
+
+    private static string DescribeUrlForLog(string url)
+    {
+        if (Uri.TryCreate(url, UriKind.Absolute, out Uri? uri))
+        {
+            return uri.Scheme + "://" + uri.Host + uri.AbsolutePath;
+        }
+
+        return "(unparsed)";
+    }
+
+    private static string? ReadDownloadPath(byte[] body)
+    {
+        try
+        {
+            using JsonDocument document = JsonDocument.Parse(body);
+            if (document.RootElement.ValueKind == JsonValueKind.Object
+                && document.RootElement.TryGetProperty("path", out JsonElement path)
+                && path.ValueKind == JsonValueKind.String)
+            {
+                string? value = path.GetString();
+                return string.IsNullOrWhiteSpace(value) ? null : value;
+            }
+        }
+        catch (JsonException)
+        {
+        }
+
+        return null;
     }
 
     /// <inheritdoc />
@@ -842,7 +1002,6 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
 
                 response.Dispose();
                 string failure = "HTTP " + status.ToString(CultureInfo.InvariantCulture) + " from " + operation;
-                _budget.RecordFailure(failure);
                 MailBridgeLog.Warn(
                     "MailCom",
                     "The mail.com API refused a request.",
@@ -853,6 +1012,17 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
                         ["body"] = detail,
                         ["wwwAuthenticate"] = wwwAuthenticate,
                     });
+
+                if (wwwAuthenticate.Contains("insufficient_scope", StringComparison.OrdinalIgnoreCase))
+                {
+                    // The session is fine; this particular endpoint wants a token with a different scope.
+                    _budget.RecordFailure(failure);
+                    throw new MailComProviderChangedException(
+                        "The mail.com API refused " + operation + " with HTTP " + status.ToString(CultureInfo.InvariantCulture)
+                        + ": the access token has insufficient scope.");
+                }
+
+                _budget.RecordFailure(failure);
                 await _browserSessions.MarkSessionExpiredAsync(
                     accountId,
                     "The mail.com API returned " + failure + ".",
@@ -865,10 +1035,21 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
 
             if (status == 429 || status >= 500)
             {
+                string errorPreview = string.Empty;
+                try
+                {
+                    byte[] errorBody = await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+                    errorPreview = Preview(errorBody);
+                }
+                catch (Exception ex) when (ex is HttpRequestException or IOException or TaskCanceledException)
+                {
+                }
+
                 response.Dispose();
                 _budget.RecordFailure("HTTP " + status.ToString(CultureInfo.InvariantCulture) + " from " + operation);
                 throw new MailComTemporaryException(
-                    "The mail.com API returned HTTP " + status.ToString(CultureInfo.InvariantCulture) + " for " + operation + ".");
+                    "The mail.com API returned HTTP " + status.ToString(CultureInfo.InvariantCulture) + " for " + operation
+                    + (errorPreview.Length > 0 ? " (response starts with: " + errorPreview + ")" : string.Empty) + ".");
             }
 
             _budget.RecordSuccess();
@@ -1380,7 +1561,8 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
             }
 
             if (!string.IsNullOrWhiteSpace(attachment.AttachmentUri)
-                && AttachmentUriMatches(attachment.AttachmentUri, attachmentId))
+                && (string.Equals(attachment.AttachmentUri, attachmentId, StringComparison.Ordinal)
+                    || AttachmentUriMatches(attachment.AttachmentUri, attachmentId)))
             {
                 return attachment;
             }
@@ -1394,32 +1576,6 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
         string trimmed = attachmentUri.TrimEnd('/');
         return trimmed.EndsWith("/" + attachmentId, StringComparison.Ordinal)
             || trimmed.EndsWith("/" + Uri.EscapeDataString(attachmentId), StringComparison.Ordinal);
-    }
-
-    private static string? ResolveAttachmentUrl(MailComAttachments attachments, MailComAttachment? attachment, string attachmentId)
-    {
-        string baseUri = attachments.AttachmentsUri?.Trim() ?? string.Empty;
-        if (baseUri.Length > 0)
-        {
-            int queryIndex = baseUri.IndexOf('?', StringComparison.Ordinal);
-            string pathPart = queryIndex >= 0 ? baseUri[..queryIndex] : baseUri;
-            string query = queryIndex >= 0 ? baseUri[queryIndex..] : string.Empty;
-            pathPart = pathPart.TrimEnd('/');
-            if (pathPart.EndsWith("/" + attachmentId, StringComparison.Ordinal)
-                || pathPart.EndsWith("/" + Uri.EscapeDataString(attachmentId), StringComparison.Ordinal))
-            {
-                return pathPart + query;
-            }
-
-            return pathPart + "/" + Uri.EscapeDataString(attachmentId) + query;
-        }
-
-        if (!string.IsNullOrWhiteSpace(attachment?.AttachmentUri))
-        {
-            return attachment.AttachmentUri;
-        }
-
-        return null;
     }
 
     private static bool IsMailListRequest(BrowserObservedRequest request)
