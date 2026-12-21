@@ -6,12 +6,12 @@ namespace MailBridge.Storage;
 
 /// <summary>
 /// Encrypts per-account environment values at rest with a per-instance AES-256-GCM key. The key lives in
-/// <c>&lt;database directory&gt;/secrets/account-secrets.key</c> with owner-only permissions on Unix, and is
-/// deliberately not part of a backup archive, so a restored instance has to re-enter provider passwords.
+/// <c>&lt;database directory&gt;/secrets/account-secrets.key</c> with owner-only permissions on Unix.
+/// The key is excluded from backup archives unless the operator explicitly opts in to including it.
 /// </summary>
 internal sealed class AccountSecretProtector
 {
-    private const int KeySizeBytes = 32;
+    internal const int KeySizeBytes = 32;
     private const int NonceSizeBytes = 12;
     private const int TagSizeBytes = 16;
     private const string CipherPrefix = "v1:";
@@ -24,6 +24,18 @@ internal sealed class AccountSecretProtector
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(keyFilePath);
         _keyFilePath = Path.GetFullPath(keyFilePath);
+    }
+
+    /// <summary>
+    /// Clears the cached key so the next encryption or decryption reads the key file again, for example
+    /// after a restore has replaced the key.
+    /// </summary>
+    internal void ResetKeyCache()
+    {
+        lock (_gate)
+        {
+            _key = null;
+        }
     }
 
     internal string KeyFilePath => _keyFilePath;

@@ -2,6 +2,7 @@ using System.Globalization;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using MailBridge.Core.Logging;
 using Microsoft.Data.Sqlite;
 
@@ -47,7 +48,13 @@ public sealed record BackupManifest(
     string ApplicationVersion,
     IReadOnlyList<string> Migrations,
     BackupCounts Counts,
-    IReadOnlyList<BackupEntry> Entries);
+    IReadOnlyList<BackupEntry> Entries)
+{
+    /// <summary>Whether the archive includes the per-instance account secrets key under <c>secrets/account-secrets.key</c>.</summary>
+    [JsonIgnore]
+    public bool IncludesSecretsKey => Entries is not null
+        && Entries.Any(static entry => entry is not null && string.Equals(entry.Path, BackupManager.SecretsKeyEntryName, StringComparison.Ordinal));
+}
 
 /// <summary>The outcome of creating or verifying a backup archive.</summary>
 /// <param name="ArchivePath">The absolute path of the archive.</param>
@@ -90,10 +97,13 @@ public sealed record BackupArchiveInfo(
 /// <remarks>
 /// An archive is a zip file with <c>manifest.json</c> at its root, a consistent snapshot of the metadata
 /// database as <c>mailbridge.db</c>, every stored payload under <c>messages/</c> and the server
-/// certificates under <c>certs/</c>. Browser profiles and logs are not included. The database snapshot is
+/// certificates under <c>certs/</c>. The per-instance account secrets key under <c>secrets/</c> is included
+/// only when explicitly requested, because an archive containing it can decrypt stored environment values.
+/// Browser profiles and logs are not included. The database snapshot is
 /// taken through SQLite's online backup API, so a backup can be created while the service is running.
 /// Restoring replaces the database, the payloads and the certificates, and requires the service and the
-/// dashboard to be stopped.
+/// dashboard to be stopped. When the archive includes the account secrets key, restoring replaces that key
+/// too and moves the previous key into the pre-restore directory with the replaced data.
 /// </remarks>
 public sealed class BackupManager
 {
@@ -103,10 +113,15 @@ public sealed class BackupManager
     /// <summary>The archive format version this build writes and accepts.</summary>
     public const int CurrentFormatVersion = 1;
 
+    /// <summary>The archive entry name of the per-instance account secrets key, included only when requested.</summary>
+    public const string SecretsKeyEntryName = "secrets/account-secrets.key";
+
     private const string ManifestEntryName = "manifest.json";
     private const string DatabaseEntryName = "mailbridge.db";
     private const string MessagesDirectoryName = "messages";
     private const string CertificatesDirectoryName = "certs";
+    private const string SecretsDirectoryName = "secrets";
+    private const string SecretsKeyFileName = "account-secrets.key";
     private const string MessagesPrefix = MessagesDirectoryName + "/";
     private const string CertificatesPrefix = CertificatesDirectoryName + "/";
     private const int CopyBufferSize = 81920;
@@ -123,6 +138,8 @@ public sealed class BackupManager
     private readonly string _databasePath;
     private readonly string _messagesDirectory;
     private readonly string _certificatesDirectory;
+    private readonly string _secretsDirectory;
+    private readonly string _secretsKeyPath;
 
     /// <summary>Initializes a manager over the given data directory layout.</summary>
     /// <param name="dataDirectory">The root data directory.</param>
@@ -137,6 +154,8 @@ public sealed class BackupManager
         _databasePath = Path.GetFullPath(databasePath);
         _messagesDirectory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(messagesDirectory));
         _certificatesDirectory = Path.Combine(_dataDirectory, CertificatesDirectoryName);
+        _secretsDirectory = Path.Combine(_dataDirectory, SecretsDirectoryName);
+        _secretsKeyPath = Path.Combine(_secretsDirectory, SecretsKeyFileName);
     }
 
     /// <summary>The root data directory the manager reads and restores.</summary>
@@ -152,13 +171,18 @@ public sealed class BackupManager
     /// <param name="applicationVersion">The MailBridge version recorded in the manifest.</param>
     /// <param name="cancellationToken">Cancels the operation.</param>
     /// <param name="progress">Optional progress sink for the snapshot and archive stages.</param>
+    /// <param name="includeSecrets">
+    /// Whether to include the per-instance account secrets key (<c>secrets/account-secrets.key</c>) when it
+    /// exists, so stored environment values stay readable after restoring on another instance.
+    /// </param>
     /// <returns>The written archive and its manifest.</returns>
     public async Task<BackupSummary> CreateAsync(
         string archivePath,
         bool overwrite,
         string applicationVersion,
         CancellationToken cancellationToken,
-        IProgress<BackupProgress>? progress = null)
+        IProgress<BackupProgress>? progress = null,
+        bool includeSecrets = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(archivePath);
         ArgumentException.ThrowIfNullOrWhiteSpace(applicationVersion);
@@ -197,7 +221,20 @@ public sealed class BackupManager
 
             List<(string EntryName, string SourcePath)> payloadFiles = CollectFiles(_messagesDirectory, MessagesDirectoryName);
             List<(string EntryName, string SourcePath)> certificateFiles = CollectFiles(_certificatesDirectory, CertificatesDirectoryName);
-            int totalFiles = 1 + payloadFiles.Count + certificateFiles.Count;
+            List<(string EntryName, string SourcePath)> secretsKeyFiles = [];
+            if (includeSecrets && File.Exists(_secretsKeyPath))
+            {
+                secretsKeyFiles.Add((SecretsKeyEntryName, _secretsKeyPath));
+            }
+            else if (includeSecrets)
+            {
+                MailBridgeLog.Warn(
+                    "Backup",
+                    "The account secrets key was requested for the backup but '" + _secretsKeyPath
+                    + "' does not exist; the backup does not include a secrets key.");
+            }
+
+            int totalFiles = 1 + payloadFiles.Count + certificateFiles.Count + secretsKeyFiles.Count;
             long totalBytes = GetFileLengthSafe(snapshotPath);
             foreach ((string _, string sourcePath) in payloadFiles)
             {
@@ -205,6 +242,11 @@ public sealed class BackupManager
             }
 
             foreach ((string _, string sourcePath) in certificateFiles)
+            {
+                totalBytes += GetFileLengthSafe(sourcePath);
+            }
+
+            foreach ((string _, string sourcePath) in secretsKeyFiles)
             {
                 totalBytes += GetFileLengthSafe(sourcePath);
             }
@@ -251,6 +293,15 @@ public sealed class BackupManager
                     progress?.Report(new BackupProgress("Archiving files", filesDone, totalFiles, bytesDone, totalBytes));
                 }
 
+                foreach ((string entryName, string sourcePath) in secretsKeyFiles)
+                {
+                    BackupEntry entry = await AddFileEntryAsync(archive, entryName, sourcePath, cancellationToken).ConfigureAwait(false);
+                    entries.Add(entry);
+                    filesDone++;
+                    bytesDone += entry.SizeBytes;
+                    progress?.Report(new BackupProgress("Archiving files", filesDone, totalFiles, bytesDone, totalBytes));
+                }
+
                 BackupCounts counts = databaseCounts with
                 {
                     BlobFiles = payloadFiles.Count,
@@ -278,7 +329,8 @@ public sealed class BackupManager
                 "Backup",
                 "Backup created at " + target + " (" + archiveBytes.ToString("N0", CultureInfo.InvariantCulture) + " bytes, "
                 + manifest.Counts.Messages.ToString("N0", CultureInfo.InvariantCulture) + " messages, "
-                + manifest.Counts.BlobFiles.ToString("N0", CultureInfo.InvariantCulture) + " payload files).");
+                + manifest.Counts.BlobFiles.ToString("N0", CultureInfo.InvariantCulture) + " payload files"
+                + (manifest.IncludesSecretsKey ? ", including the account secrets key" : "") + ").");
             return new BackupSummary(target, archiveBytes, manifest);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SqliteException)
@@ -395,6 +447,11 @@ public sealed class BackupManager
     /// <param name="cancellationToken">Cancels the operation.</param>
     /// <param name="progress">Optional progress sink for the validation and restore stages.</param>
     /// <returns>The restored archive and the location of the replaced data, if there was any.</returns>
+    /// <remarks>
+    /// A <see cref="SqliteMailStore"/> in the same process should be reinitialized with
+    /// <see cref="SqliteMailStore.InitializeAsync"/> after a restore when the archive included the account
+    /// secrets key, so the store reads the restored key.
+    /// </remarks>
     public async Task<RestoreSummary> RestoreAsync(
         string archivePath,
         bool force,
@@ -445,12 +502,13 @@ public sealed class BackupManager
             SqliteConnection.ClearAllPools();
 
             progress?.Report(new BackupProgress("Replacing local data", manifest.Entries.Count, manifest.Entries.Count, manifest.Counts.BlobBytes, manifest.Counts.BlobBytes));
-            ApplyRestore(stagingDirectory, preRestoreDirectory);
+            ApplyRestore(stagingDirectory, preRestoreDirectory, manifest.IncludesSecretsKey);
             MailBridgeLog.Info(
                 "Backup",
                 "Backup restored from " + source + " into " + _dataDirectory + " ("
                 + manifest.Counts.Messages.ToString("N0", CultureInfo.InvariantCulture) + " messages, "
-                + manifest.Counts.BlobFiles.ToString("N0", CultureInfo.InvariantCulture) + " payload files).");
+                + manifest.Counts.BlobFiles.ToString("N0", CultureInfo.InvariantCulture) + " payload files"
+                + (manifest.IncludesSecretsKey ? ", account secrets key restored" : "") + ").");
             return new RestoreSummary(source, manifest, preRestoreDirectory);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SqliteException)
@@ -495,7 +553,7 @@ public sealed class BackupManager
 
     private async Task<bool> HasExistingDataAsync(CancellationToken cancellationToken)
     {
-        if (DirectoryHasFiles(_messagesDirectory) || DirectoryHasFiles(_certificatesDirectory))
+        if (DirectoryHasFiles(_secretsDirectory) || DirectoryHasFiles(_messagesDirectory) || DirectoryHasFiles(_certificatesDirectory))
         {
             return true;
         }
@@ -556,9 +614,9 @@ public sealed class BackupManager
         return candidate;
     }
 
-    private void ApplyRestore(string stagingDirectory, string? preRestoreDirectory)
+    private void ApplyRestore(string stagingDirectory, string? preRestoreDirectory, bool restoreSecretsKey)
     {
-        (string Name, string Path)[] items =
+        List<(string Name, string Path)> items =
         [
             (DatabaseEntryName, _databasePath),
             (DatabaseEntryName + "-wal", _databasePath + "-wal"),
@@ -566,6 +624,12 @@ public sealed class BackupManager
             (MessagesDirectoryName, _messagesDirectory),
             (CertificatesDirectoryName, _certificatesDirectory),
         ];
+        if (restoreSecretsKey)
+        {
+            // The archive replaces the per-instance key, so the previous key is preserved with the
+            // rest of the replaced data. Archives without the key leave the existing key untouched.
+            items.Add((SecretsDirectoryName, _secretsDirectory));
+        }
 
         List<(string From, string To)> movedOld = [];
         List<(string From, string To)> movedNew = [];
@@ -611,11 +675,26 @@ public sealed class BackupManager
             MovePath(stagedDatabase, _databasePath);
             movedNew.Add((stagedDatabase, _databasePath));
 
-            foreach ((string name, string path) in new[] { (MessagesDirectoryName, _messagesDirectory), (CertificatesDirectoryName, _certificatesDirectory) })
+            List<(string Name, string Path)> directories =
+            [
+                (MessagesDirectoryName, _messagesDirectory),
+                (CertificatesDirectoryName, _certificatesDirectory),
+            ];
+            if (restoreSecretsKey)
+            {
+                directories.Add((SecretsDirectoryName, _secretsDirectory));
+            }
+
+            foreach ((string name, string path) in directories)
             {
                 string staged = Path.Combine(stagingDirectory, name);
                 if (!Directory.Exists(staged))
                 {
+                    if (restoreSecretsKey && string.Equals(name, SecretsDirectoryName, StringComparison.Ordinal))
+                    {
+                        throw new MailStoreException("BackupManager.RestoreAsync: the staged account secrets key is missing.");
+                    }
+
                     continue;
                 }
 
@@ -626,6 +705,10 @@ public sealed class BackupManager
 
                 MovePath(staged, path);
                 movedNew.Add((staged, path));
+                if (restoreSecretsKey && string.Equals(name, SecretsDirectoryName, StringComparison.Ordinal))
+                {
+                    RestrictSecretsPermissions();
+                }
             }
 
             if (!Directory.Exists(_messagesDirectory))
@@ -675,6 +758,19 @@ public sealed class BackupManager
 
             throw;
         }
+    }
+
+    private void RestrictSecretsPermissions()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        File.SetUnixFileMode(
+            _secretsDirectory,
+            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        File.SetUnixFileMode(_secretsKeyPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
     }
 
     private void CleanupEmptyPreRestore(string? preRestoreDirectory)
@@ -985,6 +1081,7 @@ public sealed class BackupManager
             int blobFiles = 0;
             long blobBytes = 0;
             int certificateFiles = 0;
+            int secretsKeyFiles = 0;
             foreach (BackupEntry entry in manifest.Entries)
             {
                 if (entry.Path.StartsWith(MessagesPrefix, StringComparison.Ordinal))
@@ -996,10 +1093,19 @@ public sealed class BackupManager
                 {
                     certificateFiles++;
                 }
+                else if (string.Equals(entry.Path, SecretsKeyEntryName, StringComparison.Ordinal))
+                {
+                    secretsKeyFiles++;
+                }
                 else if (!string.Equals(entry.Path, DatabaseEntryName, StringComparison.Ordinal))
                 {
                     throw new MailStoreException("Backup manifest lists unexpected entry '" + entry.Path + "'.");
                 }
+            }
+
+            if (secretsKeyFiles > 1)
+            {
+                throw new MailStoreException("Backup manifest lists the account secrets key more than once.");
             }
 
             BackupCounts actualCounts = databaseCounts with
@@ -1101,6 +1207,13 @@ public sealed class BackupManager
                 throw new MailStoreException("Backup manifest entry '" + entry.Path + "' has an invalid size or checksum.");
             }
 
+            if (string.Equals(entry.Path, SecretsKeyEntryName, StringComparison.Ordinal)
+                && entry.SizeBytes != AccountSecretProtector.KeySizeBytes)
+            {
+                throw new MailStoreException(
+                    "Backup manifest entry '" + entry.Path + "' is not a valid account secrets key size.");
+            }
+
             if (string.Equals(entry.Path, DatabaseEntryName, StringComparison.Ordinal))
             {
                 hasDatabase = true;
@@ -1126,7 +1239,9 @@ public sealed class BackupManager
             return false;
         }
 
-        if (string.Equals(name, ManifestEntryName, StringComparison.Ordinal) || string.Equals(name, DatabaseEntryName, StringComparison.Ordinal))
+        if (string.Equals(name, ManifestEntryName, StringComparison.Ordinal)
+            || string.Equals(name, DatabaseEntryName, StringComparison.Ordinal)
+            || string.Equals(name, SecretsKeyEntryName, StringComparison.Ordinal))
         {
             return true;
         }

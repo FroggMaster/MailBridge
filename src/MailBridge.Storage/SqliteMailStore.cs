@@ -303,6 +303,8 @@ public sealed class SqliteMailStore : IMailStore
     /// <inheritdoc/>
     public async Task InitializeAsync(CancellationToken cancellationToken)
     {
+        // A restore can replace the secrets key file underneath a long-lived store, so always re-read it.
+        _secretProtector.ResetKeyCache();
         string? directory = Path.GetDirectoryName(_databasePath);
         if (!string.IsNullOrEmpty(directory))
         {

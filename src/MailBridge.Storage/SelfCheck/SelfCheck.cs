@@ -586,6 +586,7 @@ internal static class SelfCheck
                 && createdBackup.Manifest.Counts.BlobFiles >= 2
                 && createdBackup.Manifest.Counts.BlobBytes > 0
                 && createdBackup.Manifest.Counts.CertificateFiles == 1
+                && !createdBackup.Manifest.IncludesSecretsKey
                 && createdBackup.Manifest.Entries.Any(static entry => entry.Path == "mailbridge.db")
                 && createdBackup.Manifest.Entries.Any(static entry => entry.Path == "certs/mailbridge-self-signed.pem"));
 
@@ -593,7 +594,8 @@ internal static class SelfCheck
             Check(
                 "backup verify accepts the archive it just wrote",
                 verifiedBackup.Manifest.Entries.Count == createdBackup.Manifest.Entries.Count
-                && verifiedBackup.ArchiveBytes == createdBackup.ArchiveBytes);
+                && verifiedBackup.ArchiveBytes == createdBackup.ArchiveBytes
+                && !verifiedBackup.Manifest.IncludesSecretsKey);
 
             bool duplicateBackupRejected = false;
             try
@@ -667,6 +669,32 @@ internal static class SelfCheck
                 cancellationToken).ConfigureAwait(false);
             Check("restored certificate matches the original bytes", restoredCertificate.AsSpan().SequenceEqual(certificateBytes));
 
+            string sourceKeyPath = Path.Combine(root, "secrets", "account-secrets.key");
+            byte[] sourceKeyBytes = await File.ReadAllBytesAsync(sourceKeyPath, cancellationToken).ConfigureAwait(false);
+            string secretsArchivePath = Path.Combine(root, "backup-secrets.zip");
+            BackupSummary secretsBackup = await backupManager
+                .CreateAsync(
+                    secretsArchivePath,
+                    overwrite: false,
+                    "0.1.0",
+                    cancellationToken,
+                    progress: null,
+                    includeSecrets: true)
+                .ConfigureAwait(false);
+            BackupSummary verifiedSecretsBackup = await backupManager
+                .VerifyAsync(secretsArchivePath, cancellationToken)
+                .ConfigureAwait(false);
+            Check(
+                "backup includes the account secrets key only when requested",
+                sourceKeyBytes.Length == AccountSecretProtector.KeySizeBytes
+                && !ArchiveContainsEntry(backupArchive, BackupManager.SecretsKeyEntryName)
+                && ArchiveContainsEntry(secretsArchivePath, BackupManager.SecretsKeyEntryName)
+                && secretsBackup.Manifest.IncludesSecretsKey
+                && verifiedSecretsBackup.Manifest.IncludesSecretsKey
+                && verifiedSecretsBackup.Manifest.Entries.Any(static entry => entry.Path == BackupManager.SecretsKeyEntryName));
+
+            string restoredKeyPath = Path.Combine(restoreRoot, "secrets", "account-secrets.key");
+            byte[] restoredKeyBytes = await File.ReadAllBytesAsync(restoredKeyPath, cancellationToken).ConfigureAwait(false);
             SqliteConnection.ClearAllPools();
             bool nonEmptyTargetRejected = false;
             try
@@ -685,6 +713,41 @@ internal static class SelfCheck
                 forcedRestore.PreRestoreDirectory is not null
                 && File.Exists(Path.Combine(forcedRestore.PreRestoreDirectory, "mailbridge.db"))
                 && File.Exists(restoreDatabase));
+            byte[] keyAfterPlainRestore = await File.ReadAllBytesAsync(restoredKeyPath, cancellationToken).ConfigureAwait(false);
+            Check(
+                "restoring an archive without the key leaves the existing key untouched",
+                !forcedRestore.Manifest.IncludesSecretsKey
+                && keyAfterPlainRestore.AsSpan().SequenceEqual(restoredKeyBytes)
+                && forcedRestore.PreRestoreDirectory is not null
+                && !File.Exists(Path.Combine(forcedRestore.PreRestoreDirectory, "secrets", "account-secrets.key")));
+
+            RestoreSummary secretsRestore = await restoreManager
+                .RestoreAsync(secretsArchivePath, force: true, cancellationToken)
+                .ConfigureAwait(false);
+            bool oldKeyPreserved = secretsRestore.PreRestoreDirectory is not null
+                && File.Exists(Path.Combine(secretsRestore.PreRestoreDirectory, "secrets", "account-secrets.key"));
+            byte[] preRestoreKeyBytes = oldKeyPreserved
+                ? await File.ReadAllBytesAsync(
+                    Path.Combine(secretsRestore.PreRestoreDirectory!, "secrets", "account-secrets.key"),
+                    cancellationToken).ConfigureAwait(false)
+                : [];
+            byte[] keyAfterSecretsRestore = await File.ReadAllBytesAsync(restoredKeyPath, cancellationToken).ConfigureAwait(false);
+            await restoredStore.InitializeAsync(cancellationToken).ConfigureAwait(false);
+            IReadOnlyList<AccountEnvironmentEntry> secretsRestoredEnvironment = await restoredStore
+                .ListAccountEnvironmentAsync(account.Id, cancellationToken)
+                .ConfigureAwait(false);
+            Check(
+                "restoring an archive with the key replaces the local key and keeps environment values readable",
+                secretsRestore.Manifest.IncludesSecretsKey
+                && oldKeyPreserved
+                && preRestoreKeyBytes.AsSpan().SequenceEqual(restoredKeyBytes)
+                && keyAfterSecretsRestore.AsSpan().SequenceEqual(sourceKeyBytes)
+                && secretsRestoredEnvironment is [var secretsVariable]
+                && secretsVariable.Name == "MAILBRIDGE_PROBE_PASSWORD"
+                && secretsVariable.Readable
+                && await restoredStore
+                    .GetAccountEnvironmentValueAsync(account.Id, "MAILBRIDGE_PROBE_PASSWORD", cancellationToken)
+                    .ConfigureAwait(false) == "replacement-secret");
 
             string corruptedArchive = Path.Combine(root, "corrupted.zip");
             File.Copy(backupArchive, corruptedArchive, overwrite: true);
@@ -712,6 +775,23 @@ internal static class SelfCheck
             }
 
             Check("backup verify rejects a corrupted payload", corruptedRejected);
+
+            string keylessRoot = Path.Combine(root, "keyless");
+            string keylessDatabase = Path.Combine(keylessRoot, "mailbridge.db");
+            string keylessMessages = Path.Combine(keylessRoot, "messages");
+            SqliteMailStore keylessStore = new(keylessDatabase, new BlobStore(keylessMessages));
+            await keylessStore.InitializeAsync(cancellationToken).ConfigureAwait(false);
+            BackupManager keylessManager = new(keylessRoot, keylessDatabase, keylessMessages);
+            string keylessArchive = Path.Combine(root, "backup-keyless.zip");
+            BackupSummary keylessBackup = await keylessManager
+                .CreateAsync(keylessArchive, overwrite: false, "0.1.0", cancellationToken, progress: null, includeSecrets: true)
+                .ConfigureAwait(false);
+            Check(
+                "backup include-secrets succeeds without a key and omits it",
+                File.Exists(keylessArchive)
+                && !keylessBackup.Manifest.IncludesSecretsKey
+                && !ArchiveContainsEntry(keylessArchive, BackupManager.SecretsKeyEntryName)
+                && (await keylessManager.VerifyAsync(keylessArchive, cancellationToken).ConfigureAwait(false)).Manifest.IncludesSecretsKey == false);
 
             string traversalArchive = Path.Combine(root, "traversal.zip");
             File.Copy(backupArchive, traversalArchive, overwrite: true);
@@ -801,6 +881,12 @@ internal static class SelfCheck
         }
 
         return values.Length > 0;
+    }
+
+    private static bool ArchiveContainsEntry(string archivePath, string entryName)
+    {
+        using ZipArchive archive = ZipFile.OpenRead(archivePath);
+        return archive.GetEntry(entryName) is not null;
     }
 
     private static async Task<byte[]> ReadAllBytesAsync(Stream stream, CancellationToken cancellationToken)
