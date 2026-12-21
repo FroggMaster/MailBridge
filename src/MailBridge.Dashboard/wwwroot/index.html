@@ -654,14 +654,14 @@
                             <dd>The mail.com account password that the browser fills into the sign-in form. It is needed for the headless sign-in and must be the account password, not an app password. A value stored here takes precedence over a process environment variable of the same name.</dd>
                         </dl>
                         <p class="environment-note">Needs re-entry means the stored value was encrypted by another MailBridge instance and must be entered again.</p>
-                        <p class="environment-note">Set in the environment of the sync service or the CLI process instead, not here:</p>
+                        <p class="environment-note">Read from the process environment, not stored in this dialog:</p>
                         <dl class="environment-help-list">
                             <dt><code>MAILBRIDGE_DATA_DIR</code></dt>
-                            <dd>The data directory the service, dashboard and CLI use when <code>--data-dir</code> is not passed.</dd>
+                            <dd>Chooses the data directory when the dashboard, the sync service or the CLI starts; <code>--data-dir</code> overrides it. This dashboard is using <code id="environment-data-directory">the platform default</code>.</dd>
                             <dt><code>MAILBRIDGE_LOCAL_PASSWORD</code></dt>
-                            <dd>Supplies the local protocol password to <code>mailbridge-cli password set</code> in scripts instead of prompting for it. The password itself is stored hashed in the account row, not as a variable.</dd>
+                            <dd>Lets <code>mailbridge-cli password set</code> take the password from the environment instead of prompting for it. In the dashboard, set the password with <strong>Set password</strong> on the account card instead; it is stored hashed in the account, not as a variable.</dd>
                             <dt><code>MAILBRIDGE_ENV_VALUE</code></dt>
-                            <dd>The value <code>mailbridge-cli env set</code> stores instead of prompting for it.</dd>
+                            <dd>Lets <code>mailbridge-cli env set</code> take the value from the environment instead of prompting for it. In the dashboard, enter the value in this dialog instead.</dd>
                         </dl>
                     </div>
                 </details>
