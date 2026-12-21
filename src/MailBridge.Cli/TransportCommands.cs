@@ -46,6 +46,10 @@ internal static class TransportCommands
         {
             Console.WriteLine("The password is not filled automatically because " + BrowserSession.PasswordEnvironmentVariable + " is not set; enter it in the window.");
         }
+        else
+        {
+            Console.WriteLine("The password is filled from " + BrowserSession.PasswordEnvironmentVariable + ". It must be the mail.com account password; an app password is not accepted by the web login.");
+        }
 
         try
         {

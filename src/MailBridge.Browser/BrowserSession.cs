@@ -899,6 +899,7 @@ public sealed class BrowserSession : IAsyncDisposable
         Uri? initialUri = Uri.TryCreate(initialUrl, UriKind.Absolute, out Uri? parsed) ? parsed : null;
         DateTimeOffset nextProgressLog = DateTimeOffset.UtcNow.AddSeconds(10);
         bool challengeLogged = false;
+        int rejectionSightings = 0;
 
         while (true)
         {
@@ -921,6 +922,26 @@ public sealed class BrowserSession : IAsyncDisposable
                         "Login completed: " + reason + ".",
                         new Dictionary<string, object?> { ["host"] = HostOf(url) });
                     return;
+                }
+
+                // The landing page shows a banner when the provider rejects the address and password
+                // combination. Waiting on would just time out, so the attempt fails at once with a reason
+                // the operator can act on. Two sightings are required so a transient re-render does not
+                // count as a rejection.
+                if (await IsLoginRejectedAsync(page, url, cancellationToken).ConfigureAwait(false))
+                {
+                    rejectionSightings++;
+                    if (rejectionSightings >= 2)
+                    {
+                        const string RejectionReason = "The provider rejected the email address and password combination. The mail.com web login does not accept an app password; use the account password, or clear MAILBRIDGE_PROBE_PASSWORD and type it in the browser window. No login is retried automatically.";
+                        _stateMachine.MarkFailed(RejectionReason);
+                        MailBridgeLog.Error(NavigationUserAgentLogCategory, RejectionReason);
+                        throw new BrowserAuthenticationRequiredException(LoginState.NeedsOperator, RejectionReason);
+                    }
+                }
+                else
+                {
+                    rejectionSightings = 0;
                 }
             }
 
@@ -949,7 +970,12 @@ public sealed class BrowserSession : IAsyncDisposable
                 MailBridgeLog.Info(
                     NavigationUserAgentLogCategory,
                     "Still waiting for the mail.com mailbox.",
-                    new Dictionary<string, object?> { ["host"] = HostOf(url) });
+                    new Dictionary<string, object?>
+                    {
+                        ["host"] = HostOf(url),
+                        ["page"] = DescribeUrlForLog(url),
+                        ["title"] = await SafeTitleAsync(page).ConfigureAwait(false),
+                    });
             }
 
             await Task.Delay(500, cancellationToken).ConfigureAwait(false);
@@ -1043,6 +1069,36 @@ public sealed class BrowserSession : IAsyncDisposable
         try
         {
             return await page.EvaluateAsync<bool>(ChallengeScript).ConfigureAwait(false);
+        }
+        catch (PlaywrightException)
+        {
+            return false;
+        }
+        catch (TimeoutException)
+        {
+            return false;
+        }
+    }
+
+    private static async Task<bool> IsLoginRejectedAsync(IPage page, string url, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        try
+        {
+            if (Uri.TryCreate(url, UriKind.Absolute, out Uri? uri)
+                && uri.AbsolutePath.Equals("/logout", StringComparison.OrdinalIgnoreCase)
+                && uri.Query.Contains("ls=wd", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        catch (UriFormatException)
+        {
+        }
+
+        try
+        {
+            return await page.EvaluateAsync<bool>(LoginRejectedScript).ConfigureAwait(false);
         }
         catch (PlaywrightException)
         {
@@ -1317,6 +1373,19 @@ public sealed class BrowserSession : IAsyncDisposable
         return "(unparseable URL)";
     }
 
+    private static async Task<string> SafeTitleAsync(IPage page)
+    {
+        try
+        {
+            string? title = await page.TitleAsync().ConfigureAwait(false);
+            return string.IsNullOrWhiteSpace(title) ? "(none)" : title.Trim();
+        }
+        catch (Exception ex) when (ex is PlaywrightException or ObjectDisposedException or TimeoutException)
+        {
+            return "(unavailable)";
+        }
+    }
+
     private static bool LooksLikeLoginUrl(string url)
     {
         string working = url.ToLowerInvariant();
@@ -1441,6 +1510,45 @@ public sealed class BrowserSession : IAsyncDisposable
             if (/(captcha|recaptcha|hcaptcha|turnstile|challenge)/.test(source)) { return true; }
           }
           return false;
+        }
+        """;
+
+    private const string LoginRejectedScript = """
+        () => {
+          const patterns = [
+            'invalid email address',
+            'password combination',
+            'invalid password',
+            'incorrect password',
+            'invalid username or password'
+          ];
+          const seen = new Set();
+          const visit = (root) => {
+            if (!root) { return false; }
+            const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+            let node;
+            while ((node = walker.nextNode())) {
+              const value = (node.nodeValue || '').toLowerCase();
+              if (!value.trim()) { continue; }
+              const parent = node.parentElement;
+              if (parent) {
+                const style = window.getComputedStyle(parent);
+                if (style.display === 'none' || style.visibility === 'hidden') { continue; }
+              }
+              for (const pattern of patterns) {
+                if (value.includes(pattern)) { return true; }
+              }
+            }
+            const elements = root.querySelectorAll ? root.querySelectorAll('*') : [];
+            for (const element of elements) {
+              if (element.shadowRoot && !seen.has(element.shadowRoot)) {
+                seen.add(element.shadowRoot);
+                if (visit(element.shadowRoot)) { return true; }
+              }
+            }
+            return false;
+          };
+          return visit(document);
         }
         """;
 

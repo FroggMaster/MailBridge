@@ -51,6 +51,17 @@ internal static class Program
                 options.Browser.ProfileRoot = paths.ProfilesDirectory;
             }
 
+            // The command line writes to the same log file as the service, so the sign-in and sync
+            // history is in one place.
+            MailBridge.Core.Logging.MailBridgeLog.LogFile = new StreamWriter(new FileStream(
+                Path.Combine(paths.LogsDirectory, "mailbridge.log"),
+                FileMode.Append,
+                FileAccess.Write,
+                FileShare.ReadWrite))
+            {
+                AutoFlush = true,
+            };
+
             string command = arguments[0].ToLowerInvariant();
             if (command == "version")
             {
