@@ -262,15 +262,16 @@ including the mail.com password.
   scrolls, the arrow keys move between tabs, and the active tab is kept in the
   address bar so a tab can be linked or reloaded.
 - The message count on the overview and account cards is the number of
-  messages the mailbox holds, which is what the archive has and what the local
-  mail server serves, so it grows with the inbox. The count mail.com reports
-  is named next to it, because mail.com's folder counters do not always match
-  the folders they count: on the maintainer's account the Drafts folder is
-  reported as 4 while it holds several hundred real drafts. The **Folders**
-  panel in the **Mail** tab lists every folder with both numbers and marks the
-  folders where they differ, and a folder that the synchronisation is still
-  filling is marked **Still fetching**, because what is missing is decided by
-  what was fetched and not by the provider's counters.
+  messages the mailbox holds: what the archive has and what the local mail
+  server serves. It grows when mail arrives and when a backfill learns of
+  mail that mail.com's counters do not count, so it is the number that is
+  right. mail.com's own counters are not shown beside it, because they
+  disagree with the folders they count: on the maintainer's account the Drafts
+  folder is reported as 4 while it holds several hundred real drafts. The
+  **Folders** panel in the **Mail** tab shows both numbers per folder and
+  marks the folders where they differ, and a folder that the synchronisation
+  is still filling is marked **Still fetching**, because what is missing is
+  decided by what was fetched and not by the provider's counters.
 - When mail.com ends the provider session, the account card says that the
   session ended and offers **Sign in again**, which restarts the sync service.
   The service signs in on its own with the stored account password; when the

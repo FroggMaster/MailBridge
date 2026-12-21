@@ -599,31 +599,42 @@
         refs.totalAccounts.textContent = status ? formatCount(totals.accounts) : 'N/A';
 
         // The headline is the number of messages the mailbox holds, which is what the archive has
-        // and what the local mail server serves. The provider's own counters are named separately,
-        // because they do not always match the folders they count.
+        // and what the local mail server serves. It grows when mail arrives and when a backfill
+        // learns of mail the provider's counters do not count, so it is the number that is right.
+        // The provider's own counters live in the folders panel, where they belong.
         const providerTotal = status && isKnownNumber(totals.providerTotal) ? totals.providerTotal : null;
         const stored = status && isKnownNumber(totals.storedMessages) ? totals.storedMessages : null;
         refs.totalMessagesLabel.textContent = 'Messages in the mailbox';
         refs.totalMessages.textContent = stored === null ? 'N/A' : formatCount(stored);
 
+        const pendingFolders = [];
+        accounts.forEach((account) => {
+            (Array.isArray(account.pendingFolders) ? account.pendingFolders : []).forEach((name) => {
+                if (!pendingFolders.includes(name)) {
+                    pendingFolders.push(name);
+                }
+            });
+        });
+
         let storedMessagesNote = 'Waiting for status';
         let storedMessagesTitle = storedMessagesNote;
-        if (providerTotal !== null && stored !== null && stored !== providerTotal) {
-            storedMessagesNote = `mail.com reports ${formatCount(providerTotal)}`;
-            const differing = differingFolderNames(accounts);
-            storedMessagesTitle = `The mailbox holds ${formatCount(stored)} messages. `
-                + `mail.com reports ${formatCount(providerTotal)}`
-                + (differing.length > 0
-                    ? `; the counts differ for ${differing.join(', ')}.`
-                    : '.');
-            if (isKnownNumber(totals.remainingToSync) && totals.remainingToSync > 0) {
-                storedMessagesNote += ` · ${formatCount(totals.remainingToSync)} left`;
-            }
-        } else if (status && stored === 0) {
+        if (status && stored === 0) {
             storedMessagesNote = 'Nothing stored yet';
+        } else if (pendingFolders.length > 0) {
+            storedMessagesNote = `Still fetching: ${pendingFolders.join(', ')}`;
         } else if (status) {
-            storedMessagesNote = 'Across local folders';
+            storedMessagesNote = 'Across all folders';
         }
+
+        const differing = differingFolderNames(accounts);
+        if (stored !== null) {
+            storedMessagesTitle = `The mailbox holds ${formatCount(stored)} messages across all folders.`
+                + (providerTotal !== null && providerTotal !== stored
+                    ? ` mail.com reports ${formatCount(providerTotal)} for the folders it counts`
+                        + (differing.length > 0 ? `, and the counts differ for ${differing.join(', ')}.` : '.')
+                    : '.');
+        }
+
         refs.storedMessagesNote.textContent = storedMessagesNote;
         refs.storedMessagesNote.title = storedMessagesTitle;
 
@@ -700,17 +711,12 @@
     function accountMessageStats(account) {
         const details = [];
         const hasInboxTotal = isKnownNumber(account.inboxTotal);
-        const hasProviderTotal = isKnownNumber(account.providerTotal);
         const stored = isKnownNumber(account.messagesStored) ? account.messagesStored : null;
         const pending = Array.isArray(account.pendingFolders) ? account.pendingFolders : [];
 
         // The headline is the number of messages the account holds, which is what the archive has
-        // and what the local mail server serves. The provider's counters are named separately,
-        // because they do not always match the folders they count.
-        if (hasProviderTotal && stored !== null && stored !== account.providerTotal) {
-            details.push(`mail.com reports ${formatCount(account.providerTotal)}`);
-        }
-
+        // and what the local mail server serves. It grows when mail arrives and when a backfill
+        // learns of mail the provider's counters do not count.
         if (hasInboxTotal) {
             details.push(`Provider INBOX: ${formatCount(account.inboxTotal)}`);
         }
