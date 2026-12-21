@@ -2206,6 +2206,52 @@ h3 {
     margin-top: 12px;
 }
 
+.environment-help {
+    margin-top: 14px;
+    border: 1px solid var(--border-soft);
+    border-radius: var(--radius-medium);
+    background: var(--surface-soft);
+}
+
+.environment-help > summary {
+    padding: 9px 12px;
+    color: var(--accent-strong);
+    cursor: pointer;
+    font-size: 0.75rem;
+    font-weight: 650;
+    list-style-position: inside;
+}
+
+.environment-help > summary:hover {
+    color: var(--accent);
+}
+
+.environment-help-body {
+    padding: 0 12px 12px;
+    border-top: 1px solid var(--border-soft);
+}
+
+.environment-help-list {
+    margin: 8px 0 0;
+}
+
+.environment-help-list dt {
+    margin-top: 9px;
+    color: var(--text-soft);
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+}
+
+.environment-help-list dd {
+    margin: 2px 0 0;
+    color: var(--muted);
+    font-size: 0.72rem;
+}
+
+.environment-help-list code {
+    color: inherit;
+}
+
 @keyframes backup-indeterminate {
     from {
         transform: translateX(-110%);
