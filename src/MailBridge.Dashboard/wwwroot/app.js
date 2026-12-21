@@ -197,6 +197,14 @@
         return { response, data };
     }
 
+    function accountStateLabel(value) {
+        const state = String(value || 'unknown');
+        if (state.toLowerCase() === 'needs operator') {
+            return 'Error – Attention Required';
+        }
+        return state;
+    }
+
     function accountTone(account) {
         if (account.enabled !== true) {
             return 'unknown';
@@ -211,8 +219,9 @@
             case 'connecting':
                 return 'accent';
             case 'code required':
-            case 'needs operator':
                 return 'warning';
+            case 'needs operator':
+                return 'danger';
             case 'not connected':
             case 'service stopped':
                 return 'danger';
@@ -536,7 +545,7 @@
         identity.append(heading);
 
         const badges = element('div', 'account-badges');
-        badges.append(createStatusBadge(accountState, accountTone(account)));
+        badges.append(createStatusBadge(accountStateLabel(accountState), accountTone(account)));
         badges.append(createStatusBadge(enabled ? 'Enabled' : 'Disabled', enabled ? 'success' : 'unknown', false));
         if (account.paused === true) {
             badges.append(createStatusBadge('Paused', 'warning', false));

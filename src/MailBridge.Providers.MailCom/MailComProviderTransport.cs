@@ -74,6 +74,7 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
     private readonly RequestBudget _budget;
     private readonly ConcurrentDictionary<Guid, AccountState> _accounts = new();
     private readonly ConcurrentDictionary<Guid, string> _addresses = new();
+    private readonly ConcurrentDictionary<string, string> _tokenScopes = new(StringComparer.Ordinal);
     private volatile string? _userAgent;
     private bool _disposed;
 
@@ -999,7 +1000,110 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
                 "The mail.com bearer token for scope " + scope + " has expired. The account needs the operator; no automatic re-login is attempted.");
         }
 
+        _tokenScopes[token.Token] = scope;
         return token.Token;
+    }
+
+    /// <summary>
+    /// Builds a copy of a request that came back with <c>401 invalid_token</c> using the newest token the
+    /// application has obtained for the same scope. The webmail rotates its tokens while it runs, so a
+    /// request can carry a token that was replaced a moment earlier; trying the newest one avoids ending
+    /// the session over a refresh race. Returns null when there is no newer token.
+    /// </summary>
+    private async Task<HttpRequestMessage?> TryCloneWithFreshTokenAsync(
+        Guid accountId,
+        HttpRequestMessage request,
+        CancellationToken cancellationToken)
+    {
+        BrowserSession? session = _browserSessions.FindSession(accountId);
+        if (session is null)
+        {
+            return null;
+        }
+
+        string? usedToken = null;
+        bool bearer = false;
+        string? authorization = request.Headers.Authorization?.ToString();
+        bool hasAuthorization = !string.IsNullOrEmpty(authorization);
+        if (hasAuthorization)
+        {
+            if (authorization!.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+            {
+                bearer = true;
+                usedToken = authorization["Bearer ".Length..].Trim();
+            }
+            else
+            {
+                usedToken = authorization.Trim();
+            }
+        }
+        else if (request.Content is not null)
+        {
+            byte[] original = await request.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+            string form = Encoding.UTF8.GetString(original);
+            const string Prefix = "access_token=";
+            if (form.StartsWith(Prefix, StringComparison.Ordinal))
+            {
+                string encoded = form[Prefix.Length..];
+                int ampersand = encoded.IndexOf('&', StringComparison.Ordinal);
+                if (ampersand >= 0)
+                {
+                    encoded = encoded[..ampersand];
+                }
+
+                usedToken = Uri.UnescapeDataString(encoded);
+            }
+        }
+
+        if (string.IsNullOrEmpty(usedToken) || !_tokenScopes.TryGetValue(usedToken, out string? scope))
+        {
+            return null;
+        }
+
+        BrowserAccessToken? latest = session.Tokens.GetLatest(scope);
+        if (latest is null || string.Equals(latest.Token, usedToken, StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        HttpRequestMessage clone = new(request.Method, request.RequestUri);
+        foreach (KeyValuePair<string, IEnumerable<string>> header in request.Headers)
+        {
+            if (!string.Equals(header.Key, "Authorization", StringComparison.OrdinalIgnoreCase))
+            {
+                clone.Headers.TryAddWithoutValidation(header.Key, header.Value);
+            }
+        }
+
+        if (request.Content is not null)
+        {
+            byte[] bytes = request.Content is ByteArrayContent buffered
+                ? await buffered.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false)
+                : [];
+            if (!hasAuthorization)
+            {
+                bytes = Encoding.UTF8.GetBytes("access_token=" + Uri.EscapeDataString(latest.Token));
+            }
+
+            ByteArrayContent body = new(bytes);
+            foreach (KeyValuePair<string, IEnumerable<string>> header in request.Content.Headers)
+            {
+                if (!string.Equals(header.Key, "Content-Length", StringComparison.OrdinalIgnoreCase))
+                {
+                    body.Headers.TryAddWithoutValidation(header.Key, header.Value);
+                }
+            }
+
+            clone.Content = body;
+        }
+
+        if (hasAuthorization)
+        {
+            clone.Headers.TryAddWithoutValidation("Authorization", bearer ? "Bearer " + latest.Token : latest.Token);
+        }
+
+        _tokenScopes[latest.Token] = scope;
+        return clone;
     }
 
     private async Task<HttpResponseMessage> SendWithBudgetAsync(
@@ -1064,6 +1168,23 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
 
             HttpResponseMessage response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
             int status = (int)response.StatusCode;
+            if (status == 401)
+            {
+                // The application rotates its tokens; a request that went out with the token that was just
+                // replaced comes back as invalid_token. Retry once with the newest token before treating
+                // the session as ended.
+                HttpRequestMessage? refreshed = await TryCloneWithFreshTokenAsync(accountId, request, cancellationToken).ConfigureAwait(false);
+                if (refreshed is not null)
+                {
+                    response.Dispose();
+                    using (refreshed)
+                    {
+                        response = await _http.SendAsync(refreshed, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+                        status = (int)response.StatusCode;
+                    }
+                }
+            }
+
             if (status == 401 || status == 403)
             {
                 string detail = string.Empty;
