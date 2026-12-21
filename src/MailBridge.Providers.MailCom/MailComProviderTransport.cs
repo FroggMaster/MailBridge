@@ -489,12 +489,36 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
         // Sent folder, so the outcome is confirmed there before reporting acceptance.
         try
         {
-            ProviderMessage? confirmed = await FindSentMessageAsync(
-                accountId,
-                built.Subject ?? string.Empty,
-                to,
-                sentAtOrAfter,
-                cancellationToken).ConfigureAwait(false);
+            ProviderMessage? confirmed = null;
+            for (int attempt = 1; attempt <= 4; attempt++)
+            {
+                try
+                {
+                    confirmed = await FindSentMessageAsync(
+                        accountId,
+                        built.Subject ?? string.Empty,
+                        to,
+                        sentAtOrAfter,
+                        cancellationToken).ConfigureAwait(false);
+                    break;
+                }
+                catch (ProviderThrottledException ex) when (attempt < 4)
+                {
+                    // The message is already sent at this point. Waiting for the budget to open is safe;
+                    // retrying the send would not be, so the confirmation waits instead.
+                    MailBridgeLog.Info(
+                        "MailCom",
+                        "The Sent folder confirmation is deferred by the request budget; waiting to retry.",
+                        new Dictionary<string, object?>
+                        {
+                            ["submissionId"] = message.SubmissionId,
+                            ["attempt"] = attempt,
+                            ["reason"] = ex.Message,
+                        });
+                    await Task.Delay(TimeSpan.FromSeconds(15), cancellationToken).ConfigureAwait(false);
+                }
+            }
+
             if (confirmed is not null)
             {
                 MailBridgeLog.Info(
@@ -517,7 +541,7 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
                 null,
                 "The send control was clicked, but the message did not appear in the provider Sent folder during confirmation.");
         }
-        catch (Exception ex) when (ex is MailComAuthenticationRequiredException or MailComTemporaryException or MailComProviderChangedException)
+        catch (Exception ex) when (ex is MailComAuthenticationRequiredException or MailComTemporaryException or MailComProviderChangedException or ProviderThrottledException)
         {
             MailBridgeLog.Warn(
                 "MailCom",
@@ -770,7 +794,14 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
                     ["operation"] = operation,
                     ["reason"] = reason,
                 });
-            throw new MailComTemporaryException("The mail.com request budget refused " + operation + ": " + reason + ".");
+
+            if (_budget.IsStopped)
+            {
+                throw new MailComTemporaryException("The mail.com request budget refused " + operation + ": " + reason + ".");
+            }
+
+            // A rolling allowance is a pause, not a failure: the pass stops here and the next pass resumes.
+            throw new ProviderThrottledException("The mail.com request budget deferred " + operation + ": " + reason + ".");
         }
 
         try

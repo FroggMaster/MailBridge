@@ -52,6 +52,9 @@ internal static class ComposeAutomation
 
     private static readonly string[] _toSelectors =
     [
+        "input#compose-empf-input-to",
+        "input.compose-recipient__input",
+        "input[id*=\"compose\"][id*=\"-to\" i]",
         "input[placeholder*=\"To\" i]",
         "input[aria-label*=\"To\" i]",
         "input[name*=\"to\" i]",
@@ -61,6 +64,8 @@ internal static class ComposeAutomation
 
     private static readonly string[] _ccSelectors =
     [
+        "input#compose-empf-input-cc",
+        "input[id*=\"compose\"][id*=\"-cc\" i]",
         "input[placeholder*=\"Cc\" i]",
         "input[aria-label*=\"Cc\" i]",
         "input[name*=\"cc\" i]",
@@ -77,6 +82,8 @@ internal static class ComposeAutomation
 
     private static readonly string[] _bccSelectors =
     [
+        "input#compose-empf-input-bcc",
+        "input[id*=\"compose\"][id*=\"-bcc\" i]",
         "input[placeholder*=\"Bcc\" i]",
         "input[aria-label*=\"Bcc\" i]",
         "input[name*=\"bcc\" i]",
@@ -93,6 +100,8 @@ internal static class ComposeAutomation
 
     private static readonly string[] _subjectSelectors =
     [
+        "input[data-testid=\"compose-recipients-subject\"]",
+        "input.compose-recipients__subject-input",
         "input[placeholder*=\"Subject\" i]",
         "input[aria-label*=\"Subject\" i]",
         "input[name*=\"subject\" i]",
@@ -101,6 +110,8 @@ internal static class ComposeAutomation
 
     private static readonly string[] _bodySelectors =
     [
+        "body[contenteditable=\"true\"]",
+        "body#tinymce",
         "[contenteditable=\"true\"][role=\"textbox\"]",
         "[contenteditable=\"true\"]",
         "textarea[aria-label*=\"Message\" i]",
@@ -112,6 +123,7 @@ internal static class ComposeAutomation
 
     private static readonly string[] _sendButtonSelectors =
     [
+        "button[data-testid=\"compose-send-button\"]",
         "button:has-text(\"Send\")",
         "[role=\"button\"]:has-text(\"Send\")",
         "button[aria-label*=\"Send\" i]",
@@ -154,6 +166,14 @@ internal static class ComposeAutomation
                     return new ComposeSendResult(false, false, "The compose control was not found in the page or any frame.");
                 }
 
+                MailBridgeLog.Info(
+                    "Browser",
+                    "Clicking the compose trigger.",
+                    new Dictionary<string, object?>
+                    {
+                        ["tag"] = await trigger.EvaluateAsync<string>("el => el.tagName.toLowerCase()").ConfigureAwait(false),
+                        ["label"] = await ReadLabelAsync(trigger).ConfigureAwait(false),
+                    });
                 await trigger.ClickAsync(new LocatorClickOptions { Timeout = 5000 }).ConfigureAwait(false);
                 DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(10);
                 while (DateTimeOffset.UtcNow < deadline)
@@ -171,6 +191,8 @@ internal static class ComposeAutomation
 
                 if (!panelLocated || toField is null)
                 {
+                    string description = await DescribePageAsync(page, cancellationToken).ConfigureAwait(false);
+                    MailBridgeLog.Info("Browser", "Compose panel diagnostics after clicking the trigger: " + description);
                     return new ComposeSendResult(false, false, "The compose control was clicked but the compose panel and its recipient field were not found.");
                 }
             }
@@ -180,7 +202,7 @@ internal static class ComposeAutomation
                 return new ComposeSendResult(false, false, "The compose recipient field could not be located.");
             }
 
-            await toField.FillAsync(string.Join(", ", draft.To), new LocatorFillOptions { Timeout = 5000 }).ConfigureAwait(false);
+            await FillRecipientsAsync(toField, draft.To, cancellationToken).ConfigureAwait(false);
 
             if (draft.Cc.Count > 0)
             {
@@ -197,7 +219,7 @@ internal static class ComposeAutomation
                     return new ComposeSendResult(panelLocated, false, "The compose Cc field could not be located, so the message was not sent.");
                 }
 
-                await ccField.FillAsync(string.Join(", ", draft.Cc), new LocatorFillOptions { Timeout = 5000 }).ConfigureAwait(false);
+                await FillRecipientsAsync(ccField, draft.Cc, cancellationToken).ConfigureAwait(false);
             }
 
             if (draft.Bcc.Count > 0)
@@ -215,7 +237,7 @@ internal static class ComposeAutomation
                     return new ComposeSendResult(panelLocated, false, "The compose Bcc field could not be located, so the message was not sent.");
                 }
 
-                await bccField.FillAsync(string.Join(", ", draft.Bcc), new LocatorFillOptions { Timeout = 5000 }).ConfigureAwait(false);
+                await FillRecipientsAsync(bccField, draft.Bcc, cancellationToken).ConfigureAwait(false);
             }
 
             ILocator? subjectField = await FindFieldAsync(page, _subjectSelectors, cancellationToken).ConfigureAwait(false);
@@ -255,6 +277,24 @@ internal static class ComposeAutomation
         catch (TimeoutException)
         {
             return new ComposeSendResult(false, false, "The compose panel could not be driven before the operation timeout elapsed.");
+        }
+    }
+
+    private static async Task FillRecipientsAsync(ILocator field, IReadOnlyList<string> addresses, CancellationToken cancellationToken)
+    {
+        // The recipient box turns each address into a chip when Enter is pressed, so addresses are entered
+        // one at a time.
+        foreach (string address in addresses)
+        {
+            string trimmed = address.Trim();
+            if (trimmed.Length == 0)
+            {
+                continue;
+            }
+
+            await field.FillAsync(trimmed, new LocatorFillOptions { Timeout = 5000 }).ConfigureAwait(false);
+            await field.PressAsync("Enter").ConfigureAwait(false);
+            await Task.Delay(400, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -299,6 +339,90 @@ internal static class ComposeAutomation
         }
 
         return WebUtility.HtmlDecode(builder.ToString());
+    }
+
+    private static async Task<string> DescribePageAsync(IPage page, CancellationToken cancellationToken)
+    {
+        StringBuilder summary = new();
+        try
+        {
+            summary.Append("url=").Append(page.Url).Append("; ");
+            string script = """
+                () => {
+                  const isVisible = (el) => {
+                    if (!el) { return false; }
+                    const rect = el.getBoundingClientRect();
+                    if (rect.width <= 0 || rect.height <= 0) { return false; }
+                    const style = window.getComputedStyle(el);
+                    return style.visibility !== 'hidden' && style.display !== 'none' && style.opacity !== '0';
+                  };
+                  const seen = new Set();
+                  const out = { buttons: [], inputs: [], editables: [], frames: 0 };
+                  const label = (el) => ((el.innerText || el.textContent || '') + ' | ' + (el.getAttribute('aria-label') || '') + ' | ' + (el.getAttribute('title') || '') + ' | ' + (el.getAttribute('data-testid') || '')).replace(/\s+/g, ' ').trim().slice(0, 80);
+                  const visit = (root) => {
+                    if (!root || seen.has(root)) { return; }
+                    seen.add(root);
+                    const collect = (scope) => {
+                      for (const el of scope.querySelectorAll('button, [role="button"], a')) {
+                        if (isVisible(el)) { out.buttons.push(el.tagName.toLowerCase() + ': ' + label(el)); }
+                      }
+                      for (const el of scope.querySelectorAll('input, textarea')) {
+                        if (isVisible(el)) { out.inputs.push(el.tagName.toLowerCase() + ' type=' + (el.getAttribute('type') || 'text') + ' name=' + (el.getAttribute('name') || '') + ' placeholder=' + (el.getAttribute('placeholder') || '') + ' aria=' + (el.getAttribute('aria-label') || '') + ' id=' + (el.id || '')); }
+                      }
+                      for (const el of scope.querySelectorAll('[contenteditable="true"], [role="textbox"]')) {
+                        if (isVisible(el)) { out.editables.push(el.tagName.toLowerCase() + ' role=' + (el.getAttribute('role') || '') + ' aria=' + (el.getAttribute('aria-label') || '') + ' placeholder=' + (el.getAttribute('data-placeholder') || el.getAttribute('aria-placeholder') || '') + ' id=' + (el.id || '')); }
+                      }
+                      for (const el of scope.querySelectorAll('*')) {
+                        if (el.shadowRoot) { visit(el.shadowRoot); }
+                      }
+                      for (const frame of scope.querySelectorAll('iframe')) {
+                        out.frames++;
+                      }
+                    };
+                    collect(root);
+                  };
+                  visit(document);
+                  out.buttons = out.buttons.slice(0, 40);
+                  out.inputs = out.inputs.slice(0, 40);
+                  out.editables = out.editables.slice(0, 20);
+                  return JSON.stringify(out);
+                }
+                """;
+            int frameIndex = 0;
+            foreach (IFrame frame in page.Frames)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (page.MainFrame is not null && ReferenceEquals(frame, page.MainFrame))
+                {
+                    continue;
+                }
+
+                frameIndex++;
+                try
+                {
+                    string frameJson = await frame.EvaluateAsync<string>(script).ConfigureAwait(false);
+                    summary.Append("frame").Append(frameIndex).Append('[').Append(frame.Url).Append("]=").Append(frameJson).Append("; ");
+                }
+                catch (PlaywrightException ex)
+                {
+                    summary.Append("frame").Append(frameIndex).Append("=unavailable(").Append(ex.Message).Append("); ");
+                }
+                catch (TimeoutException)
+                {
+                    summary.Append("frame").Append(frameIndex).Append("=timeout; ");
+                }
+            }
+        }
+        catch (PlaywrightException ex)
+        {
+            summary.Append("diagnostics failed: ").Append(ex.Message);
+        }
+        catch (TimeoutException)
+        {
+            summary.Append("diagnostics timed out");
+        }
+
+        return summary.ToString();
     }
 
     private static async Task<ILocator?> FindFieldAsync(IPage page, string[] selectors, CancellationToken cancellationToken)

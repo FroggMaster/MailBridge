@@ -106,6 +106,9 @@ public sealed class BrowserSession : IAsyncDisposable
     /// <summary>Gets the user agent the browser reported once the session started, when known.</summary>
     public string? UserAgent => _userAgent;
 
+    /// <summary>Gets the top level page of the open browser session, or null before it has started. Intended for diagnostics and tests.</summary>
+    public IPage? Page => _page;
+
     /// <summary>Gets the login page the session opens.</summary>
     public string LoginUrl => _loginUrl;
 
