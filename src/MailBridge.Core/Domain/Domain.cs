@@ -70,6 +70,8 @@ public sealed record Account(
 /// <param name="ParentId">The parent folder, if any.</param>
 /// <param name="UidValidity">The IMAP UID validity of the folder.</param>
 /// <param name="UidNext">The next IMAP UID the folder will allocate.</param>
+/// <param name="TotalMessages">The number of messages the provider reports in the folder, when it reports one.</param>
+/// <param name="UnreadMessages">The number of unread messages the provider reports in the folder, when it reports one.</param>
 public sealed record Folder(
     Guid Id,
     Guid AccountId,
@@ -83,7 +85,9 @@ public sealed record Folder(
     bool Virtual,
     Guid? ParentId,
     uint UidValidity,
-    uint UidNext);
+    uint UidNext,
+    int? TotalMessages = null,
+    int? UnreadMessages = null);
 
 /// <summary>A message in a folder.</summary>
 /// <param name="Id">The internal, permanent identifier.</param>

@@ -2,7 +2,11 @@
     'use strict';
 
     const STATUS_URL = '/api/v1/status';
+    const LOGS_URL = '/api/v1/logs?lines=200';
     const POLL_INTERVAL_MS = 3000;
+    const LOG_POLL_INTERVAL_MS = 2000;
+    const LOG_LINE_LIMIT = 200;
+    const LOG_FOLLOW_THRESHOLD_PX = 30;
 
     const state = {
         status: null,
@@ -14,7 +18,14 @@
         removeAccount: null,
         folderBrowser: null,
         folderRequest: 0,
-        folderMessageRequest: 0
+        folderMessageRequest: 0,
+        logs: {
+            data: null,
+            error: null,
+            loading: false,
+            paused: false,
+            follow: true
+        }
     };
 
     const refs = {};
@@ -135,6 +146,10 @@
     function formatCount(value) {
         const number = Number(value);
         return Number.isFinite(number) ? numberFormatter.format(number) : 'N/A';
+    }
+
+    function isKnownNumber(value) {
+        return typeof value === 'number' && Number.isFinite(value);
     }
 
     function formatBytes(value) {
@@ -453,6 +468,20 @@
         refs.totalQueued.textContent = status ? formatCount(totals.queuedMessages) : 'N/A';
         refs.totalAccounts.textContent = status ? formatCount(totals.accounts) : 'N/A';
 
+        let storedMessagesNote = 'Waiting for status';
+        if (status && isKnownNumber(totals.providerTotal)) {
+            storedMessagesNote = `of ${formatCount(totals.providerTotal)}`;
+            if (isKnownNumber(totals.remainingToSync)) {
+                storedMessagesNote += ` · ${formatCount(totals.remainingToSync)} left`;
+            }
+        } else if (status && isKnownNumber(totals.storedMessages) && totals.storedMessages === 0) {
+            storedMessagesNote = 'Nothing stored yet';
+        } else if (status) {
+            storedMessagesNote = 'Across local folders';
+        }
+        refs.storedMessagesNote.textContent = storedMessagesNote;
+        refs.storedMessagesNote.title = storedMessagesNote;
+
         refs.queuedSummaryCard.classList.toggle('has-queue', Number.isFinite(queued) && queued > 0);
         refs.queueSummaryNote.textContent = !status
             ? 'Waiting for status'
@@ -509,7 +538,7 @@
         return providerId === 'mailcom' ? 'mail.com' : String(providerId || 'Mail provider');
     }
 
-    function createAccountStat(label, value, title) {
+    function createAccountStat(label, value, title, details = []) {
         const stat = element('div', 'account-stat');
         stat.append(element('span', 'account-stat-label', label));
         const valueNode = element('strong', 'account-stat-value', value);
@@ -517,7 +546,35 @@
             valueNode.title = title;
         }
         stat.append(valueNode);
+        details.filter(Boolean).forEach((detail) => {
+            stat.append(element('span', 'account-stat-detail', detail));
+        });
         return stat;
+    }
+
+    function accountMessageStats(account) {
+        const details = [];
+        const hasInboxTotal = isKnownNumber(account.inboxTotal);
+        const hasProviderTotal = isKnownNumber(account.providerTotal);
+
+        if (hasInboxTotal) {
+            details.push(`of ${formatCount(account.inboxTotal)} in INBOX`);
+        }
+        if (hasProviderTotal && (!hasInboxTotal || account.providerTotal !== account.inboxTotal)) {
+            details.push(hasInboxTotal
+                ? `Provider total: ${formatCount(account.providerTotal)} across folders`
+                : `of ${formatCount(account.providerTotal)} across folders`);
+        }
+        if (isKnownNumber(account.remainingToSync)) {
+            details.push(`${formatCount(account.remainingToSync)} left to sync`);
+        }
+
+        return {
+            details,
+            title: details.length > 0
+                ? details.join('. ')
+                : 'Provider message counts have not been reported yet'
+        };
     }
 
     function createAccountCard(account) {
@@ -555,9 +612,15 @@
         const body = element('div', 'account-body');
         const stats = element('div', 'account-stats');
         const lastSync = toDate(account.lastSyncUtc);
-        const lastHumanLogin = toDate(account.lastHumanLoginUtc);
+        const lastManualLogin = toDate(account.lastHumanLoginUtc);
+        const messageStats = accountMessageStats(account);
         stats.append(
-            createAccountStat('Messages', formatCount(account.messagesStored)),
+            createAccountStat(
+                'Messages',
+                formatCount(account.messagesStored),
+                messageStats.title,
+                messageStats.details
+            ),
             createAccountStat('Folders', formatCount(account.folders)),
             createAccountStat(
                 'Last sync',
@@ -565,9 +628,9 @@
                 lastSync ? formatDate(lastSync) : 'No sync recorded'
             ),
             createAccountStat(
-                'Last human login',
-                lastHumanLogin ? formatRelativeTime(lastHumanLogin) : 'Never',
-                lastHumanLogin ? formatDate(lastHumanLogin) : 'No human login recorded'
+                'Last Manual Login',
+                lastManualLogin ? formatRelativeTime(lastManualLogin) : 'Never',
+                lastManualLogin ? formatDate(lastManualLogin) : 'No manual login recorded'
             )
         );
         body.append(stats);
@@ -840,6 +903,7 @@
             button.disabled = removeBusy;
         });
         setBusy(refs.removeConfirm, removeBusy);
+        syncLogControls();
     }
 
     async function loadStatus() {
@@ -1192,9 +1256,17 @@
             if (folder.pop3Include === true) {
                 details.push('POP3 included');
             }
+            if (isKnownNumber(folder.totalMessages)) {
+                const unread = isKnownNumber(folder.unreadMessages)
+                    ? ` (${formatCount(folder.unreadMessages)} unread)`
+                    : '';
+                details.push(`${formatCount(folder.totalMessages)} ${plural(folder.totalMessages, 'message')}${unread}`);
+            } else if (isKnownNumber(folder.unreadMessages)) {
+                details.push(`${formatCount(folder.unreadMessages)} unread`);
+            }
             const button = element('button', 'folder-button');
             button.type = 'button';
-            button.title = fullName;
+            button.title = `${fullName}\n${details.join(' · ')}`;
             button.setAttribute('aria-pressed', String(String(folder.id) === String(browser.selectedFolderId)));
             const copy = element('span', 'folder-button-copy');
             copy.append(element('span', 'folder-name', name), element('span', 'folder-detail', details.join(' · ')));
@@ -1259,6 +1331,151 @@
         }
     }
 
+    function isLogNearBottom() {
+        const output = refs.logOutput;
+        return output.scrollHeight - output.clientHeight - output.scrollTop <= LOG_FOLLOW_THRESHOLD_PX;
+    }
+
+    function limitLogLines(value) {
+        const text = typeof value === 'string' ? value : '';
+        const hasTrailingNewline = /\r?\n$/.test(text);
+        const lines = text.split(/\r?\n/);
+        if (hasTrailingNewline) {
+            lines.pop();
+        }
+        return lines.length > LOG_LINE_LIMIT
+            ? `${lines.slice(-LOG_LINE_LIMIT).join('\n')}${hasTrailingNewline ? '\n' : ''}`
+            : text;
+    }
+
+    function updateLogFollowIndicator() {
+        const paused = state.logs.paused;
+        const missing = state.logs.data && state.logs.data.missing === true;
+        const following = !paused && !missing && (state.logs.follow || isLogNearBottom());
+
+        refs.logFollowStatus.classList.toggle('is-paused', paused);
+        refs.logFollowStatus.classList.toggle('is-following', following);
+        if (paused) {
+            refs.logFollowStatus.textContent = 'Paused';
+            refs.logFollowStatus.title = 'Automatic log updates are paused';
+        } else if (missing) {
+            refs.logFollowStatus.textContent = 'No log file';
+            refs.logFollowStatus.title = 'Waiting for MailBridge to create the log file';
+        } else if (following) {
+            refs.logFollowStatus.textContent = 'Following';
+            refs.logFollowStatus.title = 'New log entries will scroll into view';
+        } else {
+            refs.logFollowStatus.textContent = 'Scroll to bottom to follow';
+            refs.logFollowStatus.title = 'Your reading position is preserved while viewing older log entries';
+        }
+    }
+
+    function syncLogControls() {
+        const openBusy = state.pending.has('logs:open');
+        refs.logRefresh.disabled = state.logs.loading;
+        refs.logOpen.disabled = openBusy;
+        refs.logPause.setAttribute('aria-pressed', String(state.logs.paused));
+        refs.logPause.title = state.logs.paused
+            ? 'Resume automatic log updates'
+            : 'Pause automatic log updates';
+        refs.logPauseLabel.textContent = state.logs.paused ? 'Resume' : 'Pause';
+        refs.logPause.querySelector('use').setAttribute('href', state.logs.paused ? '#icon-play' : '#icon-pause');
+        refs.logOutput.setAttribute('aria-busy', String(state.logs.loading && !state.logs.data));
+        setBusy(refs.logRefresh, state.logs.loading);
+        setBusy(refs.logOpen, openBusy);
+        updateLogFollowIndicator();
+    }
+
+    function renderLogs() {
+        const data = state.logs.data;
+        const shouldFollow = state.logs.follow || isLogNearBottom();
+        const missing = data !== null && data.missing === true;
+        let nextText = state.logs.error ? 'Logs unavailable.' : 'Loading logs...';
+        let placeholder = true;
+
+        if (state.logs.error) {
+            const guidance = state.logs.paused
+                ? 'Use Refresh to try again.'
+                : 'Retrying every 2 seconds.';
+            refs.logError.textContent = `Could not load logs: ${state.logs.error} ${guidance}`;
+            refs.logError.title = state.logs.error;
+            refs.logError.hidden = false;
+        } else {
+            refs.logError.textContent = '';
+            refs.logError.title = '';
+            refs.logError.hidden = true;
+        }
+
+        const path = data && data.path ? data.path : 'Log path unavailable';
+        refs.logFilePath.textContent = path;
+        refs.logFilePath.title = path;
+        refs.logFileSize.textContent = !data
+            ? ''
+            : missing
+                ? 'Not created yet'
+                : isKnownNumber(data.sizeBytes)
+                    ? formatBytes(data.sizeBytes)
+                    : '';
+
+        if (data && !missing) {
+            const tail = limitLogLines(data.lines);
+            nextText = tail || 'Log file is empty.';
+            placeholder = !tail;
+        } else if (missing) {
+            nextText = '';
+        }
+
+        refs.logMissing.hidden = !missing;
+        refs.logOutput.hidden = missing;
+        refs.logOutput.classList.toggle('is-empty', placeholder);
+        const contentChanged = refs.logOutput.textContent !== nextText;
+        if (contentChanged) {
+            refs.logOutput.textContent = nextText;
+        }
+
+        if (missing) {
+            state.logs.follow = true;
+        } else if (contentChanged && shouldFollow) {
+            refs.logOutput.scrollTop = refs.logOutput.scrollHeight;
+            state.logs.follow = true;
+        } else if (!shouldFollow) {
+            state.logs.follow = false;
+        }
+        updateLogFollowIndicator();
+    }
+
+    async function loadLogs({ manual = false } = {}) {
+        if (state.logs.loading || document.hidden || (state.logs.paused && !manual)) {
+            return;
+        }
+
+        state.logs.loading = true;
+        syncLogControls();
+        try {
+            const { response, data } = await fetchJson(LOGS_URL);
+            if (!response.ok) {
+                throw new Error(responseMessage(data) || `Log request failed with HTTP ${response.status}.`);
+            }
+            if (!data || typeof data !== 'object' || Array.isArray(data)) {
+                throw new Error('Log request returned an invalid response.');
+            }
+
+            state.logs.data = {
+                path: typeof data.path === 'string' ? data.path : '',
+                sizeBytes: data.sizeBytes,
+                missing: data.missing === true,
+                lines: typeof data.lines === 'string' ? data.lines : ''
+            };
+            state.logs.error = null;
+        } catch (error) {
+            state.logs.error = errorMessage(error);
+        } finally {
+            state.logs.loading = false;
+            renderLogs();
+            syncLogControls();
+        }
+    }
+
     function bindEvents() {
         refs.serviceStart.addEventListener('click', () => void performAction({
             key: 'service:start',
@@ -1273,6 +1490,29 @@
             path: '/api/service/restart'
         }));
         refs.retryStatus.addEventListener('click', () => void loadStatus());
+
+        refs.logPause.addEventListener('click', () => {
+            state.logs.paused = !state.logs.paused;
+            renderLogs();
+            syncLogControls();
+            if (!state.logs.paused) {
+                void loadLogs({ manual: true });
+            }
+        });
+        refs.logRefresh.addEventListener('click', () => void loadLogs({ manual: true }));
+        refs.logOpen.addEventListener('click', () => void performAction({
+            key: 'logs:open',
+            path: '/api/v1/logs/open'
+        }));
+        refs.logOutput.addEventListener('scroll', () => {
+            state.logs.follow = isLogNearBottom();
+            updateLogFollowIndicator();
+        });
+        document.addEventListener('visibilitychange', () => {
+            if (!document.hidden && !state.logs.paused) {
+                void loadLogs();
+            }
+        });
 
         refs.addAccountToggle.addEventListener('click', () => {
             setAddAccountOpen(refs.addAccountPanel.hidden);
@@ -1337,13 +1577,15 @@
             'version-label', 'dashboard-uptime', 'service-pill', 'service-status-text',
             'service-detail', 'service-start', 'service-stop', 'service-restart',
             'connection-banner', 'connection-message', 'retry-status', 'last-updated',
-            'total-messages', 'total-attachments', 'total-folders', 'total-queued',
+            'total-messages', 'stored-messages-note', 'total-attachments', 'total-folders', 'total-queued',
             'total-accounts', 'queued-summary-card', 'queue-summary-note',
             'account-summary-note', 'listeners-list', 'account-count', 'accounts-list',
             'add-account-toggle', 'add-account-panel', 'add-account-form',
             'account-address', 'account-display-name', 'add-account-error',
             'add-account-submit', 'add-account-cancel', 'recent-count', 'recent-messages',
-            'queue-count', 'outgoing-queue', 'toast-region', 'credential-dialog',
+            'queue-count', 'outgoing-queue', 'log-follow-status', 'log-pause',
+            'log-pause-label', 'log-refresh', 'log-open', 'log-file-path', 'log-file-size',
+            'log-error', 'log-missing', 'log-output', 'toast-region', 'credential-dialog',
             'credential-form', 'credential-title', 'credential-description',
             'credential-account', 'credential-label', 'credential-input', 'credential-hint',
             'credential-error', 'credential-submit', 'credential-submit-label',
@@ -1366,6 +1608,7 @@
             retryStatus: 'retry-status',
             lastUpdated: 'last-updated',
             totalMessages: 'total-messages',
+            storedMessagesNote: 'stored-messages-note',
             totalAttachments: 'total-attachments',
             totalFolders: 'total-folders',
             totalQueued: 'total-queued',
@@ -1388,6 +1631,16 @@
             recentMessages: 'recent-messages',
             queueCount: 'queue-count',
             outgoingQueue: 'outgoing-queue',
+            logFollowStatus: 'log-follow-status',
+            logPause: 'log-pause',
+            logPauseLabel: 'log-pause-label',
+            logRefresh: 'log-refresh',
+            logOpen: 'log-open',
+            logFilePath: 'log-file-path',
+            logFileSize: 'log-file-size',
+            logError: 'log-error',
+            logMissing: 'log-missing',
+            logOutput: 'log-output',
             toastRegion: 'toast-region',
             credentialDialog: 'credential-dialog',
             credentialForm: 'credential-form',
@@ -1430,8 +1683,11 @@
         cacheRefs();
         bindEvents();
         render();
+        renderLogs();
         void loadStatus();
+        void loadLogs({ manual: true });
         window.setInterval(() => void loadStatus(), POLL_INTERVAL_MS);
+        window.setInterval(() => void loadLogs(), LOG_POLL_INTERVAL_MS);
     }
 
     init();

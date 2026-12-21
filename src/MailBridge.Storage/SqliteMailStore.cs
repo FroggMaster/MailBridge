@@ -24,7 +24,7 @@ public sealed class SqliteMailStore : IMailStore
 
     private const string FolderColumns =
         "id, account_id, provider_folder_id, name, full_name, type, flags_json, is_system_folder, "
-        + "pop3_include, is_virtual, parent_id, uid_validity, uid_next";
+        + "pop3_include, is_virtual, parent_id, uid_validity, uid_next, total_messages, unread_messages";
 
     private const string MessageColumns =
         "id, account_id, folder_id, provider_message_id, local_uid, subject, from_address, "
@@ -83,10 +83,12 @@ public sealed class SqliteMailStore : IMailStore
     private const string UpsertFolderSql = """
         INSERT INTO folders (
             id, account_id, provider_folder_id, name, full_name, type, flags_json,
-            is_system_folder, pop3_include, is_virtual, parent_id, uid_validity, uid_next)
+            is_system_folder, pop3_include, is_virtual, parent_id, uid_validity, uid_next,
+            total_messages, unread_messages)
         VALUES (
             @id, @account_id, @provider_folder_id, @name, @full_name, @type, @flags_json,
-            @is_system_folder, @pop3_include, @is_virtual, @parent_id, @uid_validity, @uid_next)
+            @is_system_folder, @pop3_include, @is_virtual, @parent_id, @uid_validity, @uid_next,
+            @total_messages, @unread_messages)
         ON CONFLICT (id) DO UPDATE SET
             account_id = excluded.account_id,
             provider_folder_id = excluded.provider_folder_id,
@@ -99,7 +101,9 @@ public sealed class SqliteMailStore : IMailStore
             is_virtual = excluded.is_virtual,
             parent_id = excluded.parent_id,
             uid_validity = excluded.uid_validity,
-            uid_next = MAX(uid_next, excluded.uid_next);
+            uid_next = MAX(uid_next, excluded.uid_next),
+            total_messages = excluded.total_messages,
+            unread_messages = excluded.unread_messages;
         """;
 
     private const string UpsertMessageSql = """
@@ -1190,6 +1194,12 @@ public sealed class SqliteMailStore : IMailStore
         return text is null ? null : ParseTimestamp(text);
     }
 
+    private static int? GetNullableInt(SqliteDataReader reader, string column)
+    {
+        int ordinal = reader.GetOrdinal(column);
+        return reader.IsDBNull(ordinal) ? null : checked((int)reader.GetInt64(ordinal));
+    }
+
     private static Guid? GetNullableGuid(SqliteDataReader reader, string column)
     {
         string? text = GetNullableString(reader, column);
@@ -1242,7 +1252,9 @@ public sealed class SqliteMailStore : IMailStore
             GetBool(reader, "is_virtual"),
             GetNullableGuid(reader, "parent_id"),
             GetUInt32(reader, "uid_validity"),
-            GetUInt32(reader, "uid_next"));
+            GetUInt32(reader, "uid_next"),
+            GetNullableInt(reader, "total_messages"),
+            GetNullableInt(reader, "unread_messages"));
     }
 
     private static void BindFolder(SqliteCommand command, Guid id, Folder folder)
@@ -1260,6 +1272,8 @@ public sealed class SqliteMailStore : IMailStore
         Bind(command, "@parent_id", folder.ParentId.HasValue ? FormatId(folder.ParentId.Value) : null);
         Bind(command, "@uid_validity", (long)folder.UidValidity);
         Bind(command, "@uid_next", (long)folder.UidNext);
+        Bind(command, "@total_messages", folder.TotalMessages.HasValue ? (long)folder.TotalMessages.Value : null);
+        Bind(command, "@unread_messages", folder.UnreadMessages.HasValue ? (long)folder.UnreadMessages.Value : null);
     }
 
     private static Message ReadMessage(SqliteDataReader reader)

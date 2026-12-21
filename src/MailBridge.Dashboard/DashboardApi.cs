@@ -23,12 +23,14 @@ public static class DashboardApi
     /// <param name="store">The concrete store, for the summary queries.</param>
     /// <param name="supervisor">The sync service supervisor.</param>
     /// <param name="startedUtc">When the dashboard started.</param>
+    /// <param name="logDirectory">The directory the shared log file lives in.</param>
     public static void Map(
         WebApplication app,
         ApplicationServices services,
         SqliteMailStore store,
         SyncServiceSupervisor supervisor,
-        DateTimeOffset startedUtc)
+        DateTimeOffset startedUtc,
+        string logDirectory)
     {
         app.MapGet("/api/v1/status", async (CancellationToken ct) =>
         {
@@ -41,20 +43,38 @@ public static class DashboardApi
             long storedMessages = 0;
             int folderCount = 0;
             long attachments = 0;
+            long providerTotal = 0;
+            bool anyProviderTotal = false;
             foreach (Account account in accounts)
             {
                 IReadOnlyList<Folder> folders = await services.Store.ListFoldersAsync(account.Id, ct).ConfigureAwait(false);
                 int messages = 0;
+                int? inboxTotal = null;
+                int? accountProviderTotal = null;
                 foreach (Folder folder in folders)
                 {
                     folderNames[folder.Id] = folder.Name;
                     messages += await services.Store.CountMessagesAsync(folder.Id, ct).ConfigureAwait(false);
+                    if (folder.Type.Equals("INBOX", StringComparison.OrdinalIgnoreCase))
+                    {
+                        inboxTotal = folder.TotalMessages;
+                    }
+
+                    if (!folder.Virtual && folder.TotalMessages is { } total)
+                    {
+                        accountProviderTotal = (accountProviderTotal ?? 0) + total;
+                    }
                 }
 
                 int accountAttachments = await store.CountAttachmentsAsync(account.Id, ct).ConfigureAwait(false);
                 storedMessages += messages;
                 folderCount += folders.Count;
                 attachments += accountAttachments;
+                if (accountProviderTotal is { } providerCount)
+                {
+                    providerTotal += providerCount;
+                    anyProviderTotal = true;
+                }
 
                 states.TryGetValue(account.Id, out SyncAccountState? state);
                 string authState = service is null ? "service stopped" : state?.AuthenticationState ?? "unknown";
@@ -73,6 +93,9 @@ public static class DashboardApi
                     lastSyncUtc = state?.LastSyncUtc,
                     lastHumanLoginUtc = account.LastHumanLoginUtc,
                     lastError = state?.LastError,
+                    inboxTotal,
+                    providerTotal = accountProviderTotal,
+                    remainingToSync = accountProviderTotal is { } accountTotal ? Math.Max(0, accountTotal - messages) : (int?)null,
                 });
             }
 
@@ -126,6 +149,8 @@ public static class DashboardApi
                     queuedMessages,
                     accounts = accounts.Count,
                     folders = folderCount,
+                    providerTotal = anyProviderTotal ? providerTotal : (long?)null,
+                    remainingToSync = anyProviderTotal ? Math.Max(0, providerTotal - storedMessages) : (long?)null,
                 },
                 listeners = service?.Listeners ?? [],
                 accounts = accountItems,
@@ -221,6 +246,8 @@ public static class DashboardApi
                 uidValidity = f.UidValidity,
                 uidNext = f.UidNext,
                 pop3Include = f.Pop3Include,
+                totalMessages = f.TotalMessages,
+                unreadMessages = f.UnreadMessages,
             }));
         });
 
@@ -239,11 +266,74 @@ public static class DashboardApi
                 m.LocalUid)));
         });
 
+        app.MapGet("/api/v1/logs", (int? lines, CancellationToken ct) =>
+        {
+            string logPath = Path.Combine(logDirectory, "mailbridge.log");
+            (string text, long sizeBytes, bool missing) = ReadLogTail(logPath, Math.Clamp(lines ?? 200, 1, 2000));
+            return Results.Json(new { path = logPath, sizeBytes, missing, lines = text });
+        });
+
+        app.MapPost("/api/v1/logs/open", () =>
+        {
+            try
+            {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(logDirectory) { UseShellExecute = true });
+                return Results.Json(new OperationResult(true, "Opened " + logDirectory + " in the file manager."));
+            }
+            catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
+            {
+                return Results.Json(new OperationResult(false, "The log directory could not be opened: " + ex.Message), statusCode: 500);
+            }
+        });
+
         app.MapGet("/api/v1/queue", async (int? limit, CancellationToken ct) =>
         {
             IReadOnlyList<OutgoingMessage> queued = await services.Store.ListOutgoingAsync(null, Math.Clamp(limit ?? 100, 1, 1000), ct).ConfigureAwait(false);
             return Results.Json(queued.Select(static m => new QueuedMessage(m.Id, m.AccountId, m.Subject, m.To, m.State.ToString(), m.Attempts, m.CreatedUtc, m.LastError)));
         });
+    }
+
+    private static (string Text, long SizeBytes, bool Missing) ReadLogTail(string path, int maxLines)
+    {
+        if (!File.Exists(path))
+        {
+            return (string.Empty, 0, true);
+        }
+
+        try
+        {
+            using FileStream stream = new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            long length = stream.Length;
+            const int MaxBytes = 512 * 1024;
+            long start = Math.Max(0, length - MaxBytes);
+            stream.Seek(start, SeekOrigin.Begin);
+            byte[] buffer = new byte[length - start];
+            int read = 0;
+            while (read < buffer.Length)
+            {
+                int count = stream.Read(buffer, read, buffer.Length - read);
+                if (count <= 0)
+                {
+                    break;
+                }
+
+                read += count;
+            }
+
+            string text = System.Text.Encoding.UTF8.GetString(buffer, 0, read);
+            string[] all = text.Split('\n');
+            int skip = start > 0 && all.Length > 1 ? 1 : 0;
+            string[] selected = all.Skip(skip).Select(static line => line.TrimEnd('\r')).Where(static line => line.Length > 0).TakeLast(maxLines).ToArray();
+            return (string.Join("\n", selected), length, false);
+        }
+        catch (IOException)
+        {
+            return (string.Empty, 0, true);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return (string.Empty, 0, true);
+        }
     }
 
     private static bool IsActive(OutgoingState state)

@@ -79,7 +79,8 @@ summary {
 button:focus-visible,
 a:focus-visible,
 input:focus-visible,
-dialog:focus-visible {
+dialog:focus-visible,
+.log-output:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 3px;
 }
@@ -1040,6 +1041,16 @@ h3 {
     white-space: nowrap;
 }
 
+.account-stat-detail {
+    display: block;
+    margin-top: 3px;
+    color: var(--muted);
+    font-size: 0.68rem;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+}
+
 .account-error {
     display: flex;
     align-items: flex-start;
@@ -1544,11 +1555,10 @@ h3 {
 
 .folder-detail {
     margin-top: 2px;
-    overflow: hidden;
     color: var(--subtle);
     font-size: 0.62rem;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
 }
 
 .folder-message-panel {
@@ -1584,6 +1594,130 @@ h3 {
 
 .folder-messages-list .message-item {
     padding-inline: 16px;
+}
+
+.logs-section {
+    margin-top: 14px;
+}
+
+.logs-title-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 9px;
+}
+
+.log-follow-status {
+    display: inline-flex;
+    align-items: center;
+    min-height: 21px;
+    padding: 2px 7px;
+    border: 1px solid var(--unknown-border);
+    border-radius: 999px;
+    background: var(--unknown-surface);
+    color: var(--unknown);
+    font-size: 0.62rem;
+    font-weight: 650;
+    line-height: 1.2;
+}
+
+.log-follow-status.is-following {
+    border-color: var(--accent-border);
+    background: var(--accent-surface);
+    color: var(--accent-strong);
+}
+
+.log-follow-status.is-paused {
+    border-color: var(--warning-border);
+    background: var(--warning-surface);
+    color: var(--warning);
+}
+
+.log-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: 7px;
+}
+
+.log-file-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 42px;
+    padding: 8px 17px;
+    border-bottom: 1px solid var(--border-soft);
+    background: var(--surface-soft);
+}
+
+.log-file-label {
+    flex: 0 0 auto;
+    color: var(--subtle);
+    font-size: 0.63rem;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+}
+
+.log-file-path {
+    min-width: 0;
+    flex: 1;
+    overflow: hidden;
+    color: var(--muted);
+    font-family: var(--font-mono);
+    font-size: 0.68rem;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.log-file-size {
+    flex: 0 0 auto;
+    color: var(--subtle);
+    font-size: 0.66rem;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.log-error {
+    margin: 0;
+    padding: 9px 17px;
+    border-bottom: 1px solid var(--danger-border);
+    background: var(--danger-surface);
+    color: var(--danger);
+    font-size: 0.74rem;
+    overflow-wrap: anywhere;
+}
+
+.log-output {
+    min-height: 280px;
+    max-height: 440px;
+    margin: 0;
+    padding: 15px 17px;
+    overflow: auto;
+    border: 0;
+    background: #0b1117;
+    color: #bdccd9;
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    line-height: 1.6;
+    overflow-anchor: none;
+    tab-size: 4;
+    white-space: pre;
+    scrollbar-color: var(--border) transparent;
+    scrollbar-width: thin;
+}
+
+.log-output.is-empty {
+    color: var(--muted);
+    font-family: var(--font-sans);
+    font-style: italic;
+    white-space: pre-wrap;
+}
+
+.logs-empty {
+    min-height: 280px;
+    background: var(--surface-soft);
 }
 
 .toast-region {
@@ -1950,6 +2084,38 @@ h3 {
         right: 14px;
         bottom: 14px;
         width: calc(100vw - 28px);
+    }
+}
+
+@media (max-width: 700px) {
+    .logs-heading {
+        align-items: flex-start;
+        flex-direction: column;
+    }
+
+    .log-actions {
+        width: 100%;
+        justify-content: flex-start;
+    }
+
+    .log-file-row {
+        align-items: flex-start;
+        flex-wrap: wrap;
+        gap: 5px 10px;
+    }
+
+    .log-file-path {
+        flex-basis: calc(100% - 80px);
+    }
+
+    .log-file-size {
+        margin-left: 80px;
+    }
+
+    .log-output {
+        min-height: 240px;
+        max-height: 380px;
+        padding: 13px 14px;
     }
 }
 

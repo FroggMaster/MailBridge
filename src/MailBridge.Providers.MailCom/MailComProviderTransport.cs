@@ -1004,6 +1004,35 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
         return token.Token;
     }
 
+    /// <summary>Builds an identical copy of a request so it can be sent a second time.</summary>
+    private static async Task<HttpRequestMessage?> CloneRequestAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        HttpRequestMessage clone = new(request.Method, request.RequestUri);
+        foreach (KeyValuePair<string, IEnumerable<string>> header in request.Headers)
+        {
+            clone.Headers.TryAddWithoutValidation(header.Key, header.Value);
+        }
+
+        if (request.Content is not null)
+        {
+            byte[] bytes = request.Content is ByteArrayContent buffered
+                ? await buffered.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false)
+                : [];
+            ByteArrayContent body = new(bytes);
+            foreach (KeyValuePair<string, IEnumerable<string>> header in request.Content.Headers)
+            {
+                if (!string.Equals(header.Key, "Content-Length", StringComparison.OrdinalIgnoreCase))
+                {
+                    body.Headers.TryAddWithoutValidation(header.Key, header.Value);
+                }
+            }
+
+            clone.Content = body;
+        }
+
+        return clone;
+    }
+
     /// <summary>
     /// Builds a copy of a request that came back with <c>401 invalid_token</c> using the newest token the
     /// application has obtained for the same scope. The webmail rotates its tokens while it runs, so a
@@ -1180,6 +1209,24 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
                     using (refreshed)
                     {
                         response = await _http.SendAsync(refreshed, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+                        status = (int)response.StatusCode;
+                    }
+                }
+            }
+
+            if (status >= 500 && status != 503)
+            {
+                // A server-side error on one call is often transient; retry the same request once after a
+                // short pause before failing the pass. A 503 from the body service is retried by the sync
+                // engine on the next pass instead, because it usually lasts a little longer.
+                HttpRequestMessage? retry = await CloneRequestAsync(request, cancellationToken).ConfigureAwait(false);
+                if (retry is not null)
+                {
+                    response.Dispose();
+                    await Task.Delay(TimeSpan.FromMilliseconds(1500), cancellationToken).ConfigureAwait(false);
+                    using (retry)
+                    {
+                        response = await _http.SendAsync(retry, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
                         status = (int)response.StatusCode;
                     }
                 }

@@ -47,10 +47,10 @@ internal static class SelfCheck
 
             await store.InitializeAsync(cancellationToken).ConfigureAwait(false);
             Check(
-                "second initialize is a no-op that records one migration",
+                "second initialize is a no-op that records two migrations",
                 Convert.ToInt64(
                     await QueryScalarAsync(databasePath, "SELECT COUNT(*) FROM schema_version;", cancellationToken).ConfigureAwait(false),
-                    CultureInfo.InvariantCulture) == 1);
+                    CultureInfo.InvariantCulture) == 2);
             Check(
                 "fresh store has no accounts",
                 (await store.ListAccountsAsync(cancellationToken).ConfigureAwait(false)).Count == 0);

@@ -109,7 +109,7 @@ public static class Program
 
         app.UseDefaultFiles();
         app.UseStaticFiles();
-        DashboardApi.Map(app, services, store, supervisor, startedUtc);
+        DashboardApi.Map(app, services, store, supervisor, startedUtc, paths.LogsDirectory);
 
         app.Lifetime.ApplicationStopping.Register(() =>
         {

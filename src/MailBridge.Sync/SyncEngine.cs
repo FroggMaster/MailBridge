@@ -132,6 +132,8 @@ public sealed class SyncEngine
                 SystemFolder = providerFolder.SystemFolder,
                 Pop3Include = providerFolder.Pop3Include,
                 Virtual = providerFolder.Virtual,
+                TotalMessages = providerFolder.TotalMessages ?? folder.TotalMessages,
+                UnreadMessages = providerFolder.UnreadMessages ?? folder.UnreadMessages,
             };
             folders.Add(await _store.UpsertFolderAsync(folder, cancellationToken).ConfigureAwait(false));
         }

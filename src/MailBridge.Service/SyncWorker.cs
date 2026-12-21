@@ -136,10 +136,14 @@ public sealed class SyncWorker : BackgroundService
             {
                 _tracker.SetAuthentication(account.Id, "connected");
                 _tracker.SetError(account.Id, null);
+
+                // The last sync time is when the account last ran a pass to its end without an error, whether
+                // the pass finished the folder scan or paused at its message allowance; a pass cut short by a
+                // failure leaves it alone.
+                _tracker.SetLastSync(account.Id, DateTimeOffset.UtcNow);
                 if (!result.Paused)
                 {
                     _windows.Advance(account.Id, passStartedUtc);
-                    _tracker.SetLastSync(account.Id, passStartedUtc);
                 }
             }
             else

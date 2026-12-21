@@ -19,6 +19,9 @@
             <symbol id="icon-play" viewBox="0 0 24 24">
                 <path d="m8 5 11 7-11 7Z" fill="currentColor" stroke="none"></path>
             </symbol>
+            <symbol id="icon-pause" viewBox="0 0 24 24">
+                <path d="M8 5v14M16 5v14" stroke-width="3"></path>
+            </symbol>
             <symbol id="icon-stop" viewBox="0 0 24 24">
                 <rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none"></rect>
             </symbol>
@@ -178,7 +181,7 @@
                     <div>
                         <p class="summary-label">Stored messages</p>
                         <strong id="total-messages" class="summary-value">N/A</strong>
-                        <p class="summary-note">Across local folders</p>
+                        <p id="stored-messages-note" class="summary-note">Across local folders</p>
                     </div>
                 </article>
                 <article class="summary-card">
@@ -312,6 +315,44 @@
                 </div>
             </section>
         </div>
+
+        <section id="logs-section" class="panel logs-section" aria-labelledby="logs-title">
+            <div class="panel-heading logs-heading">
+                <div>
+                    <div class="logs-title-row">
+                        <h2 id="logs-title">Logs</h2>
+                        <span id="log-follow-status" class="log-follow-status is-following">Following</span>
+                    </div>
+                    <p>Latest activity from the shared local log</p>
+                </div>
+                <div class="log-actions">
+                    <button id="log-pause" class="button button-compact" type="button" aria-pressed="false">
+                        <svg class="icon" aria-hidden="true"><use href="#icon-pause"></use></svg>
+                        <span id="log-pause-label">Pause</span>
+                    </button>
+                    <button id="log-refresh" class="button button-compact" type="button">
+                        <svg class="icon" aria-hidden="true"><use href="#icon-restart"></use></svg>
+                        <span>Refresh</span>
+                    </button>
+                    <button id="log-open" class="button button-compact" type="button">
+                        <svg class="icon" aria-hidden="true"><use href="#icon-folder"></use></svg>
+                        <span>Open log folder</span>
+                    </button>
+                </div>
+            </div>
+            <div class="log-file-row">
+                <span class="log-file-label">Log file</span>
+                <code id="log-file-path" class="log-file-path">Waiting for log status</code>
+                <span id="log-file-size" class="log-file-size"></span>
+            </div>
+            <p id="log-error" class="log-error" role="alert" hidden></p>
+            <div id="log-missing" class="empty-state logs-empty" hidden>
+                <svg class="icon empty-icon" aria-hidden="true"><use href="#icon-folder"></use></svg>
+                <h3>No log file yet</h3>
+                <p>Log entries will appear here after MailBridge creates the shared log file.</p>
+            </div>
+            <pre id="log-output" class="log-output" tabindex="0" aria-label="Latest MailBridge log lines" aria-live="off" aria-busy="true">Loading logs...</pre>
+        </section>
     </main>
 
     <dialog id="credential-dialog" class="modal" aria-labelledby="credential-title">
