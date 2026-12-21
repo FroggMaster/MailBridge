@@ -581,10 +581,11 @@
 
         let storedMessagesNote = 'Waiting for status';
         if (status && isKnownNumber(totals.providerTotal)) {
-            storedMessagesNote = `of ${formatCount(totals.providerTotal)} on the provider`;
-            if (isKnownNumber(totals.remainingToSync) && totals.remainingToSync > 0) {
-                storedMessagesNote += ` · ${formatCount(totals.remainingToSync)} left`;
-            }
+            // The stored count also holds sent, draft and deleted mail, so it can be larger than the
+            // provider's count. A fraction is only shown while mail is still missing.
+            storedMessagesNote = isKnownNumber(totals.remainingToSync) && totals.remainingToSync > 0
+                ? `of ${formatCount(totals.providerTotal)} on the provider · ${formatCount(totals.remainingToSync)} left`
+                : 'all provider mail stored';
         } else if (status && isKnownNumber(totals.storedMessages) && totals.storedMessages === 0) {
             storedMessagesNote = 'Nothing stored yet';
         } else if (status) {
@@ -682,6 +683,12 @@
             details.push(account.remainingToSync > 0
                 ? `${formatCount(account.remainingToSync)} left to sync`
                 : 'Nothing left to sync');
+        }
+
+        if (hasProviderTotal && isKnownNumber(account.messagesStored) && account.messagesStored > account.providerTotal) {
+            // The provider counts the mail in its own folders, while the local archive also holds
+            // sent, draft and deleted mail.
+            details.push('The local archive also keeps sent, draft and deleted mail');
         }
 
         return {
