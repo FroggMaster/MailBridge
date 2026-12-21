@@ -22,6 +22,7 @@ public sealed class SyncWorker : BackgroundService
     private readonly AccountStateTracker _tracker;
     private readonly SynchronizationOptions _options;
     private readonly SyncWindows _windows;
+    private readonly RepeatedFailureReporter _failures = new();
 
     /// <summary>Creates the worker.</summary>
     public SyncWorker(RuntimeState runtime, AccountStateTracker tracker, SynchronizationOptions options, SyncWindows windows)
@@ -85,6 +86,8 @@ public sealed class SyncWorker : BackgroundService
         bool paused = false;
         TimeSpan? retryAfter = null;
 
+        _failures.ForgetMissing(accounts.Select(static account => account.Id).ToList());
+
         foreach (Account account in accounts)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -145,10 +148,14 @@ public sealed class SyncWorker : BackgroundService
                 {
                     _windows.Advance(account.Id, passStartedUtc);
                 }
+
+                ReportRecovery(account);
             }
             else
             {
-                if (result.StopReason is not null && result.StopReason.Contains("operator", StringComparison.OrdinalIgnoreCase))
+                bool needsOperator = result.StopReason is not null
+                    && result.StopReason.Contains("operator", StringComparison.OrdinalIgnoreCase);
+                if (needsOperator)
                 {
                     // The provider or the browser asked for a person; the account waits for an operator
                     // initiated sign-in (mailbridge-cli login) and no automatic re-login is attempted.
@@ -156,6 +163,7 @@ public sealed class SyncWorker : BackgroundService
                 }
 
                 _tracker.SetError(account.Id, result.StopReason);
+                ReportFailure(account, result.StopReason);
             }
 
             return result;
@@ -169,6 +177,38 @@ public sealed class SyncWorker : BackgroundService
             _tracker.SetError(account.Id, ex.Message);
             MailBridgeLog.Error("Sync", "The synchronisation of " + account.Address + " failed: " + ex.Message);
             return new SyncResult(0, 0, 0, 0, false, ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// Reports a failed pass. The first failure is logged as an error and a failure that repeats
+    /// unchanged is only mentioned again after a pause, so a condition that waits for the operator
+    /// does not fill the log with the same line every pass.
+    /// </summary>
+    /// <param name="account">The account whose pass failed.</param>
+    /// <param name="reason">Why the pass failed.</param>
+    private void ReportFailure(Account account, string? reason)
+    {
+        string message = string.IsNullOrWhiteSpace(reason) ? "the pass did not complete" : reason;
+        FailureReportKind kind = _failures.Report(account.Id, message, DateTimeOffset.UtcNow);
+
+        if (kind == FailureReportKind.First)
+        {
+            MailBridgeLog.Error("Sync", "The synchronisation of " + account.Address + " stopped: " + message);
+        }
+        else if (kind == FailureReportKind.Repeat)
+        {
+            MailBridgeLog.Warn("Sync", "The synchronisation of " + account.Address + " is still stopped: " + message);
+        }
+    }
+
+    /// <summary>Reports that a failing account works again.</summary>
+    /// <param name="account">The account whose pass worked.</param>
+    private void ReportRecovery(Account account)
+    {
+        if (_failures.Clear(account.Id))
+        {
+            MailBridgeLog.Info("Sync", "The synchronisation of " + account.Address + " is running again.");
         }
     }
 }

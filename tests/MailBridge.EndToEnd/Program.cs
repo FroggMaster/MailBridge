@@ -109,6 +109,29 @@ internal static class Program
                 .ConfigureAwait(false);
             Check("storage.password.set", passwordResult.Succeeded, passwordResult.Message);
 
+            RepeatedFailureReporter failures = new(TimeSpan.FromMinutes(15));
+            DateTimeOffset failureStart = DateTimeOffset.UtcNow;
+            FailureReportKind firstFailure = failures.Report(account.Id, "the folder list could not be read", failureStart);
+            FailureReportKind sameFailure = failures.Report(account.Id, "the folder list could not be read", failureStart.AddMinutes(1));
+            FailureReportKind laterFailure = failures.Report(account.Id, "the folder list could not be read", failureStart.AddMinutes(16));
+            FailureReportKind changedFailure = failures.Report(account.Id, "a different failure", failureStart.AddMinutes(17));
+            bool recovered = failures.Clear(account.Id);
+            bool emptyAfterRecovery = failures.TrackedCount == 0;
+            Check(
+                "application.failure.repeat-quiet",
+                firstFailure == FailureReportKind.First
+                && sameFailure == FailureReportKind.Silent
+                && laterFailure == FailureReportKind.Repeat
+                && changedFailure == FailureReportKind.First
+                && recovered
+                && emptyAfterRecovery,
+                "first=" + firstFailure.ToString()
+                    + " same=" + sameFailure.ToString()
+                    + " later=" + laterFailure.ToString()
+                    + " changed=" + changedFailure.ToString()
+                    + " recovered=" + recovered.ToString(CultureInfo.InvariantCulture)
+                    + " tracked=" + failures.TrackedCount.ToString(CultureInfo.InvariantCulture));
+
             Account? withPassword = await store.FindAccountByAddressAsync(AccountAddress, cancellationToken).ConfigureAwait(false);
             bool passwordHashed = withPassword is not null
                 && !string.IsNullOrEmpty(withPassword.LocalPasswordHash)

@@ -101,7 +101,8 @@ public sealed class SyncEngine
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            MailBridgeLog.Error("Sync", "The folder list could not be read from the provider: " + ex.Message);
+            // The caller logs the failure and keeps it quiet while it repeats, so the engine
+            // only reports it through the result.
             return new SyncResult(0, 0, 0, 0, false, "the folder list could not be read: " + ex.Message);
         }
 
@@ -283,7 +284,8 @@ public sealed class SyncEngine
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                MailBridgeLog.Error("Sync", "The message list of folder " + folder.FullName + " could not be read: " + ex.Message);
+                // The caller logs the failure and keeps it quiet while it repeats, so the engine
+                // only reports it through the result.
                 return new FolderOutcome(stored, updated, attachments, false, "the message list of " + folder.FullName + " could not be read: " + ex.Message);
             }
 
