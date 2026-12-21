@@ -213,10 +213,13 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
         }
 
         byte[] body = await ReadBodyBytesAsync(response, "get message", cancellationToken).ConfigureAwait(false);
-        return ParseModel<MailComMailData, ProviderMessage>(
-            body,
-            "get message",
-            model => ProviderModelMapper.ToMessage(model, providerFolderId));
+        MailComMailData data = ParseModel<MailComMailData, MailComMailData>(body, "get message", static model => model);
+        if (data.Attachments is not null)
+        {
+            GetAccountState(accountId).AttachmentCatalog[providerMessageId] = new CachedAttachments(data.Attachments, _timeProvider.GetUtcNow());
+        }
+
+        return ProviderModelMapper.ToMessage(data, providerFolderId);
     }
 
     /// <inheritdoc />
@@ -276,33 +279,47 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(providerMessageId);
         ArgumentException.ThrowIfNullOrWhiteSpace(providerAttachmentId);
 
-        string messageToken = await GetTokenAsync(accountId, ScopeMailboxRead, cancellationToken).ConfigureAwait(false);
-        string headerUrl = MailHeaderBaseUrl + Uri.EscapeDataString(providerMessageId) + "?absoluteURI=false&no_cache=" + NoCacheToken();
-        using HttpRequestMessage headerRequest = CreateApiRequest(HttpMethod.Get, headerUrl, messageToken, MessageAccept, MailDetailUiApp);
-        using HttpResponseMessage headerResponse = await SendWithBudgetAsync(
-            accountId,
-            headerRequest,
-            RequestKind.Backfill,
-            "get message attachments",
-            cancellationToken).ConfigureAwait(false);
-        if (headerResponse.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone)
+        AccountState state = GetAccountState(accountId);
+        MailComAttachments? attachments = null;
+        if (state.AttachmentCatalog.TryGetValue(providerMessageId, out CachedAttachments? cachedAttachments)
+            && _timeProvider.GetUtcNow() - cachedAttachments.ObservedAtUtc < TimeSpan.FromMinutes(15))
         {
-            return null;
+            attachments = cachedAttachments.Attachments;
         }
 
-        if (!headerResponse.IsSuccessStatusCode)
+        if (attachments is null)
         {
-            ThrowForUnexpectedStatus(headerResponse, "get message attachments");
+            string messageToken = await GetTokenAsync(accountId, ScopeMailboxRead, cancellationToken).ConfigureAwait(false);
+            string headerUrl = MailHeaderBaseUrl + Uri.EscapeDataString(providerMessageId) + "?absoluteURI=false&no_cache=" + NoCacheToken();
+            using HttpRequestMessage headerRequest = CreateApiRequest(HttpMethod.Get, headerUrl, messageToken, MessageAccept, MailDetailUiApp);
+            using HttpResponseMessage headerResponse = await SendWithBudgetAsync(
+                accountId,
+                headerRequest,
+                RequestKind.Backfill,
+                "get message attachments",
+                cancellationToken).ConfigureAwait(false);
+            if (headerResponse.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone)
+            {
+                return null;
+            }
+
+            if (!headerResponse.IsSuccessStatusCode)
+            {
+                ThrowForUnexpectedStatus(headerResponse, "get message attachments");
+            }
+
+            byte[] headerBody = await ReadBodyBytesAsync(headerResponse, "get message attachments", cancellationToken).ConfigureAwait(false);
+            MailComMailData data = ParseModel<MailComMailData, MailComMailData>(headerBody, "get message attachments", static model => model);
+            if (data.Attachments is null)
+            {
+                return null;
+            }
+
+            attachments = data.Attachments;
+            state.AttachmentCatalog[providerMessageId] = new CachedAttachments(attachments, _timeProvider.GetUtcNow());
         }
 
-        byte[] headerBody = await ReadBodyBytesAsync(headerResponse, "get message attachments", cancellationToken).ConfigureAwait(false);
-        MailComMailData data = ParseModel<MailComMailData, MailComMailData>(headerBody, "get message attachments", static model => model);
-        if (data.Attachments is null)
-        {
-            return null;
-        }
-
-        MailComAttachment? attachment = FindAttachment(data.Attachments, providerAttachmentId);
+        MailComAttachment? attachment = FindAttachment(attachments, providerAttachmentId);
         if (attachment is null)
         {
             MailBridgeLog.Warn(
@@ -336,38 +353,23 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
         if (bytes is null)
         {
             // The webmail authorises the download first (PUT .../Mail/{mailId}/Attachments), which answers
-            // with the path under which the attachment is served, and then fetches the file from the
-            // download host as {path}/{attachmentURI}.
+            // with the path under which the attachments are served, and then fetches the file from the
+            // download host as {path}/{attachmentURI}. The path is reused for every attachment of the same
+            // message while it is fresh.
             string? downloadPath = null;
-            try
+            if (state.AuthorizationCatalog.TryGetValue(providerMessageId, out CachedAuthorization? cachedAuthorization)
+                && _timeProvider.GetUtcNow() - cachedAuthorization.ObservedAtUtc < TimeSpan.FromMinutes(10))
             {
-                string authorizeUrl = AttachmentDownloadBase + "/mailbox/primary/Mail/" + Uri.EscapeDataString(providerMessageId) + "/Attachments?absoluteURI=false";
-                using HttpRequestMessage authorize = new(HttpMethod.Put, authorizeUrl);
-
-                // The webmail sends this endpoint the raw access token without the "Bearer " prefix, unlike
-                // every other API call.
-                authorize.Headers.TryAddWithoutValidation("Authorization", attachmentToken);
-                authorize.Headers.TryAddWithoutValidation("Accept", "*/*");
-                authorize.Headers.TryAddWithoutValidation("X-UI-App", AttachmentUiApp);
-                authorize.Headers.TryAddWithoutValidation("Origin", WebmailerOrigin);
-                authorize.Headers.TryAddWithoutValidation("Referer", WebmailerReferer);
-                authorize.Headers.TryAddWithoutValidation("Cache-Control", "no-cache");
-                authorize.Headers.TryAddWithoutValidation("X-Request-Id", Guid.NewGuid().ToString());
-                using HttpResponseMessage authorizeResponse = await SendWithBudgetAsync(
-                    accountId,
-                    authorize,
-                    RequestKind.Backfill,
-                    "authorize attachment download",
-                    cancellationToken).ConfigureAwait(false);
-                if (authorizeResponse.IsSuccessStatusCode)
-                {
-                    byte[] authorizeBody = await ReadBodyBytesAsync(authorizeResponse, "authorize attachment download", cancellationToken).ConfigureAwait(false);
-                    downloadPath = ReadDownloadPath(authorizeBody);
-                }
+                downloadPath = cachedAuthorization.Path;
             }
-            catch (MailComTemporaryException ex)
+
+            if (string.IsNullOrWhiteSpace(downloadPath))
             {
-                MailBridgeLog.Info("MailCom", "The attachment download authorisation was refused; trying the direct attachment endpoints.", new Dictionary<string, object?> { ["reason"] = ex.Message });
+                downloadPath = await AuthorizeAttachmentDownloadAsync(accountId, providerMessageId, attachmentToken, cancellationToken).ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(downloadPath))
+                {
+                    state.AuthorizationCatalog[providerMessageId] = new CachedAuthorization(downloadPath, _timeProvider.GetUtcNow());
+                }
             }
 
             if (!string.IsNullOrWhiteSpace(downloadPath))
@@ -375,6 +377,19 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
                 string downloadUrl = AttachmentDownloadBase.TrimEnd('/') + "/" + downloadPath.Trim('/') + "/" + attachmentUri.Trim('/');
                 (bytes, contentTypeFromResponse, fileNameFromResponse) = await TryDownloadAttachmentAsync(
                     accountId, downloadUrl, attachmentToken, AttachmentUiApp, "*/*", "get attachment", cancellationToken).ConfigureAwait(false);
+
+                if (bytes is null)
+                {
+                    // The cached authorisation may have expired; authorise once more and retry the download.
+                    downloadPath = await AuthorizeAttachmentDownloadAsync(accountId, providerMessageId, attachmentToken, cancellationToken).ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(downloadPath))
+                    {
+                        state.AuthorizationCatalog[providerMessageId] = new CachedAuthorization(downloadPath, _timeProvider.GetUtcNow());
+                        string retryUrl = AttachmentDownloadBase.TrimEnd('/') + "/" + downloadPath.Trim('/') + "/" + attachmentUri.Trim('/');
+                        (bytes, contentTypeFromResponse, fileNameFromResponse) = await TryDownloadAttachmentAsync(
+                            accountId, retryUrl, attachmentToken, AttachmentUiApp, "*/*", "get attachment", cancellationToken).ConfigureAwait(false);
+                    }
+                }
             }
         }
 
@@ -429,6 +444,47 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
             : (contentTypeFromResponse ?? "application/octet-stream");
 
         return new ProviderAttachmentData(fileName, contentType, bytes);
+    }
+
+    private async Task<string?> AuthorizeAttachmentDownloadAsync(
+        Guid accountId,
+        string providerMessageId,
+        string attachmentToken,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            string authorizeUrl = AttachmentDownloadBase + "/mailbox/primary/Mail/" + Uri.EscapeDataString(providerMessageId) + "/Attachments?absoluteURI=false";
+            using HttpRequestMessage authorize = new(HttpMethod.Put, authorizeUrl);
+
+            // The webmail sends this endpoint the raw access token without the "Bearer " prefix, unlike
+            // every other API call.
+            authorize.Headers.TryAddWithoutValidation("Authorization", attachmentToken);
+            authorize.Headers.TryAddWithoutValidation("Accept", "*/*");
+            authorize.Headers.TryAddWithoutValidation("X-UI-App", AttachmentUiApp);
+            authorize.Headers.TryAddWithoutValidation("Origin", WebmailerOrigin);
+            authorize.Headers.TryAddWithoutValidation("Referer", WebmailerReferer);
+            authorize.Headers.TryAddWithoutValidation("Cache-Control", "no-cache");
+            authorize.Headers.TryAddWithoutValidation("X-Request-Id", Guid.NewGuid().ToString());
+            using HttpResponseMessage authorizeResponse = await SendWithBudgetAsync(
+                accountId,
+                authorize,
+                RequestKind.Backfill,
+                "authorize attachment download",
+                cancellationToken).ConfigureAwait(false);
+            if (!authorizeResponse.IsSuccessStatusCode)
+            {
+                return null;
+            }
+
+            byte[] authorizeBody = await ReadBodyBytesAsync(authorizeResponse, "authorize attachment download", cancellationToken).ConfigureAwait(false);
+            return ReadDownloadPath(authorizeBody);
+        }
+        catch (MailComTemporaryException ex)
+        {
+            MailBridgeLog.Info("MailCom", "The attachment download authorisation was refused; trying the direct attachment endpoints.", new Dictionary<string, object?> { ["reason"] = ex.Message });
+            return null;
+        }
     }
 
     private async Task<(byte[]? Bytes, string? ContentType, string? FileName)> TryDownloadAttachmentAsync(
@@ -1583,13 +1639,21 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
 
             if (!string.IsNullOrWhiteSpace(attachment.AttachmentUri)
                 && (string.Equals(attachment.AttachmentUri, attachmentId, StringComparison.Ordinal)
-                    || AttachmentUriMatches(attachment.AttachmentUri, attachmentId)))
+                    || AttachmentUriMatches(attachment.AttachmentUri, attachmentId)
+                    || string.Equals(LastSegment(attachment.AttachmentUri), LastSegment(attachmentId), StringComparison.Ordinal)))
             {
                 return attachment;
             }
         }
 
         return null;
+    }
+
+    private static string LastSegment(string value)
+    {
+        string trimmed = value.Trim().TrimEnd('/');
+        int slash = trimmed.LastIndexOf('/');
+        return slash >= 0 ? trimmed[(slash + 1)..] : trimmed;
     }
 
     private static bool AttachmentUriMatches(string attachmentUri, string attachmentId)
@@ -1677,8 +1741,18 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
 
         public ConcurrentDictionary<string, ListRequestTemplate> TemplatesByKey { get; } = new(StringComparer.Ordinal);
 
+        /// <summary>Attachment metadata per message, learned while fetching message headers, so each attachment does not fetch the header again.</summary>
+        public ConcurrentDictionary<string, CachedAttachments> AttachmentCatalog { get; } = new(StringComparer.Ordinal);
+
+        /// <summary>Download authorisation paths per message, reused for every attachment of the message while fresh.</summary>
+        public ConcurrentDictionary<string, CachedAuthorization> AuthorizationCatalog { get; } = new(StringComparer.Ordinal);
+
         public int CollectorShapeWarningLogged;
     }
+
+    private sealed record CachedAttachments(MailComAttachments Attachments, DateTimeOffset ObservedAtUtc);
+
+    private sealed record CachedAuthorization(string Path, DateTimeOffset ObservedAtUtc);
 
     private sealed class ListRequestTemplate
     {

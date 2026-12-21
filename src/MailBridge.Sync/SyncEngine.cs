@@ -384,8 +384,11 @@ public sealed class SyncEngine
         SyncScope scope,
         CancellationToken cancellationToken)
     {
+        // The message list entry normally carries the headers, the dates, the flags and the attachment
+        // metadata, so the separate header fetch is skipped to halve the requests per message. It is only
+        // made when the list entry came without headers at all.
         ProviderMessage detail = providerMessage;
-        if (scope.FetchBodies)
+        if (scope.FetchBodies && string.IsNullOrWhiteSpace(detail.MessageIdHeader) && string.IsNullOrWhiteSpace(detail.From))
         {
             try
             {
