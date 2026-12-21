@@ -1247,10 +1247,7 @@
         refs.environmentSave.disabled = !state.environment || environmentBusy || environmentLoading;
         refs.environmentName.disabled = !state.environment || environmentBusy;
         refs.environmentValue.disabled = !state.environment || environmentBusy;
-        refs.environmentPassword.disabled = !state.environment || environmentBusy;
-        refs.environmentPasswordSave.disabled = !state.environment || environmentBusy || environmentLoading;
         setBusy(refs.environmentSave, environmentBusy);
-        setBusy(refs.environmentPasswordSave, environmentBusy);
         refs.environmentDialog.querySelectorAll('[data-close-dialog]').forEach((button) => {
             button.disabled = environmentBusy;
         });
@@ -1842,17 +1839,12 @@
             refs.environmentCount.textContent = '0 variables';
             refs.environmentList.replaceChildren();
             refs.environmentAccount.textContent = '';
-            refs.environmentPasswordState.textContent = 'Unknown';
             setInlineError(refs.environmentError, '');
             return;
         }
 
         refs.environmentAccount.textContent = environment.address;
         refs.environmentCount.textContent = `${formatCount(environment.entries.length)} ${plural(environment.entries.length, 'variable')}`;
-        refs.environmentPasswordState.textContent = environment.hasLocalPassword ? 'Set' : 'Not set';
-        refs.environmentPasswordState.title = environment.hasLocalPassword
-            ? 'A local protocol password is set for this account'
-            : 'No local protocol password is set for this account';
         setInlineError(refs.environmentError, environment.error || '');
 
         if (environment.loading && environment.entries.length === 0) {
@@ -1924,13 +1916,11 @@
             entries: [],
             loading: true,
             busy: false,
-            error: null,
-            hasLocalPassword: account.hasLocalPassword === true
+            error: null
         };
         refs.environmentForm.reset();
         refs.environmentName.value = '';
         refs.environmentValue.value = '';
-        refs.environmentPassword.value = '';
         renderEnvironment();
         refs.environmentDialog.showModal();
         syncBusyStates();
@@ -2017,52 +2007,6 @@
             showToast(responseMessage(data) || 'The environment variable was saved.', 'success');
             environment.busy = false;
             await loadEnvironment();
-        } catch (error) {
-            if (state.environment === environment) {
-                environment.error = errorMessage(error);
-            }
-        } finally {
-            if (state.environment === environment) {
-                environment.busy = false;
-                renderEnvironment();
-                syncBusyStates();
-            }
-        }
-    }
-
-    async function handleEnvironmentPasswordSave() {
-        const environment = state.environment;
-        if (!environment || environment.busy || environment.loading) {
-            return;
-        }
-
-        const password = refs.environmentPassword.value;
-        if (!password) {
-            environment.error = 'Enter the new local protocol password.';
-            renderEnvironment();
-            refs.environmentPassword.focus();
-            return;
-        }
-
-        environment.busy = true;
-        environment.error = null;
-        renderEnvironment();
-        syncBusyStates();
-        try {
-            const { response, data } = await fetchJson(
-                `/api/v1/accounts/${encodeURIComponent(environment.accountId)}/password`,
-                {
-                    method: 'POST',
-                    body: JSON.stringify({ password })
-                }
-            );
-            const succeeded = response.ok && data && data.succeeded === true;
-            if (!succeeded) {
-                throw new Error(responseMessage(data) || `The password could not be saved (HTTP ${response.status}).`);
-            }
-            refs.environmentPassword.value = '';
-            environment.hasLocalPassword = true;
-            showToast(responseMessage(data) || 'The local protocol password was saved.', 'success');
         } catch (error) {
             if (state.environment === environment) {
                 environment.error = errorMessage(error);
@@ -2784,7 +2728,6 @@
         refs.restoreForm.addEventListener('submit', (event) => void handleRestoreSubmit(event));
         refs.backupRemoveForm.addEventListener('submit', (event) => void handleRemoveBackupSubmit(event));
         refs.environmentForm.addEventListener('submit', (event) => void handleEnvironmentSubmit(event));
-        refs.environmentPasswordSave.addEventListener('click', () => void handleEnvironmentPasswordSave());
 
         refs.togglePassword.addEventListener('click', () => {
             const showPassword = refs.credentialInput.type === 'password';
@@ -2895,8 +2838,7 @@
             'restore-secrets-note', 'restore-error', 'restore-confirm',
             'environment-dialog', 'environment-account', 'environment-error',
             'environment-count', 'environment-list', 'environment-form', 'environment-name',
-            'environment-value', 'environment-save', 'environment-password',
-            'environment-password-state', 'environment-password-save',,
+            'environment-value', 'environment-save',,
             'dashboard-tablist', 'tab-overview', 'panel-overview', 'tab-accounts',
             'panel-accounts', 'accounts-tab-count', 'tab-mail', 'panel-mail',
             'mail-tab-count', 'tab-backups', 'panel-backups', 'backups-tab-count',
@@ -3020,9 +2962,6 @@
             environmentName: 'environment-name',
             environmentValue: 'environment-value',
             environmentSave: 'environment-save',
-            environmentPassword: 'environment-password',
-            environmentPasswordState: 'environment-password-state',
-            environmentPasswordSave: 'environment-password-save',
             tabBar: 'dashboard-tablist',
             tabOverview: 'tab-overview',
             panelOverview: 'panel-overview',

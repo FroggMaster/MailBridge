@@ -239,15 +239,16 @@ process environment variable of the same name, which remains the fallback.
 ```
 
 The dashboard's **Environment Variables** button on an account card does the same
-over `/api/v1/accounts/{id}/environment`, and the same dialog also sets the
-**local protocol password**, the password a mail client such as Thunderbird uses
-for the local IMAP and SMTP servers (`POST /api/v1/accounts/{id}/password`, the
-same call as `mailbridge-cli password set`). That password is stored as a salted
-hash in the account row, not as an environment value, because the protocol
-servers verify it on every connection and the credential is deliberately not
-recoverable. The account card's **2FA code** button supplies a second factor
-code to a sign-in that is waiting for one (`POST /api/v1/accounts/{id}/code`);
-the code is typed into the provider's page and never stored. Names are normalized to upper case and
+over `/api/v1/accounts/{id}/environment`. The **local protocol password**, the
+password a mail client such as Thunderbird uses for the local IMAP and SMTP
+servers, is separate from these variables and is set with **Set password** on
+the account card (`POST /api/v1/accounts/{id}/password`, the same call as
+`mailbridge-cli password set`). It is stored as a salted hash in the account
+row, not as an environment value, because the protocol servers verify it on
+every connection and the credential is deliberately not recoverable. The
+account card's **2FA code** button supplies a second factor code to a sign-in
+that is waiting for one (`POST /api/v1/accounts/{id}/code`); the code is typed
+into the provider's page and never stored. Names are normalized to upper case and
 may contain letters, digits and underscores, starting with a letter or
 underscore. Values are encrypted at rest with AES-256-GCM using a per-instance
 key stored at `<data-dir>/secrets/account-secrets.key`; the API never returns

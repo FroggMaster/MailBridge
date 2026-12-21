@@ -650,22 +650,6 @@
                 <p id="environment-error" class="inline-error" role="alert" hidden></p>
 
                 <div class="environment-list-heading">
-                    <h3>Local protocol password</h3>
-                    <span id="environment-password-state" class="count-label">Checking</span>
-                </div>
-                <p class="modal-description">The password a mail client such as Thunderbird uses for the local IMAP and SMTP servers. It is stored hashed, never shown again, and changing it does not affect the mail.com password above.</p>
-                <div class="environment-fields environment-password-fields">
-                    <div class="field">
-                        <label for="environment-password">New local protocol password</label>
-                        <input id="environment-password" name="password" type="password" autocomplete="new-password" spellcheck="false">
-                    </div>
-                    <button id="environment-password-save" class="button button-primary" type="button">
-                        <svg class="icon" aria-hidden="true"><use href="#icon-check"></use></svg>
-                        <span>Set password</span>
-                    </button>
-                </div>
-
-                <div class="environment-list-heading">
                     <h3>Saved variables</h3>
                     <span id="environment-count" class="count-label">0 variables</span>
                 </div>
@@ -690,6 +674,7 @@
                             <span>Save</span>
                         </button>
                     </div>
+                    <p class="environment-note">The local protocol password a mail client uses is separate from these variables; set it with <strong>Set password</strong> on the account card.</p>
                 </form>
             </div>
         </div>
