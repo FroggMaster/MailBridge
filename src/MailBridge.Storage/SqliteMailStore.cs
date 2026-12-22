@@ -572,6 +572,13 @@ public sealed class SqliteMailStore : IMailStore
     /// <inheritdoc/>
     public Task<IReadOnlyList<Message>> ListMessagesAsync(Guid folderId, CancellationToken cancellationToken)
     {
+        return ListMessagesAsync(folderId, int.MaxValue, cancellationToken);
+    }
+
+    /// <inheritdoc/>
+    public Task<IReadOnlyList<Message>> ListMessagesAsync(Guid folderId, int limit, CancellationToken cancellationToken)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(limit);
         return RunAsync<IReadOnlyList<Message>>(
             "ListMessagesAsync",
             async (connection, ct) =>
@@ -580,8 +587,9 @@ public sealed class SqliteMailStore : IMailStore
                     connection,
                     null,
                     "SELECT " + MessageColumns + " FROM messages "
-                    + "WHERE folder_id = @folder_id AND is_locally_deleted = 0 ORDER BY local_uid;");
+                    + "WHERE folder_id = @folder_id AND is_locally_deleted = 0 ORDER BY local_uid LIMIT @limit;");
                 Bind(command, "@folder_id", FormatId(folderId));
+                Bind(command, "@limit", limit);
                 await using SqliteDataReader reader = await command.ExecuteReaderAsync(ct).ConfigureAwait(false);
                 List<Message> messages = [];
                 while (await reader.ReadAsync(ct).ConfigureAwait(false))
@@ -894,11 +902,17 @@ public sealed class SqliteMailStore : IMailStore
             async (connection, ct) =>
             {
                 string filter = state.HasValue ? "WHERE state = @state " : string.Empty;
+                // Retries are selected by due time: a missing next attempt is due immediately, and an
+                // earlier due time sorts first so not-yet-due retries cannot fill the page and starve
+                // the ones that are due.
+                string orderBy = state == OutgoingState.RetryScheduled
+                    ? "ORDER BY COALESCE(next_attempt_utc, ''), created_utc, id "
+                    : "ORDER BY created_utc, id ";
                 await using SqliteCommand command = CreateCommand(
                     connection,
                     null,
                     "SELECT " + OutgoingColumns + " FROM outgoing_queue " + filter
-                    + "ORDER BY created_utc, id LIMIT @limit;");
+                    + orderBy + "LIMIT @limit;");
                 if (state.HasValue)
                 {
                     Bind(command, "@state", state.Value.ToString());
@@ -913,6 +927,36 @@ public sealed class SqliteMailStore : IMailStore
                 }
 
                 return messages;
+            },
+            cancellationToken);
+    }
+
+    /// <inheritdoc/>
+    public Task<int> CountOutgoingAsync(IReadOnlyCollection<OutgoingState> states, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(states);
+        if (states.Count == 0)
+        {
+            return Task.FromResult(0);
+        }
+
+        return RunAsync(
+            "CountOutgoingAsync",
+            async (connection, ct) =>
+            {
+                List<OutgoingState> uniqueStates = states.Distinct().ToList();
+                string placeholders = string.Join(", ", uniqueStates.Select((_, index) => "@state" + index.ToString(CultureInfo.InvariantCulture)));
+                await using SqliteCommand command = CreateCommand(
+                    connection,
+                    null,
+                    "SELECT COUNT(*) FROM outgoing_queue WHERE state IN (" + placeholders + ");");
+                for (int index = 0; index < uniqueStates.Count; index++)
+                {
+                    Bind(command, "@state" + index.ToString(CultureInfo.InvariantCulture), uniqueStates[index].ToString());
+                }
+
+                object? value = await command.ExecuteScalarAsync(ct).ConfigureAwait(false);
+                return Convert.ToInt32(value, CultureInfo.InvariantCulture);
             },
             cancellationToken);
     }

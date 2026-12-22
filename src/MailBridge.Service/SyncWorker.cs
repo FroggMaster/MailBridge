@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using MailBridge.Application;
 using MailBridge.Core.Abstractions;
@@ -23,6 +24,7 @@ public sealed class SyncWorker : BackgroundService
     private readonly SynchronizationOptions _options;
     private readonly SyncWindows _windows;
     private readonly RepeatedFailureReporter _failures = new();
+    private readonly ConcurrentDictionary<Guid, SemaphoreSlim> _accountGates = new();
 
     /// <summary>Creates the worker.</summary>
     public SyncWorker(RuntimeState runtime, AccountStateTracker tracker, SynchronizationOptions options, SyncWindows windows)
@@ -89,7 +91,13 @@ public sealed class SyncWorker : BackgroundService
 
                     try
                     {
-                        await RunQuickPollOnceAsync(stoppingToken).ConfigureAwait(false);
+                        (bool quickPaused, TimeSpan? quickRetryAfter) = await RunQuickPollOnceAsync(stoppingToken).ConfigureAwait(false);
+                        if (quickPaused)
+                        {
+                            nextPassUtc = DateTimeOffset.UtcNow.AddSeconds(
+                                Math.Clamp((quickRetryAfter ?? TimeSpan.FromSeconds(PausedRetrySeconds)).TotalSeconds + 1.0, 2.0, 300.0));
+                            pollInterval = TimeSpan.Zero;
+                        }
                     }
                     catch (OperationCanceledException)
                     {
@@ -112,10 +120,12 @@ public sealed class SyncWorker : BackgroundService
 
     /// <summary>Polls the inbox and the Sent folder of every enabled account between full passes.</summary>
     /// <param name="cancellationToken">Cancellation.</param>
-    /// <returns>A task that completes when both folders of every account have been polled.</returns>
-    public async Task RunQuickPollOnceAsync(CancellationToken cancellationToken)
+    /// <returns>Whether an account paused at its request budget, and the longest retry delay.</returns>
+    public async Task<(bool Paused, TimeSpan? RetryAfter)> RunQuickPollOnceAsync(CancellationToken cancellationToken)
     {
         IReadOnlyList<Account> accounts = await _runtime.Store.ListAccountsAsync(cancellationToken).ConfigureAwait(false);
+        bool paused = false;
+        TimeSpan? retryAfter = null;
         foreach (Account account in accounts)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -131,8 +141,16 @@ public sealed class SyncWorker : BackgroundService
                 continue;
             }
 
-            await RunAccountAsync(account, transport, cancellationToken, quickPoll: true).ConfigureAwait(false);
+            SyncResult result = await RunAccountAsync(account, transport, cancellationToken, quickPoll: true).ConfigureAwait(false);
+            bool budgetPaused = result.Paused && result.RetryAfter is not null;
+            paused |= budgetPaused;
+            if (budgetPaused && result.RetryAfter is { } wait && (retryAfter is null || wait > retryAfter.Value))
+            {
+                retryAfter = wait;
+            }
         }
+
+        return (paused, retryAfter);
     }
 
     /// <summary>Runs one pass over every enabled account.</summary>
@@ -163,14 +181,23 @@ public sealed class SyncWorker : BackgroundService
             }
 
             SyncResult result = await RunAccountAsync(account, transport, cancellationToken).ConfigureAwait(false);
-            paused |= result.Paused;
-            if (result.Paused && result.RetryAfter is { } wait && (retryAfter is null || wait > retryAfter.Value))
+            bool budgetPaused = result.Paused && result.RetryAfter is not null;
+            paused |= budgetPaused;
+            if (budgetPaused && result.RetryAfter is { } wait && (retryAfter is null || wait > retryAfter.Value))
             {
                 retryAfter = wait;
             }
         }
 
         return (paused, retryAfter);
+    }
+
+    /// <summary>Reports whether a synchronisation pass is currently running for an account.</summary>
+    /// <param name="accountId">The account.</param>
+    /// <returns>True when a scheduled, quick or manual pass holds the account's gate.</returns>
+    public bool IsAccountPassRunning(Guid accountId)
+    {
+        return _accountGates.TryGetValue(accountId, out SemaphoreSlim? gate) && gate.CurrentCount == 0;
     }
 
     /// <summary>Runs one pass for one account.</summary>
@@ -186,6 +213,24 @@ public sealed class SyncWorker : BackgroundService
         IProviderTransport transport,
         CancellationToken cancellationToken,
         bool quickPoll = false)
+    {
+        SemaphoreSlim gate = _accountGates.GetOrAdd(account.Id, static _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await RunAccountCoreAsync(account, transport, cancellationToken, quickPoll).ConfigureAwait(false);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private async Task<SyncResult> RunAccountCoreAsync(
+        Account account,
+        IProviderTransport transport,
+        CancellationToken cancellationToken,
+        bool quickPoll)
     {
         DateTimeOffset passStartedUtc = DateTimeOffset.UtcNow;
         DateTimeOffset since = _windows.SinceFor(account.Id, _options);
@@ -229,7 +274,8 @@ public sealed class SyncWorker : BackgroundService
                 cancellationToken,
                 folder => _tracker.SetCurrentSyncFolder(account.Id, folder)).ConfigureAwait(false);
 
-            if (result.Completed)
+            bool budgetPaused = result.Paused && result.RetryAfter is not null;
+            if (result.Completed && !budgetPaused)
             {
                 _tracker.SetAuthentication(account.Id, "connected");
                 _tracker.SetError(account.Id, null);
@@ -252,10 +298,21 @@ public sealed class SyncWorker : BackgroundService
 
                 ReportRecovery(account);
             }
+            else if (result.Completed && budgetPaused)
+            {
+                // A budget pause is not a successful pass. Keep the current error/state visible and
+                // let the scheduler honor RetryAfter instead of reporting a false recovery.
+                if (!quickPoll)
+                {
+                    _tracker.SetPendingFolders(account.Id, result.PendingFolders ?? []);
+                }
+            }
             else
             {
-                bool needsOperator = result.StopReason is not null
-                    && result.StopReason.Contains("operator", StringComparison.OrdinalIgnoreCase);
+                bool needsOperator = string.Equals(
+                    result.FailureKey,
+                    SyncFailureKeys.NeedsOperator,
+                    StringComparison.Ordinal);
                 if (needsOperator)
                 {
                     // The provider or the browser asked for a person; the account waits for an operator

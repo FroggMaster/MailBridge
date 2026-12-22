@@ -59,6 +59,8 @@ internal sealed class OutgoingQueueWorker : BackgroundService
 
     private async Task ProcessOnceAsync(CancellationToken cancellationToken)
     {
+        await RecoverStrandedProcessingAsync(cancellationToken).ConfigureAwait(false);
+
         IReadOnlyList<OutgoingMessage> pending = await _store.ListOutgoingAsync(OutgoingState.Pending, 10, cancellationToken).ConfigureAwait(false);
         IReadOnlyList<OutgoingMessage> retrying = await _store.ListOutgoingAsync(OutgoingState.RetryScheduled, 10, cancellationToken).ConfigureAwait(false);
         DateTimeOffset now = DateTimeOffset.UtcNow;
@@ -72,55 +74,150 @@ internal sealed class OutgoingQueueWorker : BackgroundService
                 continue;
             }
 
-            Account? account = await _store.GetAccountAsync(message.AccountId, cancellationToken).ConfigureAwait(false);
-            if (account is null)
+            await ProcessMessageAsync(message, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Marks messages that were left in <see cref="OutgoingState.Processing"/> as uncertain. Only one
+    /// worker runs per store and it processes messages one at a time, so any Processing row at the start
+    /// of a pass belongs to a submission that was interrupted before its outcome was recorded. The
+    /// provider may already have sent it, so it is never retried automatically.
+    /// </summary>
+    /// <param name="cancellationToken">Cancellation.</param>
+    private async Task RecoverStrandedProcessingAsync(CancellationToken cancellationToken)
+    {
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            IReadOnlyList<OutgoingMessage> stranded = await _store
+                .ListOutgoingAsync(OutgoingState.Processing, 100, cancellationToken)
+                .ConfigureAwait(false);
+            if (stranded.Count == 0)
             {
-                await FailAsync(message, OutgoingState.PermanentlyFailed, "the account no longer exists", cancellationToken).ConfigureAwait(false);
-                continue;
+                return;
             }
 
-            IProviderTransport? transport = _runtime.GetTransport(account);
-            if (transport is null)
+            foreach (OutgoingMessage message in stranded)
             {
-                await FailAsync(message, OutgoingState.PermanentlyFailed, "no transport is registered for the account", cancellationToken).ConfigureAwait(false);
-                continue;
+                cancellationToken.ThrowIfCancellationRequested();
+                const string reason = "the service stopped while the message was being submitted; the provider outcome is not known";
+                await FailAsync(message, OutgoingState.Uncertain, reason, cancellationToken).ConfigureAwait(false);
+                MailBridgeLog.Warn(
+                    "Queue",
+                    "Queued message " + message.Id.ToString("N", CultureInfo.InvariantCulture)
+                    + " was left in processing and is now uncertain; it was not retried automatically.");
             }
+        }
+    }
 
-            await _store.UpdateOutgoingAsync(message with { State = OutgoingState.Processing }, cancellationToken).ConfigureAwait(false);
+    private async Task ProcessMessageAsync(OutgoingMessage message, CancellationToken cancellationToken)
+    {
+        Account? account = await _store.GetAccountAsync(message.AccountId, cancellationToken).ConfigureAwait(false);
+        if (account is null)
+        {
+            await FailAsync(message, OutgoingState.PermanentlyFailed, "the account no longer exists", cancellationToken).ConfigureAwait(false);
+            return;
+        }
 
-            try
-            {
-                byte[] content;
-                await using (Stream stream = await _store.OpenOutgoingContentAsync(message, cancellationToken).ConfigureAwait(false))
-                {
-                    using MemoryStream buffer = new();
-                    await stream.CopyToAsync(buffer, cancellationToken).ConfigureAwait(false);
-                    content = buffer.ToArray();
-                }
+        IProviderTransport? transport = _runtime.GetTransport(account);
+        if (transport is null)
+        {
+            await FailAsync(message, OutgoingState.PermanentlyFailed, "no transport is registered for the account", cancellationToken).ConfigureAwait(false);
+            return;
+        }
 
-                ProviderSubmissionResult result = await transport.SubmitAsync(
-                    account.Id,
-                    new ProviderOutgoingMessage(
-                        message.SubmissionId ?? message.Id.ToString("N", CultureInfo.InvariantCulture),
-                        message.From,
-                        message.To,
-                        message.Cc,
-                        message.Bcc,
-                        message.Subject,
-                        content),
-                    cancellationToken).ConfigureAwait(false);
+        OutgoingMessage processing = message with { State = OutgoingState.Processing };
+        await _store.UpdateOutgoingAsync(processing, cancellationToken).ConfigureAwait(false);
 
-                await ApplyResultAsync(message, content, result, cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                await FailAsync(message, OutgoingState.RetryScheduled, ex.Message, cancellationToken).ConfigureAwait(false);
-                MailBridgeLog.Error("Queue", "The submission of queued message " + message.Id.ToString("N", CultureInfo.InvariantCulture) + " failed: " + ex.Message);
-            }
+        byte[] content;
+        try
+        {
+            await using Stream stream = await _store.OpenOutgoingContentAsync(processing, cancellationToken).ConfigureAwait(false);
+            using MemoryStream buffer = new();
+            await stream.CopyToAsync(buffer, cancellationToken).ConfigureAwait(false);
+            content = buffer.ToArray();
+        }
+        catch (OperationCanceledException)
+        {
+            // The provider has not been contacted yet, so restoring the previous state cannot send twice.
+            await TryRestoreBeforeSubmissionAsync(message).ConfigureAwait(false);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            await FailAsync(processing, OutgoingState.RetryScheduled, ex.Message, cancellationToken).ConfigureAwait(false);
+            MailBridgeLog.Error(
+                "Queue",
+                "The submission of queued message " + message.Id.ToString("N", CultureInfo.InvariantCulture) + " failed: " + ex.Message);
+            return;
+        }
+
+        ProviderSubmissionResult result;
+        try
+        {
+            result = await transport.SubmitAsync(
+                account.Id,
+                new ProviderOutgoingMessage(
+                    message.SubmissionId ?? message.Id.ToString("N", CultureInfo.InvariantCulture),
+                    message.From,
+                    message.To,
+                    message.Cc,
+                    message.Bcc,
+                    message.Subject,
+                    content),
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Cancellation can happen after the provider received the message. The outcome is unknown,
+            // so never schedule a retry automatically.
+            await TryMarkUncertainAsync(
+                processing,
+                "the submission was interrupted before the provider outcome was known").ConfigureAwait(false);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            // A transport exception can occur after the provider accepted the message. Retrying would
+            // risk sending it twice, so the message is handed to the operator as uncertain instead.
+            await TryMarkUncertainAsync(processing, ex.Message).ConfigureAwait(false);
+            MailBridgeLog.Warn(
+                "Queue",
+                "The submission of queued message " + message.Id.ToString("N", CultureInfo.InvariantCulture)
+                + " failed without a provider outcome; the message was marked uncertain and was not retried automatically: " + ex.Message);
+            return;
+        }
+
+        await ApplyResultAsync(processing, content, result, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task TryRestoreBeforeSubmissionAsync(OutgoingMessage original)
+    {
+        try
+        {
+            await _store.UpdateOutgoingAsync(original, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            MailBridgeLog.Error(
+                "Queue",
+                "Queued message " + original.Id.ToString("N", CultureInfo.InvariantCulture)
+                + " could not be returned to its previous state after cancellation; it will be recovered on the next pass: " + ex.Message);
+        }
+    }
+
+    private async Task TryMarkUncertainAsync(OutgoingMessage message, string reason)
+    {
+        try
+        {
+            await FailAsync(message, OutgoingState.Uncertain, reason, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            MailBridgeLog.Error(
+                "Queue",
+                "Queued message " + message.Id.ToString("N", CultureInfo.InvariantCulture)
+                + " could not be marked uncertain; it will be recovered on the next pass: " + ex.Message);
         }
     }
 
@@ -132,27 +229,39 @@ internal sealed class OutgoingQueueWorker : BackgroundService
             case ProviderSubmissionOutcome.Accepted:
                 await _store.UpdateOutgoingAsync(
                     message with { State = OutgoingState.Submitted, Attempts = message.Attempts + 1, LastError = null, NextAttemptUtc = null },
-                    cancellationToken).ConfigureAwait(false);
+                    CancellationToken.None).ConfigureAwait(false);
                 MailBridgeLog.Info("Queue", "The provider accepted queued message " + id + ".", new Dictionary<string, object?> { ["providerMessageId"] = result.ProviderMessageId });
-                await AdoptAppendedCopyAsync(message, content, result.ProviderMessageId, cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    await AdoptAppendedCopyAsync(message, content, result.ProviderMessageId, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    // The message is already recorded as accepted, so a late bookkeeping failure must
+                    // never turn it into a retryable failure.
+                    MailBridgeLog.Warn(
+                        "Queue",
+                        "The appended Sent copy of accepted message " + id + " could not be adopted: " + ex.Message);
+                }
+
                 break;
 
             case ProviderSubmissionOutcome.Rejected:
-                await FailAsync(message, OutgoingState.PermanentlyFailed, result.Reason ?? "the provider rejected the message", cancellationToken).ConfigureAwait(false);
+                await FailAsync(message, OutgoingState.PermanentlyFailed, result.Reason ?? "the provider rejected the message", CancellationToken.None).ConfigureAwait(false);
                 break;
 
             case ProviderSubmissionOutcome.AuthenticationRequired:
-                await FailAsync(message, OutgoingState.AuthenticationRequired, result.Reason ?? "the provider needs the operator to authenticate again", cancellationToken).ConfigureAwait(false);
+                await FailAsync(message, OutgoingState.AuthenticationRequired, result.Reason ?? "the provider needs the operator to authenticate again", CancellationToken.None).ConfigureAwait(false);
                 break;
 
             case ProviderSubmissionOutcome.Uncertain:
-                await FailAsync(message, OutgoingState.Uncertain, result.Reason ?? "the provider outcome is not known", cancellationToken).ConfigureAwait(false);
+                await FailAsync(message, OutgoingState.Uncertain, result.Reason ?? "the provider outcome is not known", CancellationToken.None).ConfigureAwait(false);
                 MailBridgeLog.Warn("Queue", "The submission of queued message " + id + " is uncertain and was left for the operator.");
                 break;
 
             case ProviderSubmissionOutcome.TemporarilyFailed:
             default:
-                await FailAsync(message, OutgoingState.RetryScheduled, result.Reason ?? "the provider could not accept the message right now", cancellationToken).ConfigureAwait(false);
+                await FailAsync(message, OutgoingState.RetryScheduled, result.Reason ?? "the provider could not accept the message right now", CancellationToken.None).ConfigureAwait(false);
                 break;
         }
     }

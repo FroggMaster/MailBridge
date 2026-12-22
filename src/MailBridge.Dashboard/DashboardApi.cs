@@ -151,6 +151,17 @@ public static class DashboardApi
                 return;
             }
 
+            if (storage.IsRestartPending
+                && context.Request.Path.StartsWithSegments("/api")
+                && !context.Request.Path.StartsWithSegments("/api/v1/storage")
+                && !context.Request.Path.StartsWithSegments("/api/v1/logs"))
+            {
+                await Results.Json(
+                    new OperationResult(false, "The data directory move completed. Restart the dashboard before using the dashboard again."),
+                    statusCode: StatusCodes.Status503ServiceUnavailable).ExecuteAsync(context).ConfigureAwait(false);
+                return;
+            }
+
             await next(context).ConfigureAwait(false);
         });
 
@@ -242,11 +253,23 @@ public static class DashboardApi
                 });
             }
 
-            IReadOnlyList<OutgoingMessage> allQueued = await services.Store.ListOutgoingAsync(null, 1000, ct).ConfigureAwait(false);
+            OutgoingState[] activeStates =
+            [
+                OutgoingState.Pending,
+                OutgoingState.Processing,
+                OutgoingState.RetryScheduled,
+                OutgoingState.AuthenticationRequired,
+                OutgoingState.Uncertain,
+            ];
+            int queuedMessages = await services.Store.CountOutgoingAsync(activeStates, ct).ConfigureAwait(false);
             // The queue shows only messages that are still waiting for delivery or need operator attention;
             // delivered, cancelled and permanently failed rows are history, not queue.
-            List<OutgoingMessage> active = allQueued.Where(static m => IsActive(m.State)).ToList();
-            int queuedMessages = active.Count;
+            List<OutgoingMessage> active = [];
+            foreach (OutgoingState state in activeStates)
+            {
+                IReadOnlyList<OutgoingMessage> stateMessages = await services.Store.ListOutgoingAsync(state, 1000, ct).ConfigureAwait(false);
+                active.AddRange(stateMessages);
+            }
             List<QueuedMessage> queue = active
                 .OrderByDescending(static m => m.CreatedUtc)
                 .Take(25)
@@ -469,8 +492,11 @@ public static class DashboardApi
 
         app.MapGet("/api/v1/folders/{folderId:guid}/messages", async (Guid folderId, int? limit, CancellationToken ct) =>
         {
-            IReadOnlyList<Message> messages = await services.Store.ListMessagesAsync(folderId, ct).ConfigureAwait(false);
-            return Results.Json(messages.Take(Math.Clamp(limit ?? 50, 1, 500)).Select(static m => new StoredMessage(
+            IReadOnlyList<Message> messages = await services.Store.ListMessagesAsync(
+                folderId,
+                Math.Clamp(limit ?? 50, 1, 500),
+                ct).ConfigureAwait(false);
+            return Results.Json(messages.Select(static m => new StoredMessage(
                 m.Id,
                 m.FolderId.ToString("N", CultureInfo.InvariantCulture),
                 m.Subject,

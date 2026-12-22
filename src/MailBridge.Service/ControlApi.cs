@@ -81,7 +81,7 @@ public static class ControlApi
             return Results.Json(new OperationResult(true, "The sync service is stopping."));
         });
 
-        app.MapPost("/control/sync/{accountId:guid}", async (Guid accountId, CancellationToken ct) =>
+        app.MapPost("/control/sync/{accountId:guid}", async (Guid accountId, IHostApplicationLifetime lifetime, CancellationToken ct) =>
         {
             Account? account = await services.Store.GetAccountAsync(accountId, ct).ConfigureAwait(false);
             if (account is null)
@@ -95,20 +95,25 @@ public static class ControlApi
                 return Results.Json(new OperationResult(false, "no transport is registered for this account."), statusCode: 400);
             }
 
-            if (!runningPasses.TryAdd(accountId, 0))
+            if (syncWorker.IsAccountPassRunning(accountId) || !runningPasses.TryAdd(accountId, 0))
             {
                 return Results.Json(new OperationResult(true, "A synchronisation pass is already running for this account."));
             }
 
+            CancellationToken passCancellation = lifetime.ApplicationStopping;
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    SyncResult result = await syncWorker.RunAccountAsync(account, transport, CancellationToken.None).ConfigureAwait(false);
+                    SyncResult result = await syncWorker.RunAccountAsync(account, transport, passCancellation).ConfigureAwait(false);
                     MailBridgeLog.Info(
                         "Control",
                         "The requested synchronisation pass finished: " + result.MessagesStored.ToString(CultureInfo.InvariantCulture) + " stored"
                         + (result.Paused ? ", paused." : result.Completed ? ", completed." : ", stopped: " + result.StopReason));
+                }
+                catch (OperationCanceledException)
+                {
+                    MailBridgeLog.Info("Control", "The requested synchronisation pass was cancelled because the service is stopping.");
                 }
                 catch (Exception ex)
                 {

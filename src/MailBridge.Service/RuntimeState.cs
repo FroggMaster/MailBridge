@@ -9,6 +9,7 @@ namespace MailBridge.Service;
 /// </summary>
 public sealed class RuntimeState : IAsyncDisposable
 {
+    private readonly object _gate = new();
     private readonly Dictionary<Guid, IProviderTransport> _transports = [];
     private readonly Dictionary<string, Func<Account, IProviderTransport>> _factories = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<Func<ValueTask>> _shutdown = [];
@@ -42,7 +43,10 @@ public sealed class RuntimeState : IAsyncDisposable
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(providerId);
         ArgumentNullException.ThrowIfNull(create);
-        _factories[providerId] = create;
+        lock (_gate)
+        {
+            _factories[providerId] = create;
+        }
     }
 
     /// <summary>Registers an asynchronous cleanup that runs when the service stops.</summary>
@@ -50,7 +54,10 @@ public sealed class RuntimeState : IAsyncDisposable
     public void RegisterShutdown(Func<ValueTask> shutdown)
     {
         ArgumentNullException.ThrowIfNull(shutdown);
-        _shutdown.Add(shutdown);
+        lock (_gate)
+        {
+            _shutdown.Add(shutdown);
+        }
     }
 
     /// <summary>Returns the transport for an account, creating or registering it on first use.</summary>
@@ -60,37 +67,45 @@ public sealed class RuntimeState : IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(account);
 
-        if (_transports.TryGetValue(account.Id, out IProviderTransport? existing))
+        lock (_gate)
         {
-            return existing;
-        }
+            if (_transports.TryGetValue(account.Id, out IProviderTransport? existing))
+            {
+                return existing;
+            }
 
-        if (!_factories.TryGetValue(account.ProviderId, out Func<Account, IProviderTransport>? create))
-        {
-            return null;
-        }
+            if (!_factories.TryGetValue(account.ProviderId, out Func<Account, IProviderTransport>? create))
+            {
+                return null;
+            }
 
-        IProviderTransport transport = create(account);
-        _transports[account.Id] = transport;
-        return transport;
+            IProviderTransport transport = create(account);
+            _transports[account.Id] = transport;
+            return transport;
+        }
     }
 
     /// <summary>Runs the registered cleanups in reverse order. Failures are logged, never thrown.</summary>
     /// <returns>A task that completes when every cleanup has run.</returns>
     public async ValueTask DisposeAsync()
     {
-        for (int i = _shutdown.Count - 1; i >= 0; i--)
+        Func<ValueTask>[] shutdown;
+        lock (_gate)
+        {
+            shutdown = [.. _shutdown];
+            _shutdown.Clear();
+        }
+
+        for (int i = shutdown.Length - 1; i >= 0; i--)
         {
             try
             {
-                await _shutdown[i]().ConfigureAwait(false);
+                await shutdown[i]().ConfigureAwait(false);
             }
             catch (Exception ex)
             {
                 Core.Logging.MailBridgeLog.Warn("Init", "A shutdown cleanup failed: " + ex.Message);
             }
         }
-
-        _shutdown.Clear();
     }
 }

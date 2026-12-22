@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Globalization;
 using MailBridge.Core.Abstractions;
 using MailBridge.Core.Domain;
@@ -169,8 +168,15 @@ public sealed class ApplicationServices
                 _states.LastErrorOf(account.Id)));
         }
 
-        IReadOnlyList<OutgoingMessage> queued = await _store.ListOutgoingAsync(null, 1000, cancellationToken).ConfigureAwait(false);
-        int activeQueued = queued.Count(static m => m.State is OutgoingState.Pending or OutgoingState.Processing or OutgoingState.RetryScheduled or OutgoingState.AuthenticationRequired or OutgoingState.Uncertain);
+        int activeQueued = await _store.CountOutgoingAsync(
+            [
+                OutgoingState.Pending,
+                OutgoingState.Processing,
+                OutgoingState.RetryScheduled,
+                OutgoingState.AuthenticationRequired,
+                OutgoingState.Uncertain,
+            ],
+            cancellationToken).ConfigureAwait(false);
 
         return new ServiceStatus(
             ProductVersion,
@@ -194,52 +200,74 @@ public sealed class ApplicationServices
 /// </summary>
 public sealed class AccountStateTracker
 {
+    private readonly object _gate = new();
     private readonly Dictionary<Guid, string> _authentication = [];
     private readonly Dictionary<Guid, DateTimeOffset?> _lastSync = [];
     private readonly Dictionary<Guid, string?> _lastError = [];
     private readonly Dictionary<Guid, IReadOnlyList<string>> _pendingFolders = [];
-    private readonly ConcurrentDictionary<Guid, string> _currentSyncFolder = [];
+    private readonly Dictionary<Guid, string> _currentSyncFolder = [];
 
     /// <summary>Records the authentication state of an account.</summary>
     public void Register(Guid accountId, string state)
     {
-        _authentication[accountId] = state;
+        lock (_gate)
+        {
+            _authentication[accountId] = state;
+        }
     }
 
     /// <summary>Records the authentication state of an account.</summary>
     public void SetAuthentication(Guid accountId, string state)
     {
-        _authentication[accountId] = state;
+        lock (_gate)
+        {
+            _authentication[accountId] = state;
+        }
     }
 
     /// <summary>The authentication state of an account.</summary>
     public string StateOf(Guid accountId)
     {
-        return _authentication.TryGetValue(accountId, out string? state) ? state : "unknown";
+        lock (_gate)
+        {
+            return _authentication.TryGetValue(accountId, out string? state) ? state : "unknown";
+        }
     }
 
     /// <summary>Records that an account synchronised.</summary>
     public void SetLastSync(Guid accountId, DateTimeOffset when)
     {
-        _lastSync[accountId] = when;
+        lock (_gate)
+        {
+            _lastSync[accountId] = when;
+        }
     }
 
     /// <summary>When the account last synchronised.</summary>
     public DateTimeOffset? LastSyncOf(Guid accountId)
     {
-        return _lastSync.TryGetValue(accountId, out DateTimeOffset? value) ? value : null;
+        lock (_gate)
+        {
+            return _lastSync.TryGetValue(accountId, out DateTimeOffset? value) ? value : null;
+        }
     }
 
     /// <summary>Records the last error of an account.</summary>
     public void SetError(Guid accountId, string? error)
     {
-        _lastError[accountId] = error;
+        lock (_gate)
+        {
+            _lastError[accountId] = error;
+        }
     }
 
     /// <summary>The last error of an account.</summary>
     public string? LastErrorOf(Guid accountId)
     {
-        return _lastError.TryGetValue(accountId, out string? error) ? error : null;
+        lock (_gate)
+        {
+            return _lastError.TryGetValue(accountId, out string? error) ? error : null;
+        }
     }
 
     /// <summary>Records the folders whose mail is still being fetched.</summary>
@@ -248,13 +276,20 @@ public sealed class AccountStateTracker
     public void SetPendingFolders(Guid accountId, IReadOnlyList<string> folders)
     {
         ArgumentNullException.ThrowIfNull(folders);
-        _pendingFolders[accountId] = folders;
+        IReadOnlyList<string> snapshot = [.. folders];
+        lock (_gate)
+        {
+            _pendingFolders[accountId] = snapshot;
+        }
     }
 
     /// <summary>The folders whose mail is still being fetched.</summary>
     public IReadOnlyList<string> PendingFoldersOf(Guid accountId)
     {
-        return _pendingFolders.TryGetValue(accountId, out IReadOnlyList<string>? folders) ? folders : [];
+        lock (_gate)
+        {
+            return _pendingFolders.TryGetValue(accountId, out IReadOnlyList<string>? folders) ? folders : [];
+        }
     }
 
     /// <summary>Records the folder an account's pass is processing, or clears it.</summary>
@@ -262,13 +297,16 @@ public sealed class AccountStateTracker
     /// <param name="folder">The folder name, or null when no folder is being processed.</param>
     public void SetCurrentSyncFolder(Guid accountId, string? folder)
     {
-        if (folder is null)
+        lock (_gate)
         {
-            _currentSyncFolder.TryRemove(accountId, out _);
-            return;
-        }
+            if (folder is null)
+            {
+                _currentSyncFolder.Remove(accountId);
+                return;
+            }
 
-        _currentSyncFolder[accountId] = folder;
+            _currentSyncFolder[accountId] = folder;
+        }
     }
 
     /// <summary>The folder an account's pass is processing, when there is one.</summary>
@@ -276,6 +314,9 @@ public sealed class AccountStateTracker
     /// <returns>The folder name, or null when no folder is being processed.</returns>
     public string? CurrentSyncFolderOf(Guid accountId)
     {
-        return _currentSyncFolder.TryGetValue(accountId, out string? folder) ? folder : null;
+        lock (_gate)
+        {
+            return _currentSyncFolder.TryGetValue(accountId, out string? folder) ? folder : null;
+        }
     }
 }

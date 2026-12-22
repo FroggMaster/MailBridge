@@ -38,6 +38,9 @@ public interface IMailStore
     /// <summary>Lists the messages of a folder that are not locally deleted, oldest first.</summary>
     Task<IReadOnlyList<Message>> ListMessagesAsync(Guid folderId, CancellationToken cancellationToken);
 
+    /// <summary>Lists up to the requested number of messages of a folder that are not locally deleted, oldest first.</summary>
+    Task<IReadOnlyList<Message>> ListMessagesAsync(Guid folderId, int limit, CancellationToken cancellationToken);
+
     /// <summary>Counts the messages of a folder that are not locally deleted.</summary>
     Task<int> CountMessagesAsync(Guid folderId, CancellationToken cancellationToken);
 
@@ -73,6 +76,9 @@ public interface IMailStore
 
     /// <summary>Lists the outgoing messages in a state, oldest first.</summary>
     Task<IReadOnlyList<OutgoingMessage>> ListOutgoingAsync(OutgoingState? state, int limit, CancellationToken cancellationToken);
+
+    /// <summary>Counts outgoing messages in the supplied states.</summary>
+    Task<int> CountOutgoingAsync(IReadOnlyCollection<OutgoingState> states, CancellationToken cancellationToken);
 
     /// <summary>Updates an outgoing message.</summary>
     Task UpdateOutgoingAsync(OutgoingMessage message, CancellationToken cancellationToken);

@@ -229,16 +229,23 @@ internal static class Program
 
     private static string[] WithoutDataDirectoryOption(string[] args)
     {
+        string prefix = MailBridgePaths.DataDirectoryOption + "=";
         List<string> result = [];
         for (int i = 0; i < args.Length; i++)
         {
-            if (string.Equals(args[i], MailBridgePaths.DataDirectoryOption, StringComparison.OrdinalIgnoreCase))
+            string argument = args[i];
+            if (string.Equals(argument, MailBridgePaths.DataDirectoryOption, StringComparison.OrdinalIgnoreCase))
             {
                 i++;
                 continue;
             }
 
-            result.Add(args[i]);
+            if (argument.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            result.Add(argument);
         }
 
         return [.. result];
@@ -274,6 +281,7 @@ internal static class Program
         writer.WriteLine();
         writer.WriteLine("Global option:");
         writer.WriteLine("  --data-dir <dir>   The data directory. Defaults to " + MailBridgePaths.DataDirectoryEnvironmentVariable + " or the platform location.");
+        writer.WriteLine("                     Also accepted as --data-dir=<dir>.");
         writer.WriteLine();
         writer.WriteLine("backup create can run while the service is running. backup restore requires the service and dashboard to be stopped,");
         writer.WriteLine("replaces the database, stored mail and certificates in the data directory, and moves any existing data to a");

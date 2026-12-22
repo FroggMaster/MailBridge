@@ -101,8 +101,7 @@ public static class Program
             paths,
             DescribeSource(resolution.Source),
             serviceExePath,
-            builder.Environment.EnvironmentName,
-            settingsFileWarnings);
+            builder.Environment.EnvironmentName);
         MailBridgeLog.MinimumLevel = settings.LogLevel;
 
         StreamWriter logFile = new(new FileStream(

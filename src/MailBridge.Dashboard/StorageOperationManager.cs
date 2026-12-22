@@ -91,10 +91,10 @@ internal sealed class StorageOperationManager
     private const string StatusSucceeded = "succeeded";
     private const string StatusFailed = "failed";
 
-    private readonly object _gate = new();
+    private readonly object _gate;
+    private readonly OperationCoordinator _operations;
     private readonly MailBridgePaths _paths;
     private readonly SettingsManager _settings;
-    private readonly BackupOperationManager _backups;
     private readonly SyncServiceSupervisor _supervisor;
     private readonly IHostApplicationLifetime _lifetime;
     private readonly CancellationToken _shutdownToken;
@@ -114,9 +114,10 @@ internal sealed class StorageOperationManager
         ArgumentNullException.ThrowIfNull(backups);
         ArgumentNullException.ThrowIfNull(supervisor);
         ArgumentNullException.ThrowIfNull(lifetime);
+        _gate = backups.Operations.Gate;
+        _operations = backups.Operations;
         _paths = paths;
         _settings = settings;
-        _backups = backups;
         _supervisor = supervisor;
         _lifetime = lifetime;
         _shutdownToken = shutdownToken;
@@ -130,6 +131,18 @@ internal sealed class StorageOperationManager
             lock (_gate)
             {
                 return _current is { Status: StatusRunning };
+            }
+        }
+    }
+
+    /// <summary>Whether a completed migration requires a dashboard restart before operations or mutations are allowed.</summary>
+    internal bool IsRestartPending
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _operations.RestartRequired;
             }
         }
     }
@@ -156,67 +169,150 @@ internal sealed class StorageOperationManager
 
     internal async Task<StorageStartResult> StartMigrationAsync(string? targetDirectory, bool includeBackups, CancellationToken cancellationToken = default)
     {
+        object reservation = new();
         lock (_gate)
         {
-            if (_current is { Status: StatusRunning })
+            StorageStartResult? blocked = CreateBlockedStartResult();
+            if (blocked is not null)
             {
-                return new StorageStartResult(StorageStartOutcome.Busy, "Another storage operation is already running.", _current.Snapshot());
+                return blocked;
             }
 
-            if (_backups.IsOperationRunning)
+            if (!_operations.TryReserve(reservation, OperationKind.Migration))
             {
-                return new StorageStartResult(
-                    StorageStartOutcome.BackupBusy,
-                    "A backup or restore operation is running. Wait for it to finish before moving the data directory.",
-                    _current?.Snapshot());
+                return CreateBlockedStartResult()
+                    ?? new StorageStartResult(StorageStartOutcome.Busy, "Another storage operation is already running.", _current?.Snapshot());
             }
         }
 
-        SyncServiceStatus? serviceStatus = await _supervisor.GetStatusAsync(cancellationToken).ConfigureAwait(false);
-        if (serviceStatus is not null && !_supervisor.IsChildRunning)
+        bool handedOff = false;
+        try
+        {
+            SyncServiceStatus? serviceStatus = await _supervisor.GetStatusAsync(cancellationToken).ConfigureAwait(false);
+            if (serviceStatus is not null && !_supervisor.IsChildRunning)
+            {
+                return new StorageStartResult(
+                    StorageStartOutcome.ServiceNotManaged,
+                    "The sync service is running but was not started by this dashboard. Stop it first, then try moving the data directory again.",
+                    GetOperationView());
+            }
+
+            if (string.IsNullOrWhiteSpace(targetDirectory))
+            {
+                return new StorageStartResult(StorageStartOutcome.InvalidTarget, "Enter a destination folder.", GetOperationView());
+            }
+
+            string? pointerError = ValidateExistingPointerForMigration();
+            if (pointerError is not null)
+            {
+                return new StorageStartResult(StorageStartOutcome.Busy, pointerError, GetOperationView());
+            }
+
+            DataDirectoryMigrator migrator = new(_paths, _settings.BackupDirectory);
+            MigrationPlan plan = migrator.CreatePlan(includeBackups);
+            long requiredBytes = migrator.EstimateBytes(plan);
+            MigrationTargetValidation validation = DataDirectoryMigrator.ValidateTarget(_paths.DataDirectory, targetDirectory, requiredBytes);
+            if (!validation.Valid || validation.ResolvedPath is null)
+            {
+                return new StorageStartResult(StorageStartOutcome.InvalidTarget, validation.Message, GetOperationView());
+            }
+
+            MigrationState state;
+            lock (_gate)
+            {
+                if (_operations.RestartRequired)
+                {
+                    return new StorageStartResult(
+                        StorageStartOutcome.Busy,
+                        "The data directory was moved. Restart the dashboard before moving it again.",
+                        _current?.Snapshot());
+                }
+
+                state = new MigrationState(validation.ResolvedPath, _paths.DataDirectory, includeBackups);
+                _operations.Release(reservation);
+                if (!_operations.TryReserve(state, OperationKind.Migration))
+                {
+                    return CreateBlockedStartResult()
+                        ?? new StorageStartResult(StorageStartOutcome.Busy, "Another storage operation is already running.", _current?.Snapshot());
+                }
+
+                _current = state;
+                handedOff = true;
+            }
+
+            StorageMigrationView snapshot = state.Snapshot();
+            _ = Task.Run(() => RunMigrationAsync(state));
+            return new StorageStartResult(StorageStartOutcome.Started, "The data directory move started.", snapshot);
+        }
+        finally
+        {
+            if (!handedOff)
+            {
+                lock (_gate)
+                {
+                    _operations.Release(reservation);
+                }
+            }
+        }
+    }
+
+    private StorageStartResult? CreateBlockedStartResult()
+    {
+        if (_operations.RestartRequired)
         {
             return new StorageStartResult(
-                StorageStartOutcome.ServiceNotManaged,
-                "The sync service is running but was not started by this dashboard. Stop it first, then try moving the data directory again.",
-                GetOperationView());
+                StorageStartOutcome.Busy,
+                "The data directory was moved. Restart the dashboard before moving it again.",
+                _current?.Snapshot());
         }
 
-        if (string.IsNullOrWhiteSpace(targetDirectory))
+        if (_operations.ActiveKind is { } active)
         {
-            return new StorageStartResult(StorageStartOutcome.InvalidTarget, "Enter a destination folder.", GetOperationView());
-        }
-
-        DataDirectoryMigrator migrator = new(_paths, _settings.BackupDirectory);
-        MigrationPlan plan = migrator.CreatePlan(includeBackups);
-        long requiredBytes = migrator.EstimateBytes(plan);
-        MigrationTargetValidation validation = DataDirectoryMigrator.ValidateTarget(_paths.DataDirectory, targetDirectory, requiredBytes);
-        if (!validation.Valid || validation.ResolvedPath is null)
-        {
-            return new StorageStartResult(StorageStartOutcome.InvalidTarget, validation.Message, GetOperationView());
-        }
-
-        MigrationState state;
-        lock (_gate)
-        {
-            if (_current is { Status: StatusRunning })
-            {
-                return new StorageStartResult(StorageStartOutcome.Busy, "Another storage operation is already running.", _current.Snapshot());
-            }
-
-            if (_backups.IsOperationRunning)
-            {
-                return new StorageStartResult(
+            return active is OperationKind.Backup or OperationKind.Restore
+                ? new StorageStartResult(
                     StorageStartOutcome.BackupBusy,
                     "A backup or restore operation is running. Wait for it to finish before moving the data directory.",
+                    _current?.Snapshot())
+                : new StorageStartResult(
+                    StorageStartOutcome.Busy,
+                    "Another storage operation is already running.",
                     _current?.Snapshot());
-            }
-
-            state = new MigrationState(validation.ResolvedPath, _paths.DataDirectory, includeBackups);
-            _current = state;
         }
 
-        _ = Task.Run(() => RunMigrationAsync(state, serviceStatus is not null));
-        return new StorageStartResult(StorageStartOutcome.Started, "The data directory move started.", state.Snapshot());
+        if (_current is { Status: StatusRunning })
+        {
+            return new StorageStartResult(
+                StorageStartOutcome.Busy,
+                "Another storage operation is already running.",
+                _current.Snapshot());
+        }
+
+        return null;
+    }
+
+    private string? ValidateExistingPointerForMigration()
+    {
+        DataDirectoryPointer? pointer = DataDirectoryPointer.Read();
+        if (pointer is null)
+        {
+            return File.Exists(DataDirectoryPointer.DefaultPath())
+                ? "The data directory pointer exists but could not be read. Repair or remove it before moving the data directory."
+                : null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(pointer.DataDirectory) && !PathEquals(pointer.DataDirectory, _paths.DataDirectory))
+        {
+            return "The data directory pointer already records a different data directory (" + pointer.DataDirectory
+                + "). Restart the dashboard before moving the data directory again.";
+        }
+
+        if (!string.IsNullOrWhiteSpace(pointer.PreviousDataDirectory))
+        {
+            return "The previous data directory " + pointer.PreviousDataDirectory
+                + " is still recorded. Delete it before moving the data directory again so its record is not lost.";
+        }
+
+        return null;
     }
 
     internal OperationResult RequestDashboardRestart()
@@ -228,13 +324,41 @@ internal sealed class StorageOperationManager
                 "The dashboard is running as a service. Restart it with your service manager so it starts on the new data directory.");
         }
 
+        lock (_gate)
+        {
+            if (_operations.ActiveKind is { } active)
+            {
+                string blocked = active switch
+                {
+                    OperationKind.Migration => "A data directory move is running. Wait for it to finish before restarting the dashboard.",
+                    OperationKind.CleanupPrevious => "The previous data directory is being deleted. Wait for it to finish before restarting the dashboard.",
+                    _ => "A backup or restore operation is running. Wait for it to finish before restarting the dashboard.",
+                };
+                return new OperationResult(false, blocked);
+            }
+
+            if (!string.IsNullOrWhiteSpace(_pendingRestartDataDirectory))
+            {
+                return new OperationResult(true, "The dashboard is already restarting on " + _pendingRestartDataDirectory + ".");
+            }
+        }
+
         DataDirectoryPointer? pointer = DataDirectoryPointer.Read();
         if (string.IsNullOrWhiteSpace(pointer?.DataDirectory))
         {
             return new OperationResult(false, "No moved data directory is recorded in the data directory pointer.");
         }
 
-        string target = Path.GetFullPath(pointer.DataDirectory);
+        string target;
+        try
+        {
+            target = Path.GetFullPath(pointer.DataDirectory);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return new OperationResult(false, "The recorded data directory is not a valid path.");
+        }
+
         StringComparison comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         if (string.Equals(Path.TrimEndingDirectorySeparator(target), Path.TrimEndingDirectorySeparator(_paths.DataDirectory), comparison))
         {
@@ -243,7 +367,13 @@ internal sealed class StorageOperationManager
 
         lock (_gate)
         {
+            if (_operations.ActiveKind is not null)
+            {
+                return new OperationResult(false, "An operation started before the dashboard could restart. Wait for it to finish and try again.");
+            }
+
             _pendingRestartDataDirectory = target;
+            _operations.RestartRequired = true;
         }
 
         MailBridgeLog.Info("Storage", "The dashboard is restarting on " + target + ".");
@@ -364,56 +494,136 @@ internal sealed class StorageOperationManager
 
     internal OperationResult CleanupPrevious()
     {
+        object reservation = new();
         lock (_gate)
         {
+            if (_operations.RestartRequired)
+            {
+                return new OperationResult(
+                    false,
+                    "The data directory was moved. Restart the dashboard before cleaning up the previous data directory.");
+            }
+
+            if (_operations.ActiveKind is { } active)
+            {
+                string blocked = active switch
+                {
+                    OperationKind.Backup or OperationKind.Restore => "A backup or restore operation is running. Wait for it to finish before cleaning up.",
+                    OperationKind.Migration => "A data directory move is running. Wait for it to finish before cleaning up.",
+                    _ => "Another storage operation is running. Wait for it to finish before cleaning up.",
+                };
+                return new OperationResult(false, blocked);
+            }
+
             if (_current is { Status: StatusRunning })
             {
                 return new OperationResult(false, "A storage operation is running. Wait for it to finish before cleaning up.");
             }
+
+            if (!_operations.TryReserve(reservation, OperationKind.CleanupPrevious))
+            {
+                return new OperationResult(false, "Another operation is running. Wait for it to finish before cleaning up.");
+            }
         }
 
-        if (_backups.IsOperationRunning)
-        {
-            return new OperationResult(false, "A backup or restore operation is running. Wait for it to finish before cleaning up.");
-        }
-
-        DataDirectoryPointer? pointer = DataDirectoryPointer.Read();
-        if (string.IsNullOrWhiteSpace(pointer?.PreviousDataDirectory))
-        {
-            return new OperationResult(false, "No previous data directory is recorded.");
-        }
-
-        string previous;
         try
         {
-            previous = Path.TrimEndingDirectorySeparator(Path.GetFullPath(pointer.PreviousDataDirectory));
-        }
-        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
-        {
-            return new OperationResult(false, "The recorded previous data directory is not a valid path.");
-        }
+            DataDirectoryPointer? pointer = DataDirectoryPointer.Read();
+            if (pointer is null || string.IsNullOrWhiteSpace(pointer.PreviousDataDirectory))
+            {
+                return new OperationResult(false, "No previous data directory is recorded.");
+            }
 
-        string? blocked = ValidatePreviousForCleanup(previous);
-        if (blocked is not null)
-        {
-            return new OperationResult(false, blocked);
-        }
-
-        if (Directory.Exists(previous))
-        {
+            string? recordedDataDirectory = pointer.DataDirectory;
+            string recordedPrevious = pointer.PreviousDataDirectory;
+            string previous;
             try
             {
-                Directory.Delete(previous, recursive: true);
+                previous = Path.TrimEndingDirectorySeparator(Path.GetFullPath(recordedPrevious));
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
             {
-                return new OperationResult(false, "The previous data directory could not be deleted: " + ex.Message);
+                return new OperationResult(false, "The recorded previous data directory is not a valid path.");
+            }
+
+            string? blocked = ValidatePreviousForCleanup(previous);
+            if (blocked is not null)
+            {
+                return new OperationResult(false, blocked);
+            }
+
+            // Re-read the pointer immediately before deleting so a newer record written by another
+            // process is not discarded along with a directory it no longer describes.
+            DataDirectoryPointer? current = DataDirectoryPointer.Read();
+            if (current is null
+                || !SameOptionalPath(current.DataDirectory, recordedDataDirectory)
+                || !SameOptionalPath(current.PreviousDataDirectory, recordedPrevious))
+            {
+                return new OperationResult(
+                    false,
+                    "The data directory pointer changed before cleanup. Reload the storage page and confirm the deletion again.");
+            }
+
+            if (Directory.Exists(previous))
+            {
+                try
+                {
+                    Directory.Delete(previous, recursive: true);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    return new OperationResult(false, "The previous data directory could not be deleted: " + ex.Message);
+                }
+            }
+
+            DataDirectoryPointer? after = DataDirectoryPointer.Read();
+            if (after is not null
+                && (!SameOptionalPath(after.DataDirectory, recordedDataDirectory)
+                    || !SameOptionalPath(after.PreviousDataDirectory, recordedPrevious)))
+            {
+                MailBridgeLog.Warn(
+                    "Storage",
+                    "The previous data directory " + previous
+                    + " was deleted, but the data directory pointer changed during cleanup and was left unchanged.");
+                return new OperationResult(
+                    false,
+                    "The previous data directory " + previous
+                    + " was deleted, but the data directory pointer changed during cleanup and was left unchanged.");
+            }
+
+            if (after is not null)
+            {
+                try
+                {
+                    if (string.IsNullOrWhiteSpace(after.DataDirectory))
+                    {
+                        DataDirectoryPointer.ClearPreviousDirectory();
+                    }
+                    else
+                    {
+                        after.PreviousDataDirectory = null;
+                        DataDirectoryPointer.Write(after);
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    return new OperationResult(
+                        false,
+                        "The previous data directory " + previous
+                        + " was deleted, but the data directory pointer could not be updated: " + ex.Message);
+                }
+            }
+
+            MailBridgeLog.Info("Storage", "The previous data directory " + previous + " was deleted after the move.");
+            return new OperationResult(true, "The previous data directory " + previous + " was deleted.");
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                _operations.Release(reservation);
             }
         }
-
-        DataDirectoryPointer.ClearPreviousDirectory();
-        MailBridgeLog.Info("Storage", "The previous data directory " + previous + " was deleted after the move.");
-        return new OperationResult(true, "The previous data directory " + previous + " was deleted.");
     }
 
     private string? ValidatePreviousForCleanup(string previous)
@@ -449,11 +659,21 @@ internal sealed class StorageOperationManager
         return null;
     }
 
-    private async Task RunMigrationAsync(MigrationState state, bool wasRunning)
+    private async Task RunMigrationAsync(MigrationState state)
     {
         bool restarted = false;
+        bool wasRunning = false;
         try
         {
+            SyncServiceStatus? before = await _supervisor.GetStatusAsync(_shutdownToken).ConfigureAwait(false);
+            if (before is not null && !_supervisor.IsChildRunning)
+            {
+                // Do not stop and restart a sync service this dashboard does not own while the copy runs.
+                throw new InvalidOperationException(
+                    "The sync service is running but was not started by this dashboard. Stop it first, then try moving the data directory again.");
+            }
+
+            wasRunning = before is not null;
             SetStage(state, "Stopping the sync service", 0);
             OperationResult stop = await _supervisor.StopAsync(_shutdownToken).ConfigureAwait(false);
             if (!stop.Succeeded)
@@ -472,11 +692,7 @@ internal sealed class StorageOperationManager
                 .ConfigureAwait(false);
 
             SetStage(state, "Recording the new data directory", 100);
-            DataDirectoryPointer pointer = DataDirectoryPointer.Read() ?? new DataDirectoryPointer();
-            pointer.DataDirectory = result.TargetDataDirectory;
-            pointer.PreviousDataDirectory = _paths.DataDirectory;
-            pointer.MigratedUtc = DateTimeOffset.UtcNow;
-            DataDirectoryPointer.Write(pointer);
+            RecordMigratedDataDirectory(result.TargetDataDirectory);
 
             string message = "Data directory copied to " + result.TargetDataDirectory + " and verified ("
                 + result.CopiedFiles.ToString("N0", CultureInfo.InvariantCulture) + " files, "
@@ -502,6 +718,7 @@ internal sealed class StorageOperationManager
                     state.BytesTotal = result.CopiedBytes;
                     state.NewDataDirectory = result.TargetDataDirectory;
                     state.CanRestartDashboard = Environment.UserInteractive;
+                    _operations.RestartRequired = true;
                 }
             }
 
@@ -525,6 +742,48 @@ internal sealed class StorageOperationManager
 
             Fail(state, "The data directory move failed: " + ex.Message + (restarted ? " The sync service was restarted on the old directory." : string.Empty), restarted);
         }
+        finally
+        {
+            lock (_gate)
+            {
+                _operations.Release(state);
+            }
+        }
+    }
+
+    private void RecordMigratedDataDirectory(string targetDataDirectory)
+    {
+        DataDirectoryPointer? existing = DataDirectoryPointer.Read();
+        if (existing is null && File.Exists(DataDirectoryPointer.DefaultPath()))
+        {
+            throw new InvalidOperationException(
+                "The data directory pointer exists but could not be read, so it was not replaced. The verified copy remains at "
+                + targetDataDirectory + ".");
+        }
+
+        if (existing is not null)
+        {
+            if (!string.IsNullOrWhiteSpace(existing.DataDirectory) && !PathEquals(existing.DataDirectory, _paths.DataDirectory))
+            {
+                throw new InvalidOperationException(
+                    "The data directory pointer records a different data directory (" + existing.DataDirectory
+                    + "), so it was not replaced. The verified copy remains at " + targetDataDirectory + ".");
+            }
+
+            if (!string.IsNullOrWhiteSpace(existing.PreviousDataDirectory))
+            {
+                throw new InvalidOperationException(
+                    "A previous data directory (" + existing.PreviousDataDirectory
+                    + ") was recorded while the move was running, so the pointer was not replaced. The verified copy remains at "
+                    + targetDataDirectory + ".");
+            }
+        }
+
+        DataDirectoryPointer pointer = existing ?? new DataDirectoryPointer();
+        pointer.DataDirectory = targetDataDirectory;
+        pointer.PreviousDataDirectory = _paths.DataDirectory;
+        pointer.MigratedUtc = DateTimeOffset.UtcNow;
+        DataDirectoryPointer.Write(pointer);
     }
 
     private async Task<bool> TryRestartAfterFailureAsync()
@@ -710,6 +969,13 @@ internal sealed class StorageOperationManager
     }
 
     private static StringComparison Compare => OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+    private static bool SameOptionalPath(string? left, string? right)
+    {
+        bool leftEmpty = string.IsNullOrWhiteSpace(left);
+        bool rightEmpty = string.IsNullOrWhiteSpace(right);
+        return leftEmpty || rightEmpty ? leftEmpty && rightEmpty : PathEquals(left!, right!);
+    }
 
     private static bool PathEquals(string left, string right)
     {

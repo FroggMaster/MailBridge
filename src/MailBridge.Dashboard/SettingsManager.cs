@@ -61,14 +61,14 @@ internal sealed class SettingsManager
     private string? _backupDirectoryError;
     private string _expectedFingerprint = string.Empty;
     private CoreLogLevel _logLevel = CoreLogLevel.Debug;
+    private bool _useSettingsFile = true;
 
     internal SettingsManager(
         IConfigurationRoot configuration,
         MailBridgePaths paths,
         string dataDirectorySource,
         string? serviceExePath,
-        string environmentName,
-        IReadOnlyList<string> preflightWarnings)
+        string environmentName)
     {
         ArgumentNullException.ThrowIfNull(configuration);
         ArgumentNullException.ThrowIfNull(paths);
@@ -105,7 +105,6 @@ internal sealed class SettingsManager
 
         _baselineBackupDirectory = ResolveDisplayPath(_baseline[InstanceSettingsCatalog.BackupDirectory]);
         _backupDirectory = _baselineBackupDirectory;
-        _issues.AddRange(preflightWarnings.Select(static warning => new InstanceSettingError(string.Empty, warning)));
         Recompute();
     }
 
@@ -291,6 +290,19 @@ internal sealed class SettingsManager
                     static pair => (string?)pair.Value,
                     StringComparer.Ordinal);
                 errors.AddRange(InstanceSettingsCatalog.Validate(validateValues));
+                if (errors.Count == 0)
+                {
+                    string? backupResolved = InstanceSettingsCatalog.ResolveBackupDirectory(
+                        validateValues[InstanceSettingsCatalog.BackupDirectory],
+                        _paths,
+                        out string? backupError);
+                    if (backupResolved is null)
+                    {
+                        errors.Add(new InstanceSettingError(
+                            InstanceSettingsCatalog.BackupDirectory,
+                            backupError ?? "The backup folder is not valid."));
+                    }
+                }
             }
 
             if (errors.Count > 0)
@@ -304,7 +316,27 @@ internal sealed class SettingsManager
 
             try
             {
-                Dictionary<string, string?> currentStored = new(_settingsFile.ReadValues(), StringComparer.Ordinal);
+                Dictionary<string, string?> currentStored;
+                bool existingValid = true;
+                try
+                {
+                    currentStored = new Dictionary<string, string?>(_settingsFile.ReadValues(), StringComparer.Ordinal);
+                    if (InstanceSettingsCatalog.Validate(currentStored).Count > 0)
+                    {
+                        existingValid = false;
+                    }
+                }
+                catch (InstanceSettingsException)
+                {
+                    currentStored = new Dictionary<string, string?>(StringComparer.Ordinal);
+                    existingValid = false;
+                }
+
+                if (!existingValid)
+                {
+                    currentStored.Clear();
+                }
+
                 Dictionary<string, string?> changes = new(StringComparer.Ordinal);
                 foreach ((InstanceSettingDescriptor descriptor, string? value) in requests)
                 {
@@ -335,9 +367,11 @@ internal sealed class SettingsManager
                     }
                 }
 
-                if (changes.Count > 0)
+                if (changes.Count > 0 || !existingValid)
                 {
-                    _settingsFile.ApplyChanges(changes);
+                    // A file that was invalid at startup was ignored; once the operator saves, replace it
+                    // with a clean file holding only the accepted changes so the next reload uses it.
+                    _settingsFile.ApplyChanges(changes, replaceExisting: !existingValid);
                     try
                     {
                         _configuration.Reload();
@@ -349,8 +383,12 @@ internal sealed class SettingsManager
 
                     Recompute();
                     MailBridgeLog.MinimumLevel = _logLevel;
-                    MailBridgeLog.Info("Settings", "Dashboard settings updated in " + _settingsFile.Path + ".");
-                    return new SettingsSaveResult(true, false, "Settings saved.", []);
+                    if (changes.Count > 0)
+                    {
+                        MailBridgeLog.Info("Settings", "Dashboard settings updated in " + _settingsFile.Path + ".");
+                    }
+
+                    return new SettingsSaveResult(true, false, changes.Count > 0 ? "Settings saved." : "No changes to save.", []);
                 }
 
                 Recompute();
@@ -369,21 +407,39 @@ internal sealed class SettingsManager
         _sources.Clear();
         _effective.Clear();
         _issues = [];
+        _stored.Clear();
+        bool settingsFileValid = true;
         try
         {
             IReadOnlyDictionary<string, string?> stored = _settingsFile.ReadValues();
-            _stored.Clear();
             foreach (KeyValuePair<string, string?> pair in stored)
             {
                 _stored[pair.Key] = pair.Value;
             }
+
+            IReadOnlyList<InstanceSettingError> storedErrors = InstanceSettingsCatalog.Validate(_stored);
+            if (storedErrors.Count > 0)
+            {
+                settingsFileValid = false;
+                _stored.Clear();
+                foreach (InstanceSettingError error in storedErrors)
+                {
+                    _issues.Add(new InstanceSettingError(
+                        error.Key,
+                        "The settings file value for " + error.Key + " is invalid (" + error.Message + "); the settings file was ignored."));
+                }
+            }
         }
         catch (InstanceSettingsException ex)
         {
+            settingsFileValid = false;
             _stored.Clear();
-            _issues.Add(new InstanceSettingError(string.Empty, ex.Message));
+            _issues.Add(new InstanceSettingError(
+                string.Empty,
+                "The settings file could not be read (" + ex.Message + "); the settings file was ignored."));
         }
 
+        _useSettingsFile = settingsFileValid;
         MailBridgeOptions effectiveOptions = new();
         foreach (InstanceSettingDescriptor descriptor in InstanceSettingsCatalog.All)
         {
@@ -417,9 +473,7 @@ internal sealed class SettingsManager
 
         string? resolved = InstanceSettingsCatalog.ResolveBackupDirectory(
             _effective[InstanceSettingsCatalog.BackupDirectory],
-            _paths.DataDirectory,
-            _paths.MessagesDirectory,
-            _paths.ProfilesDirectory,
+            _paths,
             out string? backupError);
         if (resolved is null)
         {
@@ -457,16 +511,16 @@ internal sealed class SettingsManager
                 return new SettingSource("commandline", "--" + fullKey);
             }
 
-            if (provider is JsonConfigurationProvider json
-                && string.Equals(Path.GetFileName(json.Source.Path), "settings.json", StringComparison.OrdinalIgnoreCase))
-            {
-                raw = providerValue;
-                return new SettingSource("dashboard", null);
-            }
-
-            // appsettings.json and the other lower sources are represented by the baseline read from
-            // the service's own appsettings files, which is what the service will actually use.
+            // The settings file is read from the validated stored values below, so a source that
+            // was not inserted because the file was invalid at startup still refreshes after a
+            // save, and a lower provider with the key ends the provider scan.
             break;
+        }
+
+        if (_useSettingsFile && _stored.TryGetValue(descriptor.Key, out string? storedValue))
+        {
+            raw = storedValue;
+            return new SettingSource("dashboard", null);
         }
 
         raw = _baseline[descriptor.Key];
@@ -496,9 +550,7 @@ internal sealed class SettingsManager
     {
         string? resolved = InstanceSettingsCatalog.ResolveBackupDirectory(
             configured,
-            _paths.DataDirectory,
-            _paths.MessagesDirectory,
-            _paths.ProfilesDirectory,
+            _paths,
             out _);
         return resolved ?? (string.IsNullOrWhiteSpace(configured) ? Path.Combine(_paths.DataDirectory, "backups") : configured);
     }

@@ -293,7 +293,7 @@ public static class InstanceSettingsCatalog
             string.Empty,
             null,
             SettingApply.Immediate,
-            "Absolute, or relative to the data directory. Leave empty for <data dir>/backups. It cannot be the data directory, messages or profiles folder.",
+            "Absolute, or relative to the data directory. Leave empty for <data dir>/backups. It cannot overlap the data directory, messages, profiles, logs, secrets or certificates folders, or the database.",
             false),
     ];
 
@@ -605,23 +605,51 @@ public static class InstanceSettingsCatalog
 
     /// <summary>
     /// Resolves the backup folder from its configured value and checks it cannot overlap the data,
-    /// message or profile folders.
+    /// database, messages, profiles, logs, secrets or certificates paths.
+    /// </summary>
+    /// <param name="configured">The configured value; empty uses <c>&lt;data-dir&gt;/backups</c>.</param>
+    /// <param name="paths">The resolved instance paths the backup folder must not overlap.</param>
+    /// <param name="error">Why the value is not accepted, when it is not.</param>
+    /// <returns>The absolute backup folder, or null when the value is not accepted.</returns>
+    public static string? ResolveBackupDirectory(
+        string? configured,
+        MailBridgePaths paths,
+        out string? error)
+    {
+        ArgumentNullException.ThrowIfNull(paths);
+        return ResolveBackupDirectory(
+            configured,
+            paths.DataDirectory,
+            paths.MessagesDirectory,
+            paths.ProfilesDirectory,
+            out error,
+            paths.LogsDirectory,
+            paths.DatabasePath);
+    }
+
+    /// <summary>
+    /// Resolves the backup folder from its configured value and checks it cannot overlap the data,
+    /// database, messages, profiles, logs, secrets or certificates paths.
     /// </summary>
     /// <param name="configured">The configured value; empty uses <c>&lt;data-dir&gt;/backups</c>.</param>
     /// <param name="dataDirectory">The data directory.</param>
     /// <param name="messagesDirectory">The message bytes directory.</param>
     /// <param name="profilesDirectory">The browser profiles directory.</param>
     /// <param name="error">Why the value is not accepted, when it is not.</param>
+    /// <param name="logsDirectory">The log directory, or null for <c>&lt;data-dir&gt;/logs</c>.</param>
+    /// <param name="databasePath">The database file, or null for <c>&lt;data-dir&gt;/mailbridge.db</c>.</param>
     /// <returns>The absolute backup folder, or null when the value is not accepted.</returns>
     public static string? ResolveBackupDirectory(
         string? configured,
         string dataDirectory,
         string messagesDirectory,
         string profilesDirectory,
-        out string? error)
+        out string? error,
+        string? logsDirectory = null,
+        string? databasePath = null)
     {
         error = null;
-        string root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(dataDirectory));
+        string root = NormalizePath(dataDirectory);
         string text = configured?.Trim() ?? string.Empty;
         string resolved;
         try
@@ -631,7 +659,7 @@ public static class InstanceSettingsCatalog
                 : Path.IsPathRooted(text)
                     ? text
                     : Path.Combine(root, text);
-            resolved = Path.TrimEndingDirectorySeparator(Path.GetFullPath(combined));
+            resolved = NormalizePath(combined);
         }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
         {
@@ -645,36 +673,71 @@ public static class InstanceSettingsCatalog
             return null;
         }
 
-        if (string.Equals(resolved, Path.TrimEndingDirectorySeparator(Path.GetFullPath(messagesDirectory)), Compare))
+        // A backup folder that contains the data directory is as dangerous as one inside it:
+        // migrating or cleaning it could touch the live store.
+        if (IsSameOrUnder(root, resolved))
         {
-            error = "The backup folder cannot be the messages folder.";
+            error = "The backup folder cannot contain the data directory.";
             return null;
         }
 
-        if (string.Equals(resolved, Path.TrimEndingDirectorySeparator(Path.GetFullPath(profilesDirectory)), Compare))
-        {
-            error = "The backup folder cannot be the browser profiles folder.";
-            return null;
-        }
+        string resolvedMessages = NormalizePath(messagesDirectory);
+        string resolvedProfiles = NormalizePath(profilesDirectory);
+        string resolvedLogs = string.IsNullOrWhiteSpace(logsDirectory)
+            ? Path.Combine(root, "logs")
+            : NormalizePath(logsDirectory);
+        string resolvedDatabase = string.IsNullOrWhiteSpace(databasePath)
+            ? Path.Combine(root, "mailbridge.db")
+            : Path.GetFullPath(databasePath);
 
-        foreach (string reserved in new[]
-                 {
-                     Path.Combine(root, "messages"),
-                     Path.Combine(root, "profiles"),
-                     Path.Combine(root, "secrets"),
-                     Path.Combine(root, "logs"),
-                     Path.TrimEndingDirectorySeparator(Path.GetFullPath(messagesDirectory)),
-                     Path.TrimEndingDirectorySeparator(Path.GetFullPath(profilesDirectory)),
-                 })
+        // The default locations inside the data directory stay protected even when a custom path
+        // outside it is configured for the same kind of data, so neither layout can be clobbered.
+        (string Path, string Label)[] protectedDirectories =
+        [
+            (Path.Combine(root, "messages"), "messages"),
+            (Path.Combine(root, "profiles"), "browser profiles"),
+            (Path.Combine(root, "logs"), "logs"),
+            (Path.Combine(root, "secrets"), "secrets"),
+            (Path.Combine(root, "certs"), "certificates"),
+            (resolvedMessages, "messages"),
+            (resolvedProfiles, "browser profiles"),
+            (resolvedLogs, "logs"),
+        ];
+
+        foreach ((string protectedPath, string label) in protectedDirectories)
         {
-            if (IsSameOrUnder(resolved, reserved))
+            string directory = NormalizePath(protectedPath);
+            if (string.Equals(resolved, directory, Compare))
             {
-                error = "The backup folder cannot be inside the messages, profiles, secrets or logs folder.";
+                error = "The backup folder cannot be the " + label + " folder.";
+                return null;
+            }
+
+            if (IsSameOrUnder(resolved, directory))
+            {
+                error = "The backup folder cannot be inside the " + label + " folder.";
+                return null;
+            }
+
+            if (IsSameOrUnder(directory, resolved))
+            {
+                error = "The backup folder cannot contain the " + label + " folder.";
                 return null;
             }
         }
 
+        if (IsSameOrUnder(resolvedDatabase, resolved))
+        {
+            error = "The backup folder cannot contain the database file.";
+            return null;
+        }
+
         return resolved;
+    }
+
+    private static string NormalizePath(string path)
+    {
+        return Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
     }
 
     /// <summary>Whether a path is the same as, or inside, a directory.</summary>
@@ -690,7 +753,10 @@ public static class InstanceSettingsCatalog
             return true;
         }
 
-        return fullPath.StartsWith(fullDirectory + Path.DirectorySeparatorChar, Compare);
+        string prefix = fullDirectory.EndsWith(Path.DirectorySeparatorChar)
+            ? fullDirectory
+            : fullDirectory + Path.DirectorySeparatorChar;
+        return fullPath.StartsWith(prefix, Compare);
     }
 
     private static StringComparison Compare => OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
@@ -803,20 +869,31 @@ public sealed class InstanceSettingsFile
     /// setting falls back to the configuration files and code default below it.
     /// </summary>
     /// <param name="changes">The values to store or remove, keyed by setting key.</param>
+    /// <param name="replaceExisting">
+    /// Whether to discard the existing file contents first, so a file that was ignored as invalid is
+    /// replaced with only the changes instead of keeping its broken keys.
+    /// </param>
     /// <exception cref="InstanceSettingsException">The key is not editable, or the file cannot be written.</exception>
-    public void ApplyChanges(IReadOnlyDictionary<string, string?> changes)
+    public void ApplyChanges(IReadOnlyDictionary<string, string?> changes, bool replaceExisting = false)
     {
         ArgumentNullException.ThrowIfNull(changes);
         lock (_gate)
         {
             JsonObject root;
-            try
-            {
-                root = ReadRoot();
-            }
-            catch (InstanceSettingsException)
+            if (replaceExisting)
             {
                 root = [];
+            }
+            else
+            {
+                try
+                {
+                    root = ReadRoot();
+                }
+                catch (InstanceSettingsException)
+                {
+                    root = [];
+                }
             }
 
             if (!TryGetProperty(root, RootSection, out JsonNode? sectionNode))

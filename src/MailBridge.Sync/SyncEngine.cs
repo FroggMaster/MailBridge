@@ -641,7 +641,7 @@ public sealed class SyncEngine
             detail.IsFlagged,
             null,
             null,
-            IngestState.Complete,
+            mimeAttachments.Count > 0 ? IngestState.AttachmentsPending : IngestState.Complete,
             MessageFidelity.Reconstructed,
             hash,
             envelope,
@@ -650,7 +650,15 @@ public sealed class SyncEngine
             DateTimeOffset.UtcNow,
             DateTimeOffset.UtcNow);
 
-        message = await _store.UpsertMessageAsync(message, cancellationToken).ConfigureAwait(false);
+        // The message row is stored before its attachment rows because the attachment rows reference it.
+        // While attachments are outstanding the row stays AttachmentsPending, so a crash or failure before
+        // every attachment blob and metadata row is durable leaves it retryable instead of Complete with
+        // missing attachments. The next pass stores the attachments again, and their upserts are idempotent.
+        Message storedMessage = await _store.UpsertMessageAsync(message, cancellationToken).ConfigureAwait(false);
+        if (mimeAttachments.Count == 0)
+        {
+            return new StoreOutcome(0, null);
+        }
 
         string[] attachmentHashes = new string[mimeAttachments.Count];
         for (int index = 0; index < mimeAttachments.Count; index++)
@@ -664,7 +672,7 @@ public sealed class SyncEngine
             await _store.UpsertAttachmentAsync(
                 new Attachment(
                     Guid.NewGuid(),
-                    message.Id,
+                    storedMessage.Id,
                     providerAttachmentIds[index],
                     attachment.FileName,
                     attachment.ContentType,
@@ -675,6 +683,9 @@ public sealed class SyncEngine
                 cancellationToken).ConfigureAwait(false);
         }
 
+        await _store.UpdateMessageAsync(
+            storedMessage with { Ingest = IngestState.Complete, LastSeenUtc = DateTimeOffset.UtcNow },
+            cancellationToken).ConfigureAwait(false);
         return new StoreOutcome(mimeAttachments.Count, null);
     }
 

@@ -87,7 +87,10 @@ public sealed record MailBridgePaths(
 
     /// <summary>Finds the data directory option among the command line arguments.</summary>
     /// <param name="args">The command line arguments.</param>
-    /// <returns>The directory named by <c>--data-dir</c>, or null when it is not present.</returns>
+    /// <returns>
+    /// The directory named by <c>--data-dir &lt;dir&gt;</c> or <c>--data-dir=&lt;dir&gt;</c>, or null when
+    /// it is not present.
+    /// </returns>
     public static string? FindDataDirectoryArgument(string[] args)
     {
         if (args is null)
@@ -95,11 +98,23 @@ public sealed record MailBridgePaths(
             return null;
         }
 
-        for (int i = 0; i < args.Length - 1; i++)
+        string prefix = DataDirectoryOption + "=";
+        for (int i = 0; i < args.Length; i++)
         {
-            if (string.Equals(args[i], DataDirectoryOption, StringComparison.OrdinalIgnoreCase))
+            string argument = args[i];
+            if (string.Equals(argument, DataDirectoryOption, StringComparison.OrdinalIgnoreCase))
             {
-                return args[i + 1];
+                if (i + 1 < args.Length)
+                {
+                    return args[i + 1];
+                }
+
+                continue;
+            }
+
+            if (argument.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                return argument[prefix.Length..];
             }
         }
 

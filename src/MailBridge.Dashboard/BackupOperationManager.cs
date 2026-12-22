@@ -99,6 +99,110 @@ internal sealed class BackupOperationView
     public bool IncludesSettings { get; init; }
 }
 
+/// <summary>The kind of dashboard operation that takes the shared exclusion gate.</summary>
+internal enum OperationKind
+{
+    /// <summary>Creating a backup archive.</summary>
+    Backup,
+
+    /// <summary>Restoring an archive from disk or from an uploaded file.</summary>
+    Restore,
+
+    /// <summary>Copying the data directory to a new location.</summary>
+    Migration,
+
+    /// <summary>Deleting the previous data directory recorded after a move.</summary>
+    CleanupPrevious,
+}
+
+/// <summary>
+/// The single exclusion gate shared by the dashboard's backup, restore, upload restore, data directory
+/// move and previous directory cleanup operations. Both managers lock <see cref="Gate"/> for their
+/// operation state too, so checking what runs and reserving a new operation happen under the same lock.
+/// </summary>
+internal sealed class OperationCoordinator
+{
+    private object? _owner;
+    private OperationKind? _kind;
+    private bool _restartRequired;
+
+    internal OperationCoordinator(object gate)
+    {
+        ArgumentNullException.ThrowIfNull(gate);
+        Gate = gate;
+    }
+
+    /// <summary>The lock shared with the operation managers' state.</summary>
+    internal object Gate { get; }
+
+    /// <summary>Whether a migration completed and the dashboard has not restarted on the new directory yet.</summary>
+    internal bool RestartRequired
+    {
+        get
+        {
+            lock (Gate)
+            {
+                return _restartRequired;
+            }
+        }
+
+        set
+        {
+            lock (Gate)
+            {
+                _restartRequired = value;
+            }
+        }
+    }
+
+    /// <summary>The kind of the operation currently holding the gate, or null when none is running.</summary>
+    internal OperationKind? ActiveKind
+    {
+        get
+        {
+            lock (Gate)
+            {
+                return _owner is null ? null : _kind;
+            }
+        }
+    }
+
+    /// <summary>Reserves the gate for an operation when none is running and no restart is pending.</summary>
+    /// <param name="owner">The operation state that owns the reservation.</param>
+    /// <param name="kind">The kind of operation being reserved.</param>
+    /// <returns>Whether the reservation was granted.</returns>
+    internal bool TryReserve(object owner, OperationKind kind)
+    {
+        ArgumentNullException.ThrowIfNull(owner);
+        lock (Gate)
+        {
+            if (_owner is not null || _restartRequired)
+            {
+                return false;
+            }
+
+            _owner = owner;
+            _kind = kind;
+            return true;
+        }
+    }
+
+    /// <summary>Releases the gate when the given owner holds it.</summary>
+    /// <param name="owner">The operation state that owns the reservation.</param>
+    internal void Release(object owner)
+    {
+        ArgumentNullException.ThrowIfNull(owner);
+        lock (Gate)
+        {
+            if (ReferenceEquals(_owner, owner))
+            {
+                _owner = null;
+                _kind = null;
+            }
+        }
+    }
+}
+
 /// <summary>Runs dashboard backup and restore operations one at a time in the background.</summary>
 internal sealed class BackupOperationManager
 {
@@ -106,6 +210,7 @@ internal sealed class BackupOperationManager
     private const string ArchiveExtension = ".zip";
 
     private readonly object _gate = new();
+    private readonly OperationCoordinator _operations;
     private readonly BackupManager _backups;
     private readonly SettingsManager _settings;
     private readonly SqliteMailStore _store;
@@ -129,7 +234,11 @@ internal sealed class BackupOperationManager
         _store = store;
         _supervisor = supervisor;
         _shutdownToken = shutdownToken;
+        _operations = new OperationCoordinator(_gate);
     }
+
+    /// <summary>The exclusion gate shared with the storage operation manager.</summary>
+    internal OperationCoordinator Operations => _operations;
 
     internal string BackupsDirectory => _settings.BackupDirectory;
 
@@ -228,9 +337,10 @@ internal sealed class BackupOperationManager
         OperationState operation;
         lock (_gate)
         {
-            if (_current is { Status: OperationState.Running })
+            string? blocked = GetStartBlockedMessage();
+            if (blocked is not null)
             {
-                return new BackupStartResult(false, "Another backup or restore operation is already running.", _current.Snapshot());
+                return new BackupStartResult(false, blocked, _current?.Snapshot());
             }
 
             string backupsDirectory = BackupsDirectory;
@@ -255,6 +365,14 @@ internal sealed class BackupOperationManager
                     : "Backup started.");
             operation.IncludesSecretsKey = includeSecrets;
             operation.IncludesSettings = includeSettings;
+            if (!_operations.TryReserve(operation, OperationKind.Backup))
+            {
+                return new BackupStartResult(
+                    false,
+                    GetStartBlockedMessage() ?? "Another backup or restore operation is already running.",
+                    _current?.Snapshot());
+            }
+
             _current = operation;
         }
 
@@ -301,6 +419,24 @@ internal sealed class BackupOperationManager
 
         lock (_gate)
         {
+            if (_operations.RestartRequired)
+            {
+                return new BackupDeleteResult(
+                    BackupDeleteOutcome.Busy,
+                    "The data directory was moved. Restart the dashboard before removing backups.");
+            }
+
+            if (_operations.ActiveKind is { } active)
+            {
+                string blocked = active switch
+                {
+                    OperationKind.Migration => "A data directory move is running. Wait for it to finish before removing backups.",
+                    OperationKind.CleanupPrevious => "The previous data directory is being deleted. Wait for it to finish before removing backups.",
+                    _ => "Another backup or restore operation is already running.",
+                };
+                return new BackupDeleteResult(BackupDeleteOutcome.Busy, blocked);
+            }
+
             if (_current is { Status: OperationState.Running })
             {
                 return new BackupDeleteResult(BackupDeleteOutcome.Busy, "Another backup or restore operation is already running.");
@@ -330,9 +466,10 @@ internal sealed class BackupOperationManager
         OperationState operation;
         lock (_gate)
         {
-            if (_current is { Status: OperationState.Running })
+            string? blocked = GetStartBlockedMessage();
+            if (blocked is not null)
             {
-                return new BackupStartResult(false, "Another backup or restore operation is already running.", _current.Snapshot());
+                return new BackupStartResult(false, blocked, _current?.Snapshot());
             }
 
             if (!File.Exists(archivePath))
@@ -346,6 +483,14 @@ internal sealed class BackupOperationManager
                 archivePath,
                 "Waiting to stop the sync service",
                 "Restore started.");
+            if (!_operations.TryReserve(operation, OperationKind.Restore))
+            {
+                return new BackupStartResult(
+                    false,
+                    GetStartBlockedMessage() ?? "Another backup or restore operation is already running.",
+                    _current?.Snapshot());
+            }
+
             _current = operation;
         }
 
@@ -357,9 +502,10 @@ internal sealed class BackupOperationManager
     {
         lock (_gate)
         {
-            if (_current is { Status: OperationState.Running })
+            string? blocked = GetStartBlockedMessage();
+            if (blocked is not null)
             {
-                return new BackupStartResult(false, "Another backup or restore operation is already running.", _current.Snapshot());
+                return new BackupStartResult(false, blocked, _current?.Snapshot());
             }
 
             OperationState operation = OperationState.Start(
@@ -368,6 +514,14 @@ internal sealed class BackupOperationManager
                 string.Empty,
                 "Receiving the uploaded archive",
                 "Uploading the backup archive.");
+            if (!_operations.TryReserve(operation, OperationKind.Restore))
+            {
+                return new BackupStartResult(
+                    false,
+                    GetStartBlockedMessage() ?? "Another backup or restore operation is already running.",
+                    _current?.Snapshot());
+            }
+
             _current = operation;
             return new BackupStartResult(true, "Uploading the backup archive.", operation.Snapshot());
         }
@@ -380,6 +534,7 @@ internal sealed class BackupOperationManager
             if (_current is { } operation && operation.Id == operationId && operation.Status == OperationState.Running)
             {
                 operation.Fail(message);
+                _operations.Release(operation);
                 return new BackupStartResult(false, message, operation.Snapshot());
             }
 
@@ -406,6 +561,23 @@ internal sealed class BackupOperationManager
 
         _ = Task.Run(() => RunRestoreAsync(operation, deleteSourceAfter: true));
         return new BackupStartResult(true, "Restore started from the uploaded archive.", operation.Snapshot());
+    }
+
+    private string? GetStartBlockedMessage()
+    {
+        if (_operations.RestartRequired)
+        {
+            return "The data directory was moved. Restart the dashboard before starting a backup or restore.";
+        }
+
+        return _operations.ActiveKind switch
+        {
+            OperationKind.Migration => "A data directory move is already running. Wait for it to finish before starting a backup or restore.",
+            OperationKind.CleanupPrevious => "The previous data directory is being deleted. Wait for it to finish before starting a backup or restore.",
+            OperationKind.Backup or OperationKind.Restore => "Another backup or restore operation is already running.",
+            null when _current is { Status: OperationState.Running } => "Another backup or restore operation is already running.",
+            _ => null,
+        };
     }
 
     private async Task RunBackupAsync(OperationState operation)
@@ -480,6 +652,13 @@ internal sealed class BackupOperationManager
         {
             FailOperation(operation, "The backup failed: " + ex.Message);
         }
+        finally
+        {
+            lock (_gate)
+            {
+                _operations.Release(operation);
+            }
+        }
     }
 
     private async Task RunRestoreAsync(OperationState operation, bool deleteSourceAfter)
@@ -489,8 +668,15 @@ internal sealed class BackupOperationManager
         try
         {
             SyncServiceStatus? before = await _supervisor.GetStatusAsync(_shutdownToken).ConfigureAwait(false);
-            wasRunning = before is not null;
+            if (before is not null && !_supervisor.IsChildRunning)
+            {
+                // Stopping a sync service this dashboard did not start, then restarting it as a child,
+                // would fight its real service manager while the restore replaces the files underneath it.
+                throw new InvalidOperationException(
+                    "The sync service is running but was not started by this dashboard. Stop it first, then try the restore again.");
+            }
 
+            wasRunning = before is not null;
             SetStage(operation, "Stopping the sync service", 0);
             OperationResult stop = await _supervisor.StopAsync(_shutdownToken).ConfigureAwait(false);
             if (!stop.Succeeded)
@@ -591,9 +777,19 @@ internal sealed class BackupOperationManager
         }
         finally
         {
-            if (deleteSourceAfter)
+            try
             {
-                TryDeleteFile(operation.ArchivePath);
+                if (deleteSourceAfter)
+                {
+                    TryDeleteFile(operation.ArchivePath);
+                }
+            }
+            finally
+            {
+                lock (_gate)
+                {
+                    _operations.Release(operation);
+                }
             }
         }
     }

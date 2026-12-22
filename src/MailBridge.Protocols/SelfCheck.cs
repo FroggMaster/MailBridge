@@ -1309,11 +1309,17 @@ public static class SelfCheck
 
         public Task<IReadOnlyList<Message>> ListMessagesAsync(Guid folderId, CancellationToken cancellationToken)
         {
+            return ListMessagesAsync(folderId, int.MaxValue, cancellationToken);
+        }
+
+        public Task<IReadOnlyList<Message>> ListMessagesAsync(Guid folderId, int limit, CancellationToken cancellationToken)
+        {
             lock (_gate)
             {
                 return Task.FromResult<IReadOnlyList<Message>>([.. _messages
                     .Where(message => message.FolderId == folderId && !message.IsLocallyDeleted)
-                    .OrderBy(static message => message.LocalUid)]);
+                    .OrderBy(static message => message.LocalUid)
+                    .Take(limit)]);
             }
         }
 
@@ -1448,6 +1454,14 @@ public static class SelfCheck
                     .OrderBy(static message => message.CreatedUtc)
                     .Take(limit);
                 return Task.FromResult<IReadOnlyList<OutgoingMessage>>([.. items]);
+            }
+        }
+
+        public Task<int> CountOutgoingAsync(IReadOnlyCollection<OutgoingState> states, CancellationToken cancellationToken)
+        {
+            lock (_gate)
+            {
+                return Task.FromResult(_outgoing.Count(message => states.Contains(message.State)));
             }
         }
 
