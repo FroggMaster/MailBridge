@@ -10,6 +10,7 @@
     const LOG_LINE_LIMIT = 200;
     const LOG_FOLLOW_THRESHOLD_PX = 30;
     const ENVIRONMENT_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+    const environmentUtils = window.MailBridgeEnvironment;
     const SMTP_SIZE_KEY = 'Smtp:MaxMessageSizeBytes';
     const BYTES_PER_MIB = 1024 * 1024;
     const SETTINGS_SECTION_TITLES = {
@@ -3110,6 +3111,7 @@
             accountId,
             address: String(account.address || account.displayName || 'Account'),
             entries: [],
+            loaded: false,
             loading: true,
             busy: false,
             error: null
@@ -3145,11 +3147,13 @@
                 throw new Error('The environment response was not valid.');
             }
             environment.entries = data;
+            environment.loaded = true;
             environment.error = null;
         } catch (error) {
             if (requestId !== state.environmentRequest || state.environment !== environment) {
                 return;
             }
+            environment.loaded = false;
             environment.error = errorMessage(error);
         } finally {
             if (requestId === state.environmentRequest && state.environment === environment) {
@@ -3167,7 +3171,24 @@
             return;
         }
 
-        const name = refs.environmentName.value.trim();
+        const nameWasBlank = refs.environmentName.value.trim() === '';
+        if (nameWasBlank && environment.loaded !== true) {
+            environment.error = 'The saved variables could not be loaded, so enter a variable name to continue.';
+            renderEnvironment();
+            refs.environmentName.focus();
+            return;
+        }
+        const resolvedName = environmentUtils.resolveEnvironmentVariableName(
+            refs.environmentName.value,
+            environment.entries
+        );
+        if (resolvedName.defaultExists) {
+            environment.error = 'Enter a variable name. MAILBRIDGE_PROBE_PASSWORD is already saved and its value was not changed.';
+            renderEnvironment();
+            refs.environmentName.focus();
+            return;
+        }
+        const name = resolvedName.name;
         const value = refs.environmentValue.value;
         if (!ENVIRONMENT_NAME_PATTERN.test(name)) {
             environment.error = 'Use letters, digits and underscores for the variable name, starting with a letter or underscore.';
