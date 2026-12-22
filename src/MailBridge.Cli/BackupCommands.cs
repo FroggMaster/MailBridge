@@ -56,9 +56,9 @@ internal static class BackupCommands
         string[] args,
         CancellationToken cancellationToken)
     {
-        if (!TryParseArchiveArguments(args, allowIncludeSecrets: true, out string? archive, out bool force, out bool includeSecrets))
+        if (!TryParseArchiveArguments(args, allowIncludeSecrets: true, allowIncludeSettings: true, out string? archive, out bool force, out bool includeSecrets, out bool includeSettings))
         {
-            Console.Error.WriteLine("error: usage: backup create <archive.zip> [--force] [--include-secrets].");
+            Console.Error.WriteLine("error: usage: backup create <archive.zip> [--force] [--include-secrets] [--include-settings].");
             return ExitUsage;
         }
 
@@ -68,7 +68,7 @@ internal static class BackupCommands
         await store.InitializeAsync(cancellationToken).ConfigureAwait(false);
 
         BackupSummary summary = await manager
-            .CreateAsync(archive!, force, ApplicationServices.ProductVersion, cancellationToken, includeSecrets: includeSecrets)
+            .CreateAsync(archive!, force, ApplicationServices.ProductVersion, cancellationToken, includeSecrets: includeSecrets, includeSettings: includeSettings)
             .ConfigureAwait(false);
         BackupManifest manifest = summary.Manifest;
         Console.WriteLine("Backup written to " + summary.ArchivePath + " (" + FormatBytes(summary.ArchiveBytes) + ").");
@@ -102,6 +102,15 @@ internal static class BackupCommands
             }
         }
 
+        if (manifest.IncludesSettings)
+        {
+            Console.WriteLine("The archive includes the dashboard settings file (settings.json).");
+        }
+        else if (includeSettings)
+        {
+            Console.WriteLine("No settings.json exists in this data directory yet, so the archive does not include settings.");
+        }
+
         return ExitSuccess;
     }
 
@@ -112,7 +121,7 @@ internal static class BackupCommands
         string[] args,
         CancellationToken cancellationToken)
     {
-        if (!TryParseArchiveArguments(args, allowIncludeSecrets: false, out string? archive, out bool force, out _))
+        if (!TryParseArchiveArguments(args, allowIncludeSecrets: false, allowIncludeSettings: false, out string? archive, out bool force, out _, out _))
         {
             Console.Error.WriteLine("error: usage: backup restore <archive.zip> [--force].");
             return ExitUsage;
@@ -144,6 +153,12 @@ internal static class BackupCommands
         {
             Console.WriteLine(
                 "The archive's per-instance account secrets key replaced the local key, so stored environment variables from the backup are readable again.");
+        }
+
+        if (manifest.IncludesSettings)
+        {
+            Console.WriteLine(
+                "The archive's settings file replaced the local settings.json; the previous file is kept with the pre-restore data when one was made.");
         }
 
         Console.WriteLine(
@@ -179,19 +194,28 @@ internal static class BackupCommands
                 "The archive includes the per-instance account secrets key under secrets/account-secrets.key. Anyone with it can decrypt stored environment variables.");
         }
 
+        if (manifest.IncludesSettings)
+        {
+            Console.WriteLine(
+                "The archive includes the dashboard settings file under settings/settings.json. Restoring it replaces the target's settings.json.");
+        }
+
         return ExitSuccess;
     }
 
     private static bool TryParseArchiveArguments(
         string[] args,
         bool allowIncludeSecrets,
+        bool allowIncludeSettings,
         out string? archive,
         out bool force,
-        out bool includeSecrets)
+        out bool includeSecrets,
+        out bool includeSettings)
     {
         archive = null;
         force = false;
         includeSecrets = false;
+        includeSettings = false;
         foreach (string argument in args)
         {
             if (string.Equals(argument, "--force", StringComparison.OrdinalIgnoreCase))
@@ -201,6 +225,10 @@ internal static class BackupCommands
             else if (allowIncludeSecrets && string.Equals(argument, "--include-secrets", StringComparison.OrdinalIgnoreCase))
             {
                 includeSecrets = true;
+            }
+            else if (allowIncludeSettings && string.Equals(argument, "--include-settings", StringComparison.OrdinalIgnoreCase))
+            {
+                includeSettings = true;
             }
             else if (argument.StartsWith("--", StringComparison.Ordinal))
             {

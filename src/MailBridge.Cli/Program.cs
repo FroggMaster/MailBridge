@@ -265,7 +265,7 @@ internal static class Program
         writer.WriteLine("  mailbridge-cli sync [<address>] [--max <messages per folder>] [--days <initial window>]");
         writer.WriteLine("  mailbridge-cli login <address> [--headless]");
         writer.WriteLine("  mailbridge-cli code <email> <2facode>");
-        writer.WriteLine("  mailbridge-cli backup create <archive.zip> [--force] [--include-secrets]");
+        writer.WriteLine("  mailbridge-cli backup create <archive.zip> [--force] [--include-secrets] [--include-settings]");
         writer.WriteLine("  mailbridge-cli backup restore <archive.zip> [--force]");
         writer.WriteLine("  mailbridge-cli backup verify <archive.zip>");
         writer.WriteLine("  mailbridge-cli env list <address>");
@@ -281,6 +281,8 @@ internal static class Program
         writer.WriteLine("Backups leave out the per-instance account secrets key unless backup create is given --include-secrets;");
         writer.WriteLine("an archive with that key can decrypt stored environment variables, including the mail.com password, and restoring");
         writer.WriteLine("it replaces the local key so the archive's environment values are readable again.");
+        writer.WriteLine("Backups also leave out the dashboard settings file unless backup create is given --include-settings; restoring");
+        writer.WriteLine("an archive with that file replaces settings.json in the target data directory.");
         writer.WriteLine();
         writer.WriteLine("The local protocol password is read from " + PasswordEnvironmentVariable + " when set, otherwise prompted for.");
         writer.WriteLine("The env set value is read from " + EnvironmentCommands.ValueEnvironmentVariable + " when set, otherwise prompted for.");
