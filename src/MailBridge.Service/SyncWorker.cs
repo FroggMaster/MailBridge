@@ -239,18 +239,20 @@ public sealed class SyncWorker : BackgroundService
         try
         {
             PendingStateResult pendingStateResult = await PushPendingStatesAsync(account.Id, transport, cancellationToken).ConfigureAwait(false);
-            if (!pendingStateResult.Completed)
+            if (!pendingStateResult.Completed || pendingStateResult.Paused)
             {
-                return new SyncResult(
+                SyncResult pendingResult = new(
                     0,
                     0,
                     0,
                     0,
-                    pendingStateResult.Paused,
+                    pendingStateResult.Completed,
                     pendingStateResult.StopReason,
                     pendingStateResult.Paused,
                     pendingStateResult.RetryAfter,
                     pendingStateResult.FailureKey);
+                ApplyResultOutcome(account, pendingResult, quickPoll, passStartedUtc);
+                return pendingResult;
             }
 
             IReadOnlyList<string>? quickFolders = null;
@@ -290,61 +292,7 @@ public sealed class SyncWorker : BackgroundService
                 cancellationToken,
                 folder => _tracker.SetCurrentSyncFolder(account.Id, folder)).ConfigureAwait(false);
 
-            bool budgetPaused = result.Paused && result.RetryAfter is not null;
-            if (result.Completed && !budgetPaused)
-            {
-                _tracker.SetAuthentication(account.Id, "connected");
-                _tracker.SetError(account.Id, null);
-
-                // The last sync time is when the account last ran a pass to its end without an error, whether
-                // the pass finished the folder scan or paused at its message allowance; a pass cut short by a
-                // failure leaves it alone.
-                _tracker.SetLastSync(account.Id, DateTimeOffset.UtcNow);
-                if (!quickPoll)
-                {
-                    // A short poll must not speak for the other folders or move the shared window.
-                    // A paced backfill keeps the folders it did not finish so the dashboard can show them;
-                    // only a pass that finished its folders clears the list.
-                    _tracker.SetPendingFolders(account.Id, result.Paused ? result.PendingFolders ?? [] : []);
-                    if (!result.Paused)
-                    {
-                        _windows.Advance(account.Id, passStartedUtc);
-                    }
-                }
-
-                ReportRecovery(account);
-            }
-            else if (result.Completed && budgetPaused)
-            {
-                // A budget pause is not a successful pass. Keep the current error/state visible and
-                // let the scheduler honor RetryAfter instead of reporting a false recovery.
-                if (!quickPoll)
-                {
-                    _tracker.SetPendingFolders(account.Id, result.PendingFolders ?? []);
-                }
-            }
-            else
-            {
-                bool needsOperator = string.Equals(
-                    result.FailureKey,
-                    SyncFailureKeys.NeedsOperator,
-                    StringComparison.Ordinal);
-                if (needsOperator)
-                {
-                    // The provider or the browser asked for a person; the account waits for an operator
-                    // initiated sign-in (mailbridge-cli login) and no automatic re-login is attempted.
-                    _tracker.SetAuthentication(account.Id, "needs operator");
-                }
-
-                _tracker.SetError(account.Id, result.StopReason);
-                if (!quickPoll)
-                {
-                    _tracker.SetPendingFolders(account.Id, result.PendingFolders ?? []);
-                }
-
-                ReportFailure(account, result.StopReason, result.FailureKey);
-            }
-
+            ApplyResultOutcome(account, result, quickPoll, passStartedUtc);
             return result;
         }
         catch (OperationCanceledException)
@@ -363,6 +311,80 @@ public sealed class SyncWorker : BackgroundService
         }
     }
 
+    /// <summary>Applies a pass result to the account tracker and reports its outcome.</summary>
+    /// <param name="account">The account whose pass finished.</param>
+    /// <param name="result">The pass result.</param>
+    /// <param name="quickPoll">Whether the pass covered only the inbox and the Sent folder.</param>
+    /// <param name="passStartedUtc">When the pass started.</param>
+    private void ApplyResultOutcome(Account account, SyncResult result, bool quickPoll, DateTimeOffset passStartedUtc)
+    {
+        bool budgetPaused = result.Paused && result.RetryAfter is not null;
+        if (result.Completed && !budgetPaused)
+        {
+            _tracker.SetAuthentication(account.Id, "connected");
+            _tracker.SetError(account.Id, null);
+
+            // The last sync time is when the account last ran a pass to its end without an error, whether
+            // the pass finished the folder scan or paused at its message allowance; a pass cut short by a
+            // failure leaves it alone.
+            _tracker.SetLastSync(account.Id, DateTimeOffset.UtcNow);
+            if (!quickPoll)
+            {
+                // A short poll must not speak for the other folders or move the shared window.
+                // A paced backfill keeps the folders it did not finish so the dashboard can show them;
+                // only a pass that finished its folders clears the list.
+                _tracker.SetPendingFolders(account.Id, result.Paused ? result.PendingFolders ?? [] : []);
+                if (!result.Paused)
+                {
+                    _windows.Advance(account.Id, passStartedUtc);
+                }
+            }
+
+            ReportRecovery(account);
+        }
+        else if (result.Completed && budgetPaused)
+        {
+            // A budget pause is not a successful pass. Keep the current error/state visible and
+            // let the scheduler honor RetryAfter instead of reporting a false recovery.
+            if (!quickPoll)
+            {
+                _tracker.SetPendingFolders(account.Id, result.PendingFolders ?? []);
+            }
+        }
+        else
+        {
+            bool needsOperator = string.Equals(
+                result.FailureKey,
+                SyncFailureKeys.NeedsOperator,
+                StringComparison.Ordinal);
+            if (needsOperator)
+            {
+                // The provider or the browser asked for a person; the account waits for an operator
+                // initiated sign-in (mailbridge-cli login) and no automatic re-login is attempted.
+                _tracker.SetAuthentication(account.Id, "needs operator");
+            }
+
+            _tracker.SetError(account.Id, result.StopReason);
+            if (!quickPoll)
+            {
+                _tracker.SetPendingFolders(account.Id, result.PendingFolders ?? []);
+            }
+
+            ReportFailure(account, result.StopReason, result.FailureKey);
+        }
+    }
+
+    /// <summary>
+    /// Attempts to push every pending local read or flag change for an account to the provider.
+    /// </summary>
+    /// <param name="accountId">The account.</param>
+    /// <param name="transport">The account's transport.</param>
+    /// <param name="cancellationToken">Cancellation.</param>
+    /// <returns>
+    /// The outcome of the push. A failed or deferred change never stops the remaining pending changes
+    /// from being attempted, and pending values stay in the store until a later provider listing
+    /// echoes the requested state.
+    /// </returns>
     private async Task<PendingStateResult> PushPendingStatesAsync(
         Guid accountId,
         IProviderTransport transport,
@@ -374,59 +396,217 @@ public sealed class SyncWorker : BackgroundService
             .ListPendingMessageStatesAsync(accountId, PendingStateBatchSize, cancellationToken)
             .ConfigureAwait(false);
 
-        foreach (Message message in pendingMessages)
+        int attempted = 0;
+        int applied = 0;
+        int failed = 0;
+        int deferred = 0;
+        bool authenticationRequired = false;
+        string? authenticationReason = null;
+        string? failureReason = null;
+        TimeSpan? retryAfter = null;
+
+        void Record(PendingMutationResult outcome)
         {
-            try
+            if (outcome.Status == PendingMutationStatus.Applied)
             {
-                if (message.PendingRead is { } pendingRead)
+                applied++;
+                return;
+            }
+
+            if (outcome.Status == PendingMutationStatus.Throttled)
+            {
+                deferred++;
+                TimeSpan wait = outcome.RetryAfter ?? TimeSpan.FromSeconds(PausedRetrySeconds);
+                if (retryAfter is null || wait > retryAfter.Value)
                 {
-                    await transport.SetReadStateAsync(
-                        accountId,
-                        message.ProviderMessageId,
-                        pendingRead,
-                        cancellationToken).ConfigureAwait(false);
+                    retryAfter = wait;
                 }
 
-                if (message.PendingFlagged is { } pendingFlagged)
-                {
-                    await transport.SetFlaggedStateAsync(
-                        accountId,
-                        message.ProviderMessageId,
-                        pendingFlagged,
-                        cancellationToken).ConfigureAwait(false);
-                }
+                return;
             }
-            catch (ProviderAuthenticationRequiredException ex)
+
+            failed++;
+            if (outcome.Status == PendingMutationStatus.AuthenticationRequired)
             {
-                return new PendingStateResult(
-                    false,
-                    false,
-                    null,
-                    "The provider requires operator action while pushing a local message-state change: " + ex.Message,
-                    SyncFailureKeys.NeedsOperator);
+                authenticationRequired = true;
+                authenticationReason ??= outcome.Reason;
             }
-            catch (ProviderThrottledException ex)
+            else
             {
-                return new PendingStateResult(
-                    false,
-                    true,
-                    ex.RetryAfter,
-                    "The provider request budget deferred a local message-state change: " + ex.Message,
-                    null);
+                failureReason ??= outcome.Reason;
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+        }
+
+        foreach (Message message in pendingMessages)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (message.PendingRead is { } pendingRead)
             {
-                return new PendingStateResult(
-                    false,
-                    false,
-                    null,
-                    "Could not push a local message-state change: " + ex.Message,
-                    null);
+                attempted++;
+                Record(await PushPendingStateMutationAsync(
+                    accountId,
+                    message,
+                    "read",
+                    pendingRead,
+                    token => transport.SetReadStateAsync(accountId, message.ProviderMessageId, pendingRead, token),
+                    cancellationToken).ConfigureAwait(false));
             }
+
+            if (message.PendingFlagged is { } pendingFlagged)
+            {
+                attempted++;
+                Record(await PushPendingStateMutationAsync(
+                    accountId,
+                    message,
+                    "flagged",
+                    pendingFlagged,
+                    token => transport.SetFlaggedStateAsync(accountId, message.ProviderMessageId, pendingFlagged, token),
+                    cancellationToken).ConfigureAwait(false));
+            }
+        }
+
+        if (attempted > 0)
+        {
+            Dictionary<string, object?> properties = new()
+            {
+                ["accountId"] = accountId.ToString("N"),
+                ["attempted"] = attempted,
+                ["applied"] = applied,
+                ["failed"] = failed,
+                ["deferred"] = deferred,
+            };
+            string summary = "The pending message-state push for account " + accountId.ToString("N") + " attempted "
+                + attempted.ToString(CultureInfo.InvariantCulture) + " change(s): "
+                + applied.ToString(CultureInfo.InvariantCulture) + " applied, "
+                + failed.ToString(CultureInfo.InvariantCulture) + " failed, "
+                + deferred.ToString(CultureInfo.InvariantCulture) + " deferred.";
+            if (failed > 0 || deferred > 0)
+            {
+                MailBridgeLog.Warn("Sync", summary, properties);
+            }
+            else
+            {
+                MailBridgeLog.Debug("Sync", summary, properties);
+            }
+        }
+
+        if (authenticationRequired)
+        {
+            return new PendingStateResult(
+                false,
+                false,
+                null,
+                "The provider requires operator action while pushing a local message-state change: " + authenticationReason,
+                SyncFailureKeys.NeedsOperator);
+        }
+
+        if (failureReason is not null)
+        {
+            string reason = failed == 1
+                ? "Could not push a local message-state change: " + failureReason
+                : "Could not push " + failed.ToString(CultureInfo.InvariantCulture) + " local message-state changes: " + failureReason;
+            return new PendingStateResult(false, false, null, reason, null);
+        }
+
+        if (deferred > 0)
+        {
+            // A budget pause is not a failure. Report it as paused with a concrete wait so the
+            // scheduler honours it and the tracker does not report a false recovery.
+            return new PendingStateResult(
+                true,
+                true,
+                retryAfter ?? TimeSpan.FromSeconds(PausedRetrySeconds),
+                null,
+                null);
         }
 
         return new PendingStateResult(true, false, null, null, null);
     }
+
+    /// <summary>Attempts one pending local state change against the provider.</summary>
+    /// <param name="accountId">The account.</param>
+    /// <param name="message">The local message with the pending change.</param>
+    /// <param name="change">The name of the change, <c>read</c> or <c>flagged</c>.</param>
+    /// <param name="value">The requested value.</param>
+    /// <param name="push">The provider call.</param>
+    /// <param name="cancellationToken">Cancellation.</param>
+    /// <returns>The mutation outcome; provider failures are classified rather than thrown.</returns>
+    private static async Task<PendingMutationResult> PushPendingStateMutationAsync(
+        Guid accountId,
+        Message message,
+        string change,
+        bool value,
+        Func<CancellationToken, Task> push,
+        CancellationToken cancellationToken)
+    {
+        Dictionary<string, object?> properties = new()
+        {
+            ["accountId"] = accountId.ToString("N"),
+            ["messageId"] = message.Id.ToString("N"),
+            ["providerMessageId"] = message.ProviderMessageId,
+            ["change"] = change,
+            ["value"] = value,
+        };
+
+        MailBridgeLog.Debug(
+            "Sync",
+            "Pushing a local " + change + " change for message " + message.ProviderMessageId + " to the provider.",
+            properties);
+        try
+        {
+            await push(cancellationToken).ConfigureAwait(false);
+            MailBridgeLog.Debug(
+                "Sync",
+                "The provider accepted the local " + change + " change for message " + message.ProviderMessageId + ".",
+                properties);
+            return new PendingMutationResult(PendingMutationStatus.Applied, null, null);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (ProviderAuthenticationRequiredException ex)
+        {
+            MailBridgeLog.Warn(
+                "Sync",
+                "The provider requires operator action before the local " + change + " change for message "
+                + message.ProviderMessageId + " can be pushed: " + ex.Message,
+                properties);
+            return new PendingMutationResult(PendingMutationStatus.AuthenticationRequired, ex.Message, null);
+        }
+        catch (ProviderThrottledException ex)
+        {
+            MailBridgeLog.Info(
+                "Sync",
+                "The provider request budget deferred the local " + change + " change for message "
+                + message.ProviderMessageId + ": " + ex.Message,
+                properties);
+            return new PendingMutationResult(PendingMutationStatus.Throttled, ex.Message, ex.RetryAfter);
+        }
+        catch (Exception ex)
+        {
+            MailBridgeLog.Warn(
+                "Sync",
+                "The local " + change + " change for message " + message.ProviderMessageId + " could not be pushed: "
+                + ex.Message,
+                properties);
+            return new PendingMutationResult(PendingMutationStatus.Failed, ex.Message, null);
+        }
+    }
+
+    private enum PendingMutationStatus
+    {
+        Applied,
+        AuthenticationRequired,
+        Throttled,
+        Failed,
+    }
+
+    private readonly record struct PendingMutationResult(
+        PendingMutationStatus Status,
+        string? Reason,
+        TimeSpan? RetryAfter);
 
     private readonly record struct PendingStateResult(
         bool Completed,
