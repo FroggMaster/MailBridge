@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using MailBridge.Browser;
 using MailBridge.Core.Abstractions;
@@ -250,6 +251,7 @@ public static class SelfCheck
             RunMessageModelChecks(Check);
             RunHeaderConverterCheck(Check);
             RunRequestShapeChecks(Check);
+            RunListUrlChecks(Check);
             RunLoginStateChecks(Check);
             await RunRequestBudgetChecksAsync(Check, cancellationToken).ConfigureAwait(false);
             await RunTransportFactoryCheckAsync(Check).ConfigureAwait(false);
@@ -660,6 +662,60 @@ public static class SelfCheck
             ok
                 ? "MailComTransportFactory has the mailcom provider id and returns the same mailcom-web transport for repeated Create calls for one account"
                 : "MailComTransportFactory did not return the expected transport");
+    }
+
+    private static void RunListUrlChecks(Action<string, bool, string> check)
+    {
+        // A list request the application made while the Sent folder was open. The folder lives in the
+        // path as a base64 condition.
+        const string sentId = "1367497204113290862";
+        const string draftsId = "1367497204127397708";
+        const string userFolderId = "1400093318048751518";
+        string sentCondition = Convert.ToBase64String(Encoding.UTF8.GetBytes("condition=mail.folder.id.in:" + sentId)).TrimEnd('=');
+        string draftsCondition = Convert.ToBase64String(Encoding.UTF8.GetBytes("condition=mail.folder.id.in:" + draftsId)).TrimEnd('=');
+        BrowserObservedRequest observed = new(
+            0,
+            "POST",
+            "https://maillist.mail.com/Mailbox/Mails/" + sentCondition + "?offset=0&amount=50",
+            [],
+            "application/json",
+            "{\"aditionContext\":{\"section\":\"3c/folder\",\"tagid\":\"inline\"}}",
+            DateTimeOffset.UtcNow);
+        MailComProviderTransport.ListRequestTemplate template = MailComProviderTransport.ListRequestTemplate
+            .FromObserved(observed, draftsId, isFallback: false);
+
+        string draftsUrl = template.BuildUrl(0, draftsId, conditionPath: true);
+        bool conditionPathOk = draftsUrl.StartsWith(
+                "https://maillist.mail.com/Mailbox/Mails/" + draftsCondition + "?",
+                StringComparison.Ordinal)
+            && !draftsUrl.Contains(sentCondition, StringComparison.Ordinal)
+            && draftsUrl.Contains("folderTypeOrId=" + draftsId, StringComparison.Ordinal);
+        check(
+            "list.url.folder-condition-path",
+            conditionPathOk,
+            conditionPathOk
+                ? "a request observed on Sent is rebuilt for Drafts with the Drafts condition in the path"
+                : "the condition path still names the observed folder: " + draftsUrl);
+
+        string userFolderUrl = template.BuildUrl(0, userFolderId, conditionPath: false);
+        bool queryPathOk = userFolderUrl.StartsWith("https://maillist.mail.com/Mailbox/Mail?", StringComparison.Ordinal)
+            && userFolderUrl.Contains("folderTypeOrId=" + userFolderId, StringComparison.Ordinal);
+        check(
+            "list.url.folder-query-path",
+            queryPathOk,
+            queryPathOk
+                ? "a request observed on Sent is rebuilt for a user folder on the plain path with the folder in the query"
+                : "the plain path or the folder key is wrong: " + userFolderUrl);
+
+        string pageThree = template.BuildUrl(2, draftsId, conditionPath: true);
+        bool pagingOk = pageThree.Contains("offset=100&", StringComparison.Ordinal)
+            && draftsUrl.Contains("offset=0&", StringComparison.Ordinal);
+        check(
+            "list.url.page-offset",
+            pagingOk,
+            pagingOk
+                ? "the offset follows the page number for a condition path request"
+                : "the offset does not follow the page number: " + pageThree);
     }
 
     private static void RunLoginStateChecks(Action<string, bool, string> check)

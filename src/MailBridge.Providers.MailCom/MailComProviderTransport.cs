@@ -148,13 +148,73 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
                 });
         }
 
-        ListRequestTemplate template = await ResolveListTemplateAsync(accountId, providerFolderId, cancellationToken).ConfigureAwait(false);
-        string token = await GetTokenAsync(accountId, ScopeMailboxRead, cancellationToken).ConfigureAwait(false);
-        string bodyText = template.BuildBody(page);
         AccountState listState = GetAccountState(accountId);
-        string folderKey = providerFolderId;
-        if (listState.FolderCatalog.TryGetValue(providerFolderId, out ProviderFolder? catalogFolder))
+        (string folderKey, bool conditionPath, bool virtualFolder) = ResolveFolderRequest(providerFolderId, listState);
+
+        for (int attempt = 0; attempt < 2; attempt++)
         {
+            ListRequestTemplate template = await ResolveListTemplateAsync(accountId, providerFolderId, cancellationToken).ConfigureAwait(false);
+            string token = await GetTokenAsync(accountId, ScopeMailboxRead, cancellationToken).ConfigureAwait(false);
+            string bodyText = template.BuildBody(page);
+            string requestUrl = template.BuildUrl(page, folderKey, conditionPath);
+            using HttpRequestMessage request = template.CreateRequest(token, bodyText, requestUrl);
+            using HttpResponseMessage response = await SendWithBudgetAsync(
+                accountId,
+                request,
+                RequestKind.SteadyState,
+                "list messages",
+                cancellationToken).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+            {
+                ThrowForUnexpectedStatus(response, "list messages");
+            }
+
+            byte[] body = await ReadBodyBytesAsync(response, "list messages", cancellationToken).ConfigureAwait(false);
+            ProviderMessagePage listed = ParseModel<MailComMailListResponse, ProviderMessagePage>(
+                body,
+                "list messages",
+                model => BuildMessagePage(model, providerFolderId, page));
+
+            // Every message the provider lists carries the folder it lives in. A page that names a
+            // different folder must never be stored under this one, so the cached request shape is
+            // dropped and the page is requested again once.
+            string? foreignFolder = virtualFolder ? null : FirstForeignFolder(listed, providerFolderId);
+            if (foreignFolder is null)
+            {
+                return listed;
+            }
+
+            listState.FolderTemplates.TryRemove(providerFolderId, out _);
+            MailBridgeLog.Warn(
+                "MailCom",
+                "The provider listed folder " + foreignFolder + " when folder " + providerFolderId
+                + " was requested; discarding the cached request shape and asking again.",
+                new Dictionary<string, object?>
+                {
+                    ["folderId"] = providerFolderId,
+                    ["listedFolderId"] = foreignFolder,
+                });
+        }
+
+        throw new MailComTemporaryException(
+            "The mail.com API listed messages of another folder for folder " + providerFolderId + ".");
+    }
+
+    /// <summary>Works out how the provider's message list request addresses a folder.</summary>
+    /// <param name="providerFolderId">The folder to list.</param>
+    /// <param name="state">The account state with the folder catalogue.</param>
+    /// <returns>
+    /// The folder key for the query, whether the system folder path condition is used, and whether the
+    /// folder is a virtual view, whose messages carry the identifier of the folder they really live in.
+    /// </returns>
+    private static (string FolderKey, bool ConditionPath, bool VirtualFolder) ResolveFolderRequest(string providerFolderId, AccountState state)
+    {
+        string folderKey = providerFolderId;
+        bool conditionPath = false;
+        bool virtualFolder = false;
+        if (state.FolderCatalog.TryGetValue(providerFolderId, out ProviderFolder? catalogFolder))
+        {
+            virtualFolder = catalogFolder.Virtual;
             if (string.Equals(catalogFolder.Type, "INBOX", StringComparison.OrdinalIgnoreCase))
             {
                 folderKey = "INBOX";
@@ -163,26 +223,33 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
             {
                 folderKey = catalogFolder.Type;
             }
+            else if (!string.Equals(catalogFolder.Type, "USER_DEFINED", StringComparison.OrdinalIgnoreCase))
+            {
+                // The provider selects its other system folders, such as Sent and Drafts, with a
+                // condition on the folder identifier in the request path rather than a query key.
+                conditionPath = true;
+            }
         }
 
-        string requestUrl = template.BuildUrl(page, folderKey);
-        using HttpRequestMessage request = template.CreateRequest(token, bodyText, requestUrl);
-        using HttpResponseMessage response = await SendWithBudgetAsync(
-            accountId,
-            request,
-            RequestKind.SteadyState,
-            "list messages",
-            cancellationToken).ConfigureAwait(false);
-        if (!response.IsSuccessStatusCode)
+        return (folderKey, conditionPath, virtualFolder);
+    }
+
+    /// <summary>Finds the first message that names a folder other than the requested one.</summary>
+    /// <param name="page">The listed page.</param>
+    /// <param name="providerFolderId">The folder that was requested.</param>
+    /// <returns>The other folder identifier, or null when every message is from the requested folder.</returns>
+    private static string? FirstForeignFolder(ProviderMessagePage page, string providerFolderId)
+    {
+        foreach (ProviderMessage message in page.Messages)
         {
-            ThrowForUnexpectedStatus(response, "list messages");
+            if (!string.IsNullOrEmpty(message.ProviderFolderId)
+                && !string.Equals(message.ProviderFolderId, providerFolderId, StringComparison.Ordinal))
+            {
+                return message.ProviderFolderId;
+            }
         }
 
-        byte[] body = await ReadBodyBytesAsync(response, "list messages", cancellationToken).ConfigureAwait(false);
-        return ParseModel<MailComMailListResponse, ProviderMessagePage>(
-            body,
-            "list messages",
-            model => BuildMessagePage(model, providerFolderId, page));
+        return null;
     }
 
     /// <inheritdoc />
@@ -1529,6 +1596,8 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
                             ["folderId"] = providerFolderId,
                             ["section"] = observed.Section ?? string.Empty,
                             ["tagId"] = observed.TagId ?? string.Empty,
+                            ["observedPath"] = ListRequestTemplate.PathOf(click.Request.Url),
+                            ["observedFolder"] = ListRequestTemplate.FolderParameterOf(click.Request.Url),
                         });
                     return observed;
                 }
@@ -1941,9 +2010,42 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
 
     private sealed record CachedAuthorization(string Path, DateTimeOffset ObservedAtUtc);
 
-    private sealed class ListRequestTemplate
+    internal sealed class ListRequestTemplate
     {
         public const string SidebarKey = "sidebar";
+        private const string MailListPath = "/Mailbox/Mail";
+        private const string ConditionPathPrefix = "/Mailbox/Mails/";
+
+        /// <summary>The path of an observed request URL, for the diagnosis log.</summary>
+        /// <param name="url">The observed URL.</param>
+        /// <returns>The path, or an empty string when the URL is not absolute.</returns>
+        public static string PathOf(string? url)
+        {
+            return Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) ? uri.AbsolutePath : string.Empty;
+        }
+
+        /// <summary>The folder parameter of an observed request URL, for the diagnosis log.</summary>
+        /// <param name="url">The observed URL.</param>
+        /// <returns>The folder value, or an empty string when the URL carries none.</returns>
+        public static string FolderParameterOf(string? url)
+        {
+            if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) || string.IsNullOrEmpty(uri.Query))
+            {
+                return string.Empty;
+            }
+
+            foreach (string pair in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+            {
+                int equals = pair.IndexOf('=', StringComparison.Ordinal);
+                string key = equals >= 0 ? pair[..equals] : pair;
+                if (key.Contains("folder", StringComparison.OrdinalIgnoreCase))
+                {
+                    return equals >= 0 ? Uri.UnescapeDataString(pair[(equals + 1)..]) : string.Empty;
+                }
+            }
+
+            return string.Empty;
+        }
 
         public string ProviderFolderId { get; init; } = string.Empty;
 
@@ -2038,20 +2140,42 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
             return BodyTemplate;
         }
 
-        public string BuildUrl(int page, string folderKey)
+        public string BuildUrl(int page, string folderKey, bool conditionPath)
         {
             // The observed URL carries the folder, the paging window, the ordering and a cache buster. The
             // page, the folder and the cache buster are rebuilt for every request so that paging past the
             // first page actually advances and a replay never looks like a cached duplicate.
+            //
+            // System folders other than the inbox are selected with a base64 condition in the path
+            // (condition=mail.folder.id.in:<id>). The observed path names the folder the request was
+            // observed on, so it is rebuilt for the folder being requested as well.
             string baseUrl = string.IsNullOrWhiteSpace(RequestUrl) ? MailListUrl : RequestUrl;
-            int queryStart = baseUrl.IndexOf('?', StringComparison.Ordinal);
-            string path = queryStart >= 0 ? baseUrl[..queryStart] : baseUrl;
+            Uri.TryCreate(baseUrl, UriKind.Absolute, out Uri? observed);
+            string origin = observed?.GetLeftPart(UriPartial.Authority) ?? "https://maillist.mail.com";
+            string observedPath = observed?.AbsolutePath ?? MailListPath;
+            string path;
+            if (conditionPath)
+            {
+                path = origin + ConditionPathPrefix + FolderCondition(folderKey);
+            }
+            else
+            {
+                bool observedCondition = observedPath.StartsWith(ConditionPathPrefix, StringComparison.OrdinalIgnoreCase);
+                path = origin + (observedCondition || observedPath.Length == 0 ? MailListPath : observedPath);
+            }
+
             return path
                 + "?folderTypeOrId=" + Uri.EscapeDataString(folderKey)
                 + "&offset=" + (page * PageSize).ToString(CultureInfo.InvariantCulture)
                 + "&amount=" + PageSize.ToString(CultureInfo.InvariantCulture)
                 + "&orderBy=" + Uri.EscapeDataString("INTERNALDATE DESC")
                 + "&no_cache=" + NoCacheToken();
+        }
+
+        private static string FolderCondition(string folderKey)
+        {
+            string condition = "condition=mail.folder.id.in:" + folderKey;
+            return Convert.ToBase64String(Encoding.UTF8.GetBytes(condition)).TrimEnd('=');
         }
 
         public HttpRequestMessage CreateRequest(string token, string body, string? requestUrl = null)
