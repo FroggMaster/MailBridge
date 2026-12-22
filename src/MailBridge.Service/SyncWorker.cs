@@ -237,7 +237,9 @@ public sealed class SyncWorker : BackgroundService
                 if (!quickPoll)
                 {
                     // A short poll must not speak for the other folders or move the shared window.
-                    _tracker.SetPendingFolders(account.Id, []);
+                    // A paced backfill keeps the folders it did not finish so the dashboard can show them;
+                    // only a pass that finished its folders clears the list.
+                    _tracker.SetPendingFolders(account.Id, result.Paused ? result.PendingFolders ?? [] : []);
                     if (!result.Paused)
                     {
                         _windows.Advance(account.Id, passStartedUtc);

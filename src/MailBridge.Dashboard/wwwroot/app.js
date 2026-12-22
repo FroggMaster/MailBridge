@@ -754,31 +754,65 @@
         return stat;
     }
 
+    function folderSyncProgress(folder, pending) {
+        const name = String(folder.name || folder.fullName || 'Folder');
+        const fullName = String(folder.fullName || name);
+        const stored = Number(folder.storedMessages);
+        const hasStored = Number.isFinite(stored);
+        const providerTotal = isKnownNumber(folder.providerTotal) ? Number(folder.providerTotal) : null;
+        const fetching = pending.has(fullName);
+
+        if (providerTotal !== null) {
+            const ratio = `${formatCount(hasStored ? stored : 0)} / ${formatCount(providerTotal)}`;
+            return fetching ? `${name}: ${ratio} (still fetching)` : `${name}: ${ratio}`;
+        }
+        if (fetching) {
+            return hasStored
+                ? `${name}: ${formatCount(stored)} stored (still fetching)`
+                : `${name}: still fetching`;
+        }
+        return hasStored ? `${name}: ${formatCount(stored)} stored` : `${name}: count unavailable`;
+    }
+
     function accountMessageStats(account) {
         const details = [];
-        const hasInboxTotal = isKnownNumber(account.inboxTotal);
         const stored = isKnownNumber(account.messagesStored) ? account.messagesStored : null;
-        const pending = Array.isArray(account.pendingFolders) ? account.pendingFolders : [];
+        const pendingNames = Array.isArray(account.pendingFolders)
+            ? Array.from(new Set(account.pendingFolders.map(String).filter(Boolean)))
+            : [];
+        const pending = new Set(pendingNames);
+        const folders = (Array.isArray(account.folderDetails) ? account.folderDetails : [])
+            .filter((folder) => folder && folder.isVirtual !== true);
+        const knownFolders = new Set();
 
         // The headline is the number of messages the account holds, which is what the archive has
-        // and what the local mail server serves. It grows when mail arrives and when a backfill
-        // learns of mail the provider's counters do not count.
-        if (hasInboxTotal) {
-            details.push(`Provider INBOX: ${formatCount(account.inboxTotal)}`);
-        }
-        if (pending.length > 0) {
-            details.push(`Still fetching: ${pending.join(', ')}`);
-        } else if (isKnownNumber(account.remainingToSync)) {
+        // and what the local mail server serves. Per-folder progress sits below it, with a ratio
+        // only where the provider's count for that folder is known.
+        folders.forEach((folder) => {
+            knownFolders.add(String(folder.fullName || folder.name || 'Folder'));
+            details.push(folderSyncProgress(folder, pending));
+        });
+
+        // A pass can stop before a pending folder has been stored, so name those folders directly
+        // instead of inventing a progress ratio for them.
+        pendingNames.forEach((name) => {
+            if (!knownFolders.has(name)) {
+                details.push(`${name}: still fetching`);
+            }
+        });
+
+        if (details.length === 0 && isKnownNumber(account.remainingToSync)) {
             details.push(account.remainingToSync > 0
                 ? `${formatCount(account.remainingToSync)} left to sync`
                 : 'Nothing left to sync');
         }
 
         const differing = differingFolderNames([account]);
-        const title = details.join('. ') + '.'
-            + (differing.length > 0 && stored !== null
-                ? ' The counts differ for ' + differing.join(', ') + '.'
-                : '');
+        const titleParts = details.slice();
+        if (differing.length > 0 && stored !== null) {
+            titleParts.push(`The counts differ for ${differing.join(', ')}`);
+        }
+        const title = titleParts.length > 0 ? `${titleParts.join('. ')}.` : '';
 
         return {
             label: 'Messages in the mailbox',
