@@ -17,6 +17,7 @@ namespace MailBridge.Service;
 public sealed class SyncWorker : BackgroundService
 {
     private const int MessagesPerFolderPerPass = 200;
+    private const int PendingStateBatchSize = 100;
     private const int PausedRetrySeconds = 20;
 
     private readonly RuntimeState _runtime;
@@ -237,6 +238,21 @@ public sealed class SyncWorker : BackgroundService
 
         try
         {
+            PendingStateResult pendingStateResult = await PushPendingStatesAsync(account.Id, transport, cancellationToken).ConfigureAwait(false);
+            if (!pendingStateResult.Completed)
+            {
+                return new SyncResult(
+                    0,
+                    0,
+                    0,
+                    0,
+                    pendingStateResult.Paused,
+                    pendingStateResult.StopReason,
+                    pendingStateResult.Paused,
+                    pendingStateResult.RetryAfter,
+                    pendingStateResult.FailureKey);
+            }
+
             IReadOnlyList<string>? quickFolders = null;
             if (quickPoll)
             {
@@ -346,6 +362,78 @@ public sealed class SyncWorker : BackgroundService
             _tracker.SetCurrentSyncFolder(account.Id, null);
         }
     }
+
+    private async Task<PendingStateResult> PushPendingStatesAsync(
+        Guid accountId,
+        IProviderTransport transport,
+        CancellationToken cancellationToken)
+    {
+        // The provider call is only an attempt. Pending values are deliberately retained until a
+        // later provider listing echoes the requested state.
+        IReadOnlyList<Message> pendingMessages = await _runtime.Store
+            .ListPendingMessageStatesAsync(accountId, PendingStateBatchSize, cancellationToken)
+            .ConfigureAwait(false);
+
+        foreach (Message message in pendingMessages)
+        {
+            try
+            {
+                if (message.PendingRead is { } pendingRead)
+                {
+                    await transport.SetReadStateAsync(
+                        accountId,
+                        message.ProviderMessageId,
+                        pendingRead,
+                        cancellationToken).ConfigureAwait(false);
+                }
+
+                if (message.PendingFlagged is { } pendingFlagged)
+                {
+                    await transport.SetFlaggedStateAsync(
+                        accountId,
+                        message.ProviderMessageId,
+                        pendingFlagged,
+                        cancellationToken).ConfigureAwait(false);
+                }
+            }
+            catch (ProviderAuthenticationRequiredException ex)
+            {
+                return new PendingStateResult(
+                    false,
+                    false,
+                    null,
+                    "The provider requires operator action while pushing a local message-state change: " + ex.Message,
+                    SyncFailureKeys.NeedsOperator);
+            }
+            catch (ProviderThrottledException ex)
+            {
+                return new PendingStateResult(
+                    false,
+                    true,
+                    ex.RetryAfter,
+                    "The provider request budget deferred a local message-state change: " + ex.Message,
+                    null);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                return new PendingStateResult(
+                    false,
+                    false,
+                    null,
+                    "Could not push a local message-state change: " + ex.Message,
+                    null);
+            }
+        }
+
+        return new PendingStateResult(true, false, null, null, null);
+    }
+
+    private readonly record struct PendingStateResult(
+        bool Completed,
+        bool Paused,
+        TimeSpan? RetryAfter,
+        string? StopReason,
+        string? FailureKey);
 
     /// <summary>
     /// Reports a failed pass. The first failure is logged as an error and a failure that repeats

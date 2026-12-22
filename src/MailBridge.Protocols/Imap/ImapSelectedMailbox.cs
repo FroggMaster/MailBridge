@@ -262,9 +262,9 @@ internal sealed class ImapSelectedMailbox
             return message with
             {
                 IsRead = newSeen,
-                PendingRead = newSeen,
+                PendingRead = newSeen != seen ? newSeen : message.PendingRead,
                 IsFlagged = newFlagged,
-                PendingFlagged = newFlagged,
+                PendingFlagged = newFlagged != flagged ? newFlagged : message.PendingFlagged,
             };
         }
 

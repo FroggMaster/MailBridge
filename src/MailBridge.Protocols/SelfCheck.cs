@@ -450,6 +450,7 @@ public static class SelfCheck
                 !silentStoreResponses.Any(line => line.StartsWith("* ", StringComparison.Ordinal))
                 && silentStoreResponses.Any(line => line == "c12 OK STORE completed")
                 && messageTwo.IsFlagged
+                && messageTwo.PendingRead is null
                 && messageTwo.PendingFlagged == true,
                 "STORE +FLAGS.SILENT changed \\Flagged without an untagged FETCH response.");
 
@@ -1342,6 +1343,25 @@ public static class SelfCheck
             }
         }
 
+        public Task<IReadOnlyList<Message>> ListPendingMessageStatesAsync(
+            Guid accountId,
+            int limit,
+            CancellationToken cancellationToken)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(limit);
+            lock (_gate)
+            {
+                return Task.FromResult<IReadOnlyList<Message>>([.. _messages
+                    .Where(message => message.AccountId == accountId
+                        && !message.IsLocallyDeleted
+                        && (message.PendingRead is not null || message.PendingFlagged is not null)
+                        && _folders.Any(folder => folder.Id == message.FolderId && folder.AccountId == accountId))
+                    .OrderBy(static message => message.FirstSeenUtc.ToUniversalTime())
+                    .ThenBy(static message => message.Id.ToString("D", CultureInfo.InvariantCulture), StringComparer.Ordinal)
+                    .Take(limit)]);
+            }
+        }
+
         public Task<Message?> FindMessageAsync(Guid folderId, string providerMessageId, CancellationToken cancellationToken)
         {
             lock (_gate)
@@ -1396,6 +1416,43 @@ public static class SelfCheck
             }
 
             return Task.CompletedTask;
+        }
+
+        public Task<bool> ReconcileProviderMessageStateAsync(
+            Guid messageId,
+            bool providerRead,
+            bool providerFlagged,
+            CancellationToken cancellationToken)
+        {
+            lock (_gate)
+            {
+                int index = _messages.FindIndex(existing => existing.Id == messageId);
+                if (index < 0)
+                {
+                    return Task.FromResult(false);
+                }
+
+                Message current = _messages[index];
+                bool changed = false;
+                if (current.PendingRead is null || current.PendingRead == providerRead)
+                {
+                    changed |= current.IsRead != providerRead || current.PendingRead is not null;
+                    current = current with { IsRead = providerRead, PendingRead = null };
+                }
+
+                if (current.PendingFlagged is null || current.PendingFlagged == providerFlagged)
+                {
+                    changed |= current.IsFlagged != providerFlagged || current.PendingFlagged is not null;
+                    current = current with { IsFlagged = providerFlagged, PendingFlagged = null };
+                }
+
+                if (changed)
+                {
+                    _messages[index] = current with { LastSeenUtc = DateTimeOffset.UtcNow };
+                }
+
+                return Task.FromResult(changed);
+            }
         }
 
         public Task<IReadOnlyList<Attachment>> ListAttachmentsAsync(Guid messageId, CancellationToken cancellationToken)

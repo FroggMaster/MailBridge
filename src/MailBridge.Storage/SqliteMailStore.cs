@@ -34,6 +34,13 @@ public sealed class SqliteMailStore : IMailStore
         + "ingest_state, fidelity, content_hash, envelope, body_structure, is_locally_deleted, "
         + "first_seen_utc, last_seen_utc";
 
+    private const string MessageColumnsAliased =
+        "m.id, m.account_id, m.folder_id, m.provider_message_id, m.local_uid, m.subject, m.from_address, "
+        + "m.to_addresses_json, m.cc_addresses_json, m.bcc_addresses_json, m.reply_to, m.message_id_header, "
+        + "m.date_utc, m.internal_date_utc, m.size_bytes, m.is_read, m.is_flagged, m.pending_read, m.pending_flagged, "
+        + "m.ingest_state, m.fidelity, m.content_hash, m.envelope, m.body_structure, m.is_locally_deleted, "
+        + "m.first_seen_utc, m.last_seen_utc";
+
     private const string AttachmentColumns =
         "id, message_id, provider_attachment_id, file_name, content_type, size_bytes, content_id, "
         + "is_inline, content_hash";
@@ -640,6 +647,37 @@ public sealed class SqliteMailStore : IMailStore
     }
 
     /// <inheritdoc/>
+    public Task<IReadOnlyList<Message>> ListPendingMessageStatesAsync(Guid accountId, int limit, CancellationToken cancellationToken)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(limit);
+        return RunAsync<IReadOnlyList<Message>>(
+            "ListPendingMessageStatesAsync",
+            async (connection, ct) =>
+            {
+                await using SqliteCommand command = CreateCommand(
+                    connection,
+                    null,
+                    "SELECT " + MessageColumnsAliased + " FROM messages m "
+                    + "JOIN folders f ON f.id = m.folder_id "
+                    + "WHERE m.account_id = @account_id AND f.account_id = @account_id "
+                    + "AND m.is_locally_deleted = 0 "
+                    + "AND (m.pending_read IS NOT NULL OR m.pending_flagged IS NOT NULL) "
+                    + "ORDER BY m.first_seen_utc, m.id LIMIT @limit;");
+                Bind(command, "@account_id", FormatId(accountId));
+                Bind(command, "@limit", limit);
+                await using SqliteDataReader reader = await command.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                List<Message> messages = [];
+                while (await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    messages.Add(ReadMessage(reader));
+                }
+
+                return messages;
+            },
+            cancellationToken);
+    }
+
+    /// <inheritdoc/>
     public Task<Message?> FindMessageAsync(Guid folderId, string providerMessageId, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(providerMessageId);
@@ -927,6 +965,38 @@ public sealed class SqliteMailStore : IMailStore
                 }
 
                 return messages;
+            },
+            cancellationToken);
+    }
+
+    /// <inheritdoc/>
+    public Task<bool> ReconcileProviderMessageStateAsync(
+        Guid messageId,
+        bool providerRead,
+        bool providerFlagged,
+        CancellationToken cancellationToken)
+    {
+        return RunAsync(
+            "ReconcileProviderMessageStateAsync",
+            async (connection, ct) =>
+            {
+                await using SqliteCommand command = CreateCommand(
+                    connection,
+                    null,
+                    """
+                    UPDATE messages
+                    SET is_read = CASE WHEN pending_read IS NULL OR pending_read = @provider_read THEN @provider_read ELSE is_read END,
+                        pending_read = CASE WHEN pending_read IS NULL OR pending_read = @provider_read THEN NULL ELSE pending_read END,
+                        is_flagged = CASE WHEN pending_flagged IS NULL OR pending_flagged = @provider_flagged THEN @provider_flagged ELSE is_flagged END,
+                        pending_flagged = CASE WHEN pending_flagged IS NULL OR pending_flagged = @provider_flagged THEN NULL ELSE pending_flagged END,
+                        last_seen_utc = @last_seen_utc
+                    WHERE id = @id;
+                    """);
+                Bind(command, "@id", FormatId(messageId));
+                Bind(command, "@provider_read", ToDbValue(providerRead));
+                Bind(command, "@provider_flagged", ToDbValue(providerFlagged));
+                Bind(command, "@last_seen_utc", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+                return await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false) > 0;
             },
             cancellationToken);
     }

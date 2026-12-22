@@ -290,6 +290,16 @@ internal static class SelfCheck
                 && reloaded.PendingFlagged is null
                 && reloaded.LocalUid == 500
                 && reloaded.Subject == "Self check message updated");
+            IReadOnlyList<Message> pendingStates = await store
+                .ListPendingMessageStatesAsync(account.Id, 10, cancellationToken)
+                .ConfigureAwait(false);
+            Check(
+                "pending message states are listed for the account",
+                pendingStates.Count == 1 && pendingStates[0].Id == stored.Id && pendingStates[0].PendingRead == true);
+            Check(
+                "provider state echo clears the matching pending state",
+                await store.ReconcileProviderMessageStateAsync(stored.Id, true, false, cancellationToken).ConfigureAwait(false)
+                && (await store.FindMessageAsync(archive.Id, "provider-message-1", cancellationToken).ConfigureAwait(false))?.PendingRead is null);
             Check(
                 "read state change lowers the unread count",
                 await store.CountUnreadMessagesAsync(archive.Id, cancellationToken).ConfigureAwait(false) == 0);

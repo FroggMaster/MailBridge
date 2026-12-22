@@ -47,6 +47,13 @@ public interface IMailStore
     /// <summary>Counts the unread messages of a folder that are not locally deleted.</summary>
     Task<int> CountUnreadMessagesAsync(Guid folderId, CancellationToken cancellationToken);
 
+    /// <summary>Lists the non-deleted messages of an account that have a pending read or flagged change, oldest first.</summary>
+    /// <param name="accountId">The account whose messages are listed.</param>
+    /// <param name="limit">The maximum number of messages.</param>
+    /// <param name="cancellationToken">Cancellation.</param>
+    /// <returns>The messages with pending changes, ordered by first seen time and identifier.</returns>
+    Task<IReadOnlyList<Message>> ListPendingMessageStatesAsync(Guid accountId, int limit, CancellationToken cancellationToken);
+
     /// <summary>Finds a message by the provider's identifier within a folder.</summary>
     Task<Message?> FindMessageAsync(Guid folderId, string providerMessageId, CancellationToken cancellationToken);
 
@@ -58,6 +65,13 @@ public interface IMailStore
 
     /// <summary>Updates the stored state of a message.</summary>
     Task UpdateMessageAsync(Message message, CancellationToken cancellationToken);
+
+    /// <summary>Reconciles provider read and flag state without overwriting newer pending local changes.</summary>
+    Task<bool> ReconcileProviderMessageStateAsync(
+        Guid messageId,
+        bool providerRead,
+        bool providerFlagged,
+        CancellationToken cancellationToken);
 
     /// <summary>Lists the attachments of a message.</summary>
     Task<IReadOnlyList<Attachment>> ListAttachmentsAsync(Guid messageId, CancellationToken cancellationToken);

@@ -441,14 +441,19 @@ public sealed class SyncEngine
                     continue;
                 }
 
-                if (existingMessage.IsRead != providerMessage.IsRead && existingMessage.PendingRead is null)
+                bool stateMayChange =
+                    (existingMessage.PendingRead is null && existingMessage.IsRead != providerMessage.IsRead)
+                    || existingMessage.PendingRead == providerMessage.IsRead
+                    || (existingMessage.PendingFlagged is null && existingMessage.IsFlagged != providerMessage.IsFlagged)
+                    || existingMessage.PendingFlagged == providerMessage.IsFlagged;
+                if (stateMayChange
+                    // Reconciliation clears a pending local value only when the provider echoes it.
+                    && await _store.ReconcileProviderMessageStateAsync(
+                        existingMessage.Id,
+                        providerMessage.IsRead,
+                        providerMessage.IsFlagged,
+                        cancellationToken).ConfigureAwait(false))
                 {
-                    await _store.UpdateMessageAsync(existingMessage with { IsRead = providerMessage.IsRead, LastSeenUtc = DateTimeOffset.UtcNow }, cancellationToken).ConfigureAwait(false);
-                    updated++;
-                }
-                else if (existingMessage.IsFlagged != providerMessage.IsFlagged && existingMessage.PendingFlagged is null)
-                {
-                    await _store.UpdateMessageAsync(existingMessage with { IsFlagged = providerMessage.IsFlagged, LastSeenUtc = DateTimeOffset.UtcNow }, cancellationToken).ConfigureAwait(false);
                     updated++;
                 }
             }
