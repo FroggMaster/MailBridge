@@ -224,7 +224,6 @@ internal sealed class SettingsManager
             }
 
             Recompute();
-            MailBridgeLog.MinimumLevel = _logLevel;
         }
     }
 
