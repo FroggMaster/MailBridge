@@ -112,6 +112,56 @@ launches the dashboard and waits for it to become ready; the dashboard starts
 the synchronization service. The stop script requests a clean service shutdown
 and then stops the dashboard.
 
+### Run as an operating-system service
+
+The synchronization service supports Windows Services and systemd. Running the
+service directly starts synchronization, IMAP, and SMTP without opening the
+dashboard.
+
+On Windows, run PowerShell as Administrator and register the built executable:
+
+```powershell
+sc.exe create MailBridge `
+  binPath= "`"D:\Projects\MailBridge\src\MailBridge.Service\bin\Release\net10.0\mailbridge.exe`" --data-dir `"C:\Users\YourName\AppData\Local\MailBridge`"" `
+  start= auto `
+  DisplayName= "MailBridge"
+
+sc.exe start MailBridge
+```
+
+Use `sc.exe stop MailBridge` and `sc.exe delete MailBridge` to stop or remove
+the service. Replace the executable and data-directory paths with the paths
+used on the host.
+
+On Linux, create `/etc/systemd/system/mailbridge.service`:
+
+```ini
+[Unit]
+Description=MailBridge synchronization service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+ExecStart=/path/to/mailbridge --data-dir /var/lib/mailbridge
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Then enable and start it:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now mailbridge
+sudo systemctl status mailbridge
+```
+
+The dashboard remains optional and can be started separately when management
+or status views are needed.
+
 An optional foreground synchronization can be started with:
 
 ```powershell
