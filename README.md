@@ -68,8 +68,12 @@ dotnet build -c Release
 The default data directory is `%LOCALAPPDATA%\MailBridge` on Windows and
 `$XDG_DATA_HOME/mailbridge` (or `~/.local/share/mailbridge`) on Linux. Every
 command below accepts `--data-dir <dir>` to use another directory; the
-environment variable `MAILBRIDGE_DATA_DIR` sets it too. Use the same data
-directory for the CLI and the service.
+environment variable `MAILBRIDGE_DATA_DIR` sets it too. When neither is given,
+a per-user pointer file written by the dashboard's **Move data directory**
+action (`%APPDATA%\MailBridge\data-directory.json` on Windows,
+`$XDG_CONFIG_HOME/mailbridge/data-directory.json` or
+`~/.config/mailbridge/data-directory.json` on Linux) points at the current
+directory. Use the same data directory for the CLI and the service.
 
 ```powershell
 # 1. Install Chromium for Playwright, once.
@@ -148,7 +152,10 @@ the service is syncing. `backup verify` extracts the archive to a temporary
 directory and checks every entry against its SHA-256 checksum, the manifest
 counts and the database integrity. The per-instance account secrets key
 (`secrets/account-secrets.key`) is left out unless `--include-secrets` is passed,
-so the default archive cannot decrypt stored environment variables.
+so the default archive cannot decrypt stored environment variables. The
+dashboard settings file (`settings.json`) is also left out unless
+`--include-settings` is passed; it is stored as `settings/settings.json` in the
+archive.
 
 ```powershell
 # Write and check a backup of the default data directory.
@@ -158,6 +165,9 @@ so the default archive cannot decrypt stored environment variables.
 # Include the account secrets key so stored environment variables survive
 # restoring on another instance. The archive can then decrypt them.
 & $cli backup create C:\backups\mailbridge-with-secrets.zip --include-secrets
+
+# Include the dashboard settings file too.
+& $cli backup create C:\backups\mailbridge-with-settings.zip --include-settings
 
 # Import it on another instance: point --data-dir at that instance's directory.
 & $cli backup restore C:\backups\mailbridge-2026-12-21.zip --data-dir D:\MailBridgeData
@@ -173,7 +183,10 @@ browser profiles are left alone). When the archive includes the account secrets
 key, the restore also replaces `<data-dir>/secrets/account-secrets.key` and moves
 the previous key into the pre-restore folder, so the environment values from
 the backup are readable again. An archive without the key leaves the target's
-existing key untouched.
+existing key untouched. When the archive includes `settings/settings.json`,
+restoring replaces `<data-dir>/settings.json` and moves the previous file into
+the pre-restore folder; an archive without settings leaves the current
+`settings.json` untouched.
 
 Browser profiles are not part of a backup, so a restored instance has no
 signed-in session and needs `mailbridge-cli login <address>` before it can
@@ -188,14 +201,17 @@ archive.
 
 The dashboard's **Backup and restore** panel drives the same archive format:
 
-- **Create backup** starts a background backup in the backup folder
-  (`<data-dir>/backups` by default) and shows file and byte progress. Recent
-  backups are listed with their manifest counts and any archive that cannot be
-  read; backups that include the account secrets key are marked **Includes
-  secrets key**. The **Include the account secrets key** checkbox is off by
-  default; when it is ticked, creating a backup first opens a confirmation that
-  warns the archive can decrypt stored environment variables, including the
-  mail.com password.
+- **Create backup** starts a background backup in the configured backup folder
+  (`<data-dir>/backups` by default; editable in **Settings**) and shows file
+  and byte progress. Recent backups are listed with their manifest counts and
+  any archive that cannot be read; backups that include the account secrets key
+  are marked **Includes secrets key** and archives that include the dashboard
+  settings are marked **Includes settings**. The **Include the account secrets
+  key** checkbox is off by default; when it is ticked, creating a backup first
+  opens a confirmation that warns the archive can decrypt stored environment
+  variables, including the mail.com password. The **Include dashboard settings**
+  checkbox is also off by default and needs no confirmation; it adds
+  `settings/settings.json` to the next backup.
 - **Restore** on a listed backup, or **Restore from file** with a zip chosen on
   the computer, first asks for confirmation. The dashboard stops the sync
   service, verifies the archive in a staging folder, moves the current
@@ -205,7 +221,11 @@ The dashboard's **Backup and restore** panel drives the same archive format:
   Browser profiles and logs are left alone. When the selected backup includes
   the account secrets key, the confirmation warns that the restore replaces the
   local key; the previous key moves into the pre-restore folder with the old
-  data and the backed-up environment variables become readable again.
+  data and the backed-up environment variables become readable again. When the
+  selected backup includes the settings file, the confirmation warns that
+  restoring it replaces the current `settings.json`, with the previous file
+  moved into the pre-restore folder; the dashboard re-reads the settings file
+  afterwards and its log level follows on the next dashboard start.
 - **Remove** on a listed backup asks for confirmation, names the archive and
   warns that the deletion is permanent. Only the archive file is deleted; the
   mailbox, account settings, certificates and secrets key are untouched. An
@@ -219,6 +239,54 @@ The dashboard's **Backup and restore** panel drives the same archive format:
   and restarts the sync service. Uploaded files are saved only in the system
   temporary folder during the restore and are removed afterwards. The dashboard
   accepts uploads up to 16 GiB.
+
+### Instance settings and the data directory
+
+The dashboard's **Settings** tab edits the instance settings that normally live
+in `appsettings.json` and writes only the keys that differ from the defaults to
+`<data-dir>/settings.json` in the same `MailBridge` shape. Precedence is:
+code defaults, `appsettings.json`, `<data-dir>/settings.json`, environment
+variables (`MailBridge__Section__Key`) and command line arguments. A field
+overridden by the environment or command line shows the effective value, the
+variable or option name, and is read-only in the form; **Reset to default**
+removes the key from `settings.json` so the lower source applies again.
+
+Editable fields cover the synchronisation interval, quick poll interval, first
+sync window, consecutive failure limit, request budget (requests per minute,
+minimum and maximum request delay, hourly backfill budget), concurrent
+browsers, browser operation timeout, the SMTP maximum message size, the log
+level and the backup folder. The backup folder applies immediately; the other
+service settings are read when the sync service starts, so after saving the tab
+shows a **Restart sync service** banner until the service reports the new
+settings fingerprint on `/control/status`. The log level defaults to **Debug**;
+a change applies to the dashboard immediately and to the sync service after a
+restart.
+
+The **Storage** section shows the data directory and how it was chosen
+(`--data-dir`, `MAILBRIDGE_DATA_DIR`, the pointer file, or the platform
+default), the database, messages, profiles, certificates, secrets key presence,
+log folder and file, and the backup folder with its archive count. Paths that
+`appsettings.json` overrides outside the data directory are marked **Not moved
+by migration**.
+
+**Move data directory** copies the data directory to a new absolute path after
+stopping the sync service: the database through SQLite's online backup API,
+`messages/`, `profiles/`, `secrets/`, `certs/`, `settings.json` and, when the
+checkbox is ticked, the backup folder if it is inside the data directory. Logs
+are not copied, a backup folder configured outside the data directory stays
+where it is, and the old directory is left untouched. The copy is verified
+(quick_check, table counts and file counts and sizes) before the per-user
+pointer file records the new directory and the previous one. The move refuses
+invalid targets, a running backup or restore, and a sync service that was not
+started by the dashboard. After a successful move the dashboard must be
+restarted; when it is interactive the result offers **Restart dashboard now**,
+which starts a new dashboard process with `--data-dir <new>` and exits, and a
+running dashboard service shows the restart instruction instead. Once the
+dashboard runs on the new directory, the Storage section shows the previous
+directory with its size and remaining contents and a **Delete previous data
+directory** action. Deletion is never automatic, needs confirmation, warns
+when backup archives remain there, and refuses when the recorded path is the
+current data directory, the configured backup folder, or overlaps either.
 
 ### Per-account environment variables
 
@@ -266,12 +334,13 @@ including the mail.com password.
 ### What the service exposes
 
 - `http://127.0.0.1:18080/` is the dashboard web service: account status,
-  stored mail, logs, backup and restore, and per-account environment
-  variables. It starts the sync service when it is not running and can start,
-  stop or restart it. The page is split into the tabs **Overview**, **Accounts**,
-  **Mail**, **Backups** and **Logs**; the tab bar stays visible while the page
-  scrolls, the arrow keys move between tabs, and the active tab is kept in the
-  address bar so a tab can be linked or reloaded.
+  stored mail, logs, backup and restore, per-account environment variables,
+  instance settings and data directory management. It starts the sync service
+  when it is not running and can start, stop or restart it. The page is split
+  into the tabs **Overview**, **Accounts**, **Mail**, **Backups**, **Logs** and
+  **Settings**; the tab bar stays visible while the page scrolls, the arrow
+  keys move between tabs, and the active tab is kept in the address bar so a
+  tab can be linked or reloaded.
 - The message count on the overview and account cards is the number of
   messages the mailbox holds: what the archive has and what the local mail
   server serves. It grows when mail arrives and when a backfill learns of
@@ -291,7 +360,11 @@ including the mail.com password.
 - `http://127.0.0.1:18080/api/v1/...` is the dashboard's management API:
   status, accounts (add, remove, enable, disable, password, environment),
   folders, stored messages, queue, logs, backup and restore, a manual sync
-  trigger, and backup removal (`DELETE /api/v1/backups/{name}`). The sync
+  trigger, backup removal (`DELETE /api/v1/backups/{name}`), settings
+  (`GET` and `PUT /api/v1/settings`) and storage (`GET /api/v1/storage`,
+  `POST /api/v1/storage/migrate`,
+  `POST /api/v1/storage/restart-dashboard`,
+  `POST /api/v1/storage/cleanup-previous`). The sync
   service's own control API is on loopback port 18081 and is
   used by the dashboard. Both bind to loopback and have no authentication in
   this build; do not expose the ports.
@@ -301,7 +374,9 @@ including the mail.com password.
   folder alone are polled between full passes
   (`Synchronization.QuickPollSeconds`, 15 seconds; zero turns it off), initial
   window in days, request budget, browser and protocol listeners, and the
-  control endpoint.
+  control endpoint. Values saved from the **Settings** tab live in
+  `<data-dir>/settings.json` and override these files; environment variables and
+  command line arguments override both.
 
 ### Tests and self checks
 
