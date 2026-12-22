@@ -10,6 +10,7 @@ using MailBridge.Core.Domain;
 using MailBridge.Core.Mime;
 using MailBridge.Core.Security;
 using MailBridge.Protocols;
+using MailBridge.Service;
 using MailBridge.Storage;
 using MailBridge.Sync;
 using MailKit;
@@ -994,6 +995,211 @@ internal static class Program
                     + " callback=" + string.Join(",", currentFolderChanges.Select(static folder => folder ?? "none"))
                     + " completed=" + trackedFailure.Completed.ToString(CultureInfo.InvariantCulture));
 
+            // Existing messages in the middle of a folder must be revisited on later passes so
+            // provider-side read and flag changes arrive even when they are not on the newest pages
+            // or the backfill boundary.
+            Account refreshAccount = await store.AddAccountAsync(
+                new Account(
+                    Guid.NewGuid(),
+                    "Refresh Test",
+                    "refresh@example.test",
+                    "mailcom",
+                    true,
+                    false,
+                    DateTimeOffset.UtcNow,
+                    null,
+                    null,
+                    null,
+                    0),
+                cancellationToken).ConfigureAwait(false);
+            RefreshStateTransport refreshTransport = new();
+            SyncEngine refreshEngine = new(store, blobs, refreshTransport);
+            SyncScope refreshScope = new(
+                Since: null,
+                MaxMessagesPerFolder: 500,
+                FetchBodies: false,
+                FetchAttachments: false,
+                RefreshExisting: true);
+            SyncResult refreshInitial = await refreshEngine
+                .RunAsync(refreshAccount.Id, refreshScope, cancellationToken)
+                .ConfigureAwait(false);
+            refreshTransport.MarkChanged(60);
+            SyncResult refreshSecond = await new SyncEngine(store, blobs, refreshTransport)
+                .RunAsync(refreshAccount.Id, refreshScope, cancellationToken)
+                .ConfigureAwait(false);
+            Message? refreshedMessage = await store
+                .FindMessageAsync(
+                    (await store.FindFolderByProviderIdAsync(refreshAccount.Id, RefreshStateTransport.ProviderFolderId, cancellationToken).ConfigureAwait(false))!.Id,
+                    "refresh-message-060",
+                    cancellationToken)
+                .ConfigureAwait(false);
+            SyncResult refreshThird = await new SyncEngine(store, blobs, refreshTransport)
+                .RunAsync(refreshAccount.Id, refreshScope, cancellationToken)
+                .ConfigureAwait(false);
+
+            // Moving the ingestion window forward must not prevent an already stored old message from
+            // reconciling its read and flag state, while a new message outside the window stays unstored.
+            refreshTransport.MarkState(60, false, false);
+            refreshTransport.AddOldNewMessage();
+            SyncResult refreshWindowed = await new SyncEngine(store, blobs, refreshTransport)
+                .RunAsync(
+                    refreshAccount.Id,
+                    refreshScope with { Since = DateTimeOffset.UtcNow.AddMinutes(-30) },
+                    cancellationToken)
+                .ConfigureAwait(false);
+            Guid refreshFolderId = (await store
+                .FindFolderByProviderIdAsync(
+                    refreshAccount.Id,
+                    RefreshStateTransport.ProviderFolderId,
+                    cancellationToken)
+                .ConfigureAwait(false))!.Id;
+            Message? oldExistingMessage = await store
+                .FindMessageAsync(refreshFolderId, "refresh-message-060", cancellationToken)
+                .ConfigureAwait(false);
+            Message? oldNewMessage = await store
+                .FindMessageAsync(refreshFolderId, "refresh-message-old-new", cancellationToken)
+                .ConfigureAwait(false);
+            Check(
+                "sync.existing.middle-page-state-refresh",
+                refreshInitial.Completed
+                && refreshInitial.MessagesStored == RefreshStateTransport.MessageCount
+                && refreshSecond.Completed
+                && refreshSecond.MessagesStored == 0
+                && refreshSecond.MessagesUpdated == 1
+                && refreshedMessage is { IsRead: true, IsFlagged: true, PendingRead: null, PendingFlagged: null }
+                && refreshThird.Completed
+                && refreshThird.MessagesStored == 0
+                && refreshThird.MessagesUpdated == 0,
+                "initialStored=" + refreshInitial.MessagesStored.ToString(CultureInfo.InvariantCulture)
+                    + " secondStored=" + refreshSecond.MessagesStored.ToString(CultureInfo.InvariantCulture)
+                    + " secondUpdated=" + refreshSecond.MessagesUpdated.ToString(CultureInfo.InvariantCulture)
+                    + " state=" + (refreshedMessage is null
+                        ? "missing"
+                        : "read=" + refreshedMessage.IsRead.ToString(CultureInfo.InvariantCulture)
+                            + " flagged=" + refreshedMessage.IsFlagged.ToString(CultureInfo.InvariantCulture)
+                            + " pendingRead=" + (refreshedMessage.PendingRead?.ToString(CultureInfo.InvariantCulture) ?? "null")
+                            + " pendingFlagged=" + (refreshedMessage.PendingFlagged?.ToString(CultureInfo.InvariantCulture) ?? "null"))
+                    + " thirdUpdated=" + refreshThird.MessagesUpdated.ToString(CultureInfo.InvariantCulture));
+            Check(
+                "sync.existing.old-message-reconciles-outside-window",
+                refreshWindowed.Completed
+                && refreshWindowed.MessagesStored == 0
+                && refreshWindowed.MessagesUpdated == 1
+                && oldExistingMessage is { IsRead: false, IsFlagged: false, PendingRead: null, PendingFlagged: null }
+                && oldNewMessage is null,
+                "windowedStored=" + refreshWindowed.MessagesStored.ToString(CultureInfo.InvariantCulture)
+                    + " windowedUpdated=" + refreshWindowed.MessagesUpdated.ToString(CultureInfo.InvariantCulture)
+                    + " oldExisting=" + (oldExistingMessage is null
+                        ? "missing"
+                        : "read=" + oldExistingMessage.IsRead.ToString(CultureInfo.InvariantCulture)
+                            + " flagged=" + oldExistingMessage.IsFlagged.ToString(CultureInfo.InvariantCulture))
+                    + " oldNew=" + (oldNewMessage is null ? "skipped" : "stored"));
+
+            // A quick poll must run while the initial full pass is still blocked in the provider, because
+            // the two loops and the per-account gates are independent.
+            BlockingSyncTransport blockingTransport = new();
+            Account syncAccount = await store.AddAccountAsync(
+                new Account(
+                    Guid.NewGuid(),
+                    "Sync Worker Test",
+                    "syncworker@example.test",
+                    "sync-concurrency",
+                    true,
+                    false,
+                    DateTimeOffset.UtcNow,
+                    null,
+                    null,
+                    null,
+                    0),
+                cancellationToken).ConfigureAwait(false);
+            await store.UpsertFolderAsync(
+                new Folder(
+                    Guid.NewGuid(),
+                    syncAccount.Id,
+                    "INBOX",
+                    "INBOX",
+                    "INBOX",
+                    "INBOX",
+                    [],
+                    true,
+                    true,
+                    false,
+                    null,
+                    1,
+                    1),
+                cancellationToken).ConfigureAwait(false);
+
+            RuntimeState syncRuntime = new(store, blobs, DateTimeOffset.UtcNow);
+            syncRuntime.RegisterFactory("sync-concurrency", _ => blockingTransport);
+            SynchronizationOptions syncOptions = new()
+            {
+                IntervalSeconds = 60,
+                QuickPollSeconds = 1,
+            };
+            SyncWorker syncWorker = new(
+                syncRuntime,
+                new AccountStateTracker(),
+                syncOptions,
+                new SyncWindows());
+            bool fullPassStarted = false;
+            bool quickPollRanDuringFullPass = false;
+            bool quickPollStoppedPromptly = false;
+            int folderListCalls = 0;
+            string syncHarnessDetail = string.Empty;
+            try
+            {
+                await syncWorker.StartAsync(CancellationToken.None).ConfigureAwait(false);
+                await blockingTransport.FullPassStarted
+                    .WaitAsync(TimeSpan.FromSeconds(10), cancellationToken)
+                    .ConfigureAwait(false);
+                fullPassStarted = true;
+                await blockingTransport.QuickPollDuringFullPass
+                    .WaitAsync(TimeSpan.FromSeconds(15), cancellationToken)
+                    .ConfigureAwait(false);
+                quickPollRanDuringFullPass = true;
+                folderListCalls = blockingTransport.FolderListCalls;
+                blockingTransport.ReleaseFullPass();
+                await syncWorker.StopAsync(CancellationToken.None)
+                    .WaitAsync(TimeSpan.FromSeconds(10), cancellationToken)
+                    .ConfigureAwait(false);
+                quickPollStoppedPromptly = true;
+            }
+            catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
+            {
+                syncHarnessDetail = " scheduling check failed: " + ex.GetType().Name + ": " + ex.Message;
+            }
+            finally
+            {
+                blockingTransport.ReleaseFullPass();
+                if (!quickPollStoppedPromptly)
+                {
+                    try
+                    {
+                        await syncWorker.StopAsync(CancellationToken.None)
+                            .WaitAsync(TimeSpan.FromSeconds(10), cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
+                    {
+                    }
+                }
+
+                syncWorker.Dispose();
+                await syncRuntime.DisposeAsync().ConfigureAwait(false);
+            }
+
+            Check(
+                "syncworker.quick-poll.concurrent-with-full-pass",
+                fullPassStarted
+                && quickPollRanDuringFullPass
+                && quickPollStoppedPromptly
+                && folderListCalls == 2,
+                "fullPassStarted=" + fullPassStarted.ToString(CultureInfo.InvariantCulture)
+                    + " quickPollDuringFullPass=" + quickPollRanDuringFullPass.ToString(CultureInfo.InvariantCulture)
+                    + " stopped=" + quickPollStoppedPromptly.ToString(CultureInfo.InvariantCulture)
+                    + " folderListCalls=" + folderListCalls.ToString(CultureInfo.InvariantCulture)
+                    + syncHarnessDetail);
+
             bool imapRefused = false;
             string imapRefusedDetail = string.Empty;
             ImapClient probe = new();
@@ -1158,6 +1364,283 @@ internal static class Program
                 return;
             }
         }
+    }
+
+    /// <summary>
+    /// A deterministic transport with enough messages to span several provider pages, so a change on a
+    /// middle page is not covered by the newest or oldest boundary pages alone.
+    /// </summary>
+    private sealed class RefreshStateTransport : IProviderTransport
+    {
+        internal const int MessageCount = 230;
+        internal const string ProviderFolderId = "folder-refresh";
+        private readonly List<ProviderMessage> _messages = [];
+
+        internal RefreshStateTransport()
+        {
+            DateTimeOffset newest = DateTimeOffset.UtcNow.AddMinutes(-1);
+            for (int index = 0; index < MessageCount; index++)
+            {
+                _messages.Add(CreateMessage(
+                    "refresh-message-" + index.ToString("000", CultureInfo.InvariantCulture),
+                    "Refresh subject " + index.ToString(CultureInfo.InvariantCulture),
+                    newest.AddMinutes(-index),
+                    "sender" + index.ToString(CultureInfo.InvariantCulture) + "@example.test",
+                    false,
+                    false));
+            }
+        }
+
+        /// <inheritdoc />
+        public string TransportId => "e2e-refresh-state";
+
+        internal void MarkChanged(int index)
+        {
+            MarkState(index, true, true);
+        }
+
+        internal void MarkState(int index, bool isRead, bool isFlagged)
+        {
+            _messages[index] = _messages[index] with { IsRead = isRead, IsFlagged = isFlagged };
+        }
+
+        internal void AddOldNewMessage()
+        {
+            _messages.Add(CreateMessage(
+                "refresh-message-old-new",
+                "Old message outside the ingestion window",
+                DateTimeOffset.UtcNow.AddDays(-10),
+                "old@example.test",
+                false,
+                false));
+        }
+
+        private static ProviderMessage CreateMessage(
+            string providerMessageId,
+            string subject,
+            DateTimeOffset dateUtc,
+            string from,
+            bool isRead,
+            bool isFlagged)
+        {
+            return new ProviderMessage(
+                providerMessageId,
+                ProviderFolderId,
+                subject,
+                from,
+                ["refresh@example.test"],
+                [],
+                [],
+                "reply@example.test",
+                "<" + providerMessageId + "@example.test>",
+                dateUtc,
+                dateUtc,
+                128,
+                isRead,
+                isFlagged,
+                true,
+                false,
+                false,
+                false,
+                false,
+                true,
+                true,
+                true,
+                []);
+        }
+
+        /// <inheritdoc />
+        public Task<bool> IsAvailableAsync(Guid accountId, CancellationToken cancellationToken)
+            => Task.FromResult(true);
+
+        /// <inheritdoc />
+        public Task<IReadOnlyList<ProviderFolder>> ListFoldersAsync(Guid accountId, CancellationToken cancellationToken)
+        {
+            IReadOnlyList<ProviderFolder> folders =
+            [
+                new ProviderFolder(
+                    ProviderFolderId,
+                    "INBOX",
+                    "INBOX",
+                    "INBOX",
+                    [],
+                    true,
+                    false,
+                    false,
+                    null,
+                    MessageCount,
+                    0),
+            ];
+            return Task.FromResult(folders);
+        }
+
+        /// <inheritdoc />
+        public Task<ProviderMessagePage> ListMessagesAsync(
+            Guid accountId,
+            string providerFolderId,
+            string? continuationToken,
+            int limit,
+            CancellationToken cancellationToken)
+        {
+            int page = 0;
+            if (!string.IsNullOrEmpty(continuationToken)
+                && !int.TryParse(continuationToken, NumberStyles.None, CultureInfo.InvariantCulture, out page))
+            {
+                throw new InvalidOperationException("Unexpected continuation token " + continuationToken + ".");
+            }
+
+            int pageSize = Math.Clamp(limit, 1, 50);
+            int start = page * pageSize;
+            if (start >= _messages.Count)
+            {
+                return Task.FromResult(new ProviderMessagePage([], null, _messages.Count, 0));
+            }
+
+            int count = Math.Min(pageSize, _messages.Count - start);
+            ProviderMessage[] messages = _messages.GetRange(start, count).ToArray();
+            string? next = start + count < _messages.Count
+                ? (page + 1).ToString(CultureInfo.InvariantCulture)
+                : null;
+            return Task.FromResult(new ProviderMessagePage(messages, next, _messages.Count, 0));
+        }
+
+        /// <inheritdoc />
+        public Task<ProviderMessage?> GetMessageAsync(Guid accountId, string providerFolderId, string providerMessageId, CancellationToken cancellationToken)
+            => Task.FromResult<ProviderMessage?>(null);
+
+        /// <inheritdoc />
+        public Task<ProviderBody?> GetBodyAsync(Guid accountId, string providerMessageId, CancellationToken cancellationToken)
+            => Task.FromResult<ProviderBody?>(new ProviderBody("<p>Refresh body.</p>", null));
+
+        /// <inheritdoc />
+        public Task<ProviderAttachmentData?> GetAttachmentAsync(Guid accountId, string providerMessageId, string providerAttachmentId, CancellationToken cancellationToken)
+            => Task.FromResult<ProviderAttachmentData?>(null);
+
+        /// <inheritdoc />
+        public Task SetReadStateAsync(Guid accountId, string providerMessageId, bool isRead, CancellationToken cancellationToken)
+        {
+            int index = _messages.FindIndex(message => message.ProviderMessageId == providerMessageId);
+            if (index >= 0)
+            {
+                _messages[index] = _messages[index] with { IsRead = isRead };
+            }
+
+            return Task.CompletedTask;
+        }
+
+        /// <inheritdoc />
+        public Task SetFlaggedStateAsync(Guid accountId, string providerMessageId, bool isFlagged, CancellationToken cancellationToken)
+        {
+            int index = _messages.FindIndex(message => message.ProviderMessageId == providerMessageId);
+            if (index >= 0)
+            {
+                _messages[index] = _messages[index] with { IsFlagged = isFlagged };
+            }
+
+            return Task.CompletedTask;
+        }
+
+        /// <inheritdoc />
+        public Task<ProviderSubmissionResult> SubmitAsync(Guid accountId, ProviderOutgoingMessage message, CancellationToken cancellationToken)
+            => throw new NotSupportedException();
+    }
+
+    /// <summary>
+    /// A transport whose first folder listing blocks like a long initial sweep. A quick poll that runs
+    /// while the full pass is blocked has to issue its own folder listing and message listing.
+    /// </summary>
+    private sealed class BlockingSyncTransport : IProviderTransport
+    {
+        private readonly TaskCompletionSource<bool> _fullPassStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<bool> _quickPollDuringFullPass = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<bool> _releaseFullPass = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _folderListCalls;
+
+        internal Task FullPassStarted => _fullPassStarted.Task;
+
+        internal Task QuickPollDuringFullPass => _quickPollDuringFullPass.Task;
+
+        internal int FolderListCalls => Volatile.Read(ref _folderListCalls);
+
+        internal void ReleaseFullPass()
+        {
+            _releaseFullPass.TrySetResult(true);
+        }
+
+        /// <inheritdoc />
+        public string TransportId => "e2e-blocking-sync";
+
+        /// <inheritdoc />
+        public Task<bool> IsAvailableAsync(Guid accountId, CancellationToken cancellationToken)
+            => Task.FromResult(true);
+
+        /// <inheritdoc />
+        public async Task<IReadOnlyList<ProviderFolder>> ListFoldersAsync(Guid accountId, CancellationToken cancellationToken)
+        {
+            int call = Interlocked.Increment(ref _folderListCalls);
+            if (call == 1)
+            {
+                _fullPassStarted.TrySetResult(true);
+                await _releaseFullPass.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            IReadOnlyList<ProviderFolder> folders =
+            [
+                new ProviderFolder(
+                    "INBOX",
+                    "INBOX",
+                    "INBOX",
+                    "INBOX",
+                    [],
+                    true,
+                    false,
+                    false,
+                    null,
+                    0,
+                    0),
+            ];
+            return folders;
+        }
+
+        /// <inheritdoc />
+        public Task<ProviderMessagePage> ListMessagesAsync(
+            Guid accountId,
+            string providerFolderId,
+            string? continuationToken,
+            int limit,
+            CancellationToken cancellationToken)
+        {
+            if (_fullPassStarted.Task.IsCompleted && !_releaseFullPass.Task.IsCompleted)
+            {
+                _quickPollDuringFullPass.TrySetResult(true);
+            }
+
+            return Task.FromResult(new ProviderMessagePage([], null, 0, 0));
+        }
+
+        /// <inheritdoc />
+        public Task<ProviderMessage?> GetMessageAsync(Guid accountId, string providerFolderId, string providerMessageId, CancellationToken cancellationToken)
+            => Task.FromResult<ProviderMessage?>(null);
+
+        /// <inheritdoc />
+        public Task<ProviderBody?> GetBodyAsync(Guid accountId, string providerMessageId, CancellationToken cancellationToken)
+            => Task.FromResult<ProviderBody?>(null);
+
+        /// <inheritdoc />
+        public Task<ProviderAttachmentData?> GetAttachmentAsync(Guid accountId, string providerMessageId, string providerAttachmentId, CancellationToken cancellationToken)
+            => Task.FromResult<ProviderAttachmentData?>(null);
+
+        /// <inheritdoc />
+        public Task SetReadStateAsync(Guid accountId, string providerMessageId, bool isRead, CancellationToken cancellationToken)
+            => Task.CompletedTask;
+
+        /// <inheritdoc />
+        public Task SetFlaggedStateAsync(Guid accountId, string providerMessageId, bool isFlagged, CancellationToken cancellationToken)
+            => Task.CompletedTask;
+
+        /// <inheritdoc />
+        public Task<ProviderSubmissionResult> SubmitAsync(Guid accountId, ProviderOutgoingMessage message, CancellationToken cancellationToken)
+            => throw new NotSupportedException();
     }
 
     /// <summary>

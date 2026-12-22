@@ -1775,7 +1775,50 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
             ThrowForUnexpectedStatus(response, operation);
         }
 
-        _ = await ReadBodyBytesAsync(response, operation, cancellationToken).ConfigureAwait(false);
+        byte[] body = await ReadBodyBytesAsync(response, operation, cancellationToken).ConfigureAwait(false);
+        ValidateBatchUpdateResult(body, operation);
+    }
+
+    private static void ValidateBatchUpdateResult(byte[] body, string operation)
+    {
+        if (body.Length == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            using JsonDocument document = JsonDocument.Parse(body);
+            if (document.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return;
+            }
+
+            foreach (JsonProperty item in document.RootElement.EnumerateObject())
+            {
+                if (item.Value.ValueKind != JsonValueKind.Object
+                    || !item.Value.TryGetProperty("status", out JsonElement status)
+                    || status.ValueKind != JsonValueKind.Number
+                    || !status.TryGetInt32(out int statusCode)
+                    || statusCode is >= 200 and < 300)
+                {
+                    continue;
+                }
+
+                string detail = item.Value.TryGetProperty("detail", out JsonElement detailElement)
+                    && detailElement.ValueKind == JsonValueKind.String
+                    ? detailElement.GetString() ?? string.Empty
+                    : "status " + statusCode.ToString(CultureInfo.InvariantCulture);
+                throw new MailComTemporaryException(
+                    "The mail.com batch update returned a per-message failure for " + operation + ": " + detail);
+            }
+        }
+        catch (JsonException)
+        {
+            // Some provider deployments return an empty or non-JSON acknowledgement. The HTTP
+            // status remains authoritative in that case, and the next provider listing confirms
+            // whether the requested state was applied.
+        }
     }
 
     private async Task<ProviderMessage?> FindSentMessageAsync(

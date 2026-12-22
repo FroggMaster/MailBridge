@@ -527,12 +527,148 @@ public static class SelfCheck
                 idleLine == "+ idling" && idleResponses.Any(line => line == "c22 OK IDLE completed"),
                 "IDLE answered with + idling and completed cleanly after DONE.");
 
-            await connection.WriteLineAsync("c23 LOGOUT", cancellationToken).ConfigureAwait(false);
-            List<string> logoutResponses = await ReadImapUntilTagAsync(connection, "c23", cancellationToken).ConfigureAwait(false);
+            // Synchronisation changes the read state of a message that the session already holds. Clearing
+            // the pending local marker without changing the effective flags must not produce a notification.
+            Message firstMessage = store.GetMessage(1);
+            bool pendingCleared = await store
+                .ReconcileProviderMessageStateAsync(firstMessage.Id, true, false, cancellationToken)
+                .ConfigureAwait(false);
+            await connection.WriteLineAsync("c23 NOOP", cancellationToken).ConfigureAwait(false);
+            List<string> pendingClearResponses = await ReadImapUntilTagAsync(connection, "c23", cancellationToken).ConfigureAwait(false);
+            check(
+                "imap.noop.no-duplicate",
+                pendingCleared
+                && pendingClearResponses.Any(line => line == "c23 OK NOOP completed")
+                && !pendingClearResponses.Any(line => line.StartsWith("* ", StringComparison.Ordinal)),
+                "Clearing the pending read marker without changing the effective flags produced no untagged response.");
+
+            int noopCountBefore = store.MessagesInFolder(inbox.Id).Count;
+            bool markedUnread = await store
+                .ReconcileProviderMessageStateAsync(firstMessage.Id, false, false, cancellationToken)
+                .ConfigureAwait(false);
+            await connection.WriteLineAsync("c24 NOOP", cancellationToken).ConfigureAwait(false);
+            List<string> noopFlagResponses = await ReadImapUntilTagAsync(connection, "c24", cancellationToken).ConfigureAwait(false);
+            int noopCountAfter = store.MessagesInFolder(inbox.Id).Count;
+            List<string> noopUntagged = noopFlagResponses
+                .Where(line => line.StartsWith("* ", StringComparison.Ordinal))
+                .ToList();
+            check(
+                "imap.noop.flags-update",
+                markedUnread
+                && noopCountBefore == noopCountAfter
+                && noopUntagged.Count == 1
+                && noopUntagged[0] == "* 1 FETCH (FLAGS ())"
+                && noopFlagResponses.Any(line => line == "c24 OK NOOP completed"),
+                "NOOP reported a read state change with unchanged message count using only one untagged FLAGS FETCH.");
+
+            await connection.WriteLineAsync("c25 NOOP", cancellationToken).ConfigureAwait(false);
+            List<string> noopRepeatResponses = await ReadImapUntilTagAsync(connection, "c25", cancellationToken).ConfigureAwait(false);
+            check(
+                "imap.noop.flags-no-duplicate",
+                noopRepeatResponses.Any(line => line == "c25 OK NOOP completed")
+                && !noopRepeatResponses.Any(line => line.StartsWith("* ", StringComparison.Ordinal)),
+                "A second NOOP did not repeat the already announced FLAGS update.");
+
+            bool markedSeen = await store
+                .ReconcileProviderMessageStateAsync(firstMessage.Id, true, false, cancellationToken)
+                .ConfigureAwait(false);
+            await connection.WriteLineAsync("c26 CHECK", cancellationToken).ConfigureAwait(false);
+            List<string> checkFlagResponses = await ReadImapUntilTagAsync(connection, "c26", cancellationToken).ConfigureAwait(false);
+            check(
+                "imap.check.flags-update",
+                markedSeen
+                && checkFlagResponses.Any(line => line == "* 1 FETCH (FLAGS (\\Seen))")
+                && checkFlagResponses.Any(line => line == "c26 OK CHECK completed"),
+                "CHECK reported the synchronised read state change with an untagged FLAGS FETCH.");
+
+            await connection.WriteLineAsync("c27 CHECK", cancellationToken).ConfigureAwait(false);
+            List<string> checkRepeatResponses = await ReadImapUntilTagAsync(connection, "c27", cancellationToken).ConfigureAwait(false);
+            check(
+                "imap.check.flags-no-duplicate",
+                checkRepeatResponses.Any(line => line == "c27 OK CHECK completed")
+                && !checkRepeatResponses.Any(line => line.StartsWith("* ", StringComparison.Ordinal)),
+                "A second CHECK did not repeat the already announced FLAGS update.");
+
+            // A refreshed mailbox keeps existing sequence numbers and UIDs, appends the newly synchronised
+            // message and reports the flag change in the same pass.
+            byte[] fourthContent = BuildMessage(
+                "Dave <dave@example.test>",
+                "ada@example.test",
+                "Synced message",
+                "Wed, 03 Jan 2024 09:00:00 +0000",
+                "<synced@example.test>",
+                "Body of the synced message.");
+            Message fourth = CreateMessage(account, inbox, 4, "Synced message", "Dave <dave@example.test>", fourthContent, 4);
+            store.SeedMessage(fourth, fourthContent);
+            bool markedUnreadAgain = await store
+                .ReconcileProviderMessageStateAsync(firstMessage.Id, false, false, cancellationToken)
+                .ConfigureAwait(false);
+            await connection.WriteLineAsync("c28 NOOP", cancellationToken).ConfigureAwait(false);
+            List<string> refreshResponses = await ReadImapUntilTagAsync(connection, "c28", cancellationToken).ConfigureAwait(false);
+            check(
+                "imap.refresh.exists-and-flags",
+                markedUnreadAgain
+                && refreshResponses.Any(line => line == "* 1 FETCH (FLAGS ())")
+                && refreshResponses.Any(line => line == "* 2 EXISTS")
+                && refreshResponses.Any(line => line == "c28 OK NOOP completed"),
+                "Refresh announced the flag change and the newly synchronised message.");
+
+            await connection.WriteLineAsync("c29 UID FETCH 1:* (UID FLAGS)", cancellationToken).ConfigureAwait(false);
+            List<string> sequenceResponses = await ReadImapUntilTagAsync(connection, "c29", cancellationToken).ConfigureAwait(false);
+            check(
+                "imap.refresh.sequence-uid",
+                sequenceResponses.Any(line => line == "* 1 FETCH (UID 1 FLAGS ())")
+                && sequenceResponses.Any(line => line == "* 2 FETCH (UID 4 FLAGS ())")
+                && sequenceResponses.Any(line => line == "c29 OK UID FETCH completed"),
+                string.Join(" | ", sequenceResponses));
+
+            await store.UpdateMessageAsync(fourth with { IsLocallyDeleted = true }, cancellationToken).ConfigureAwait(false);
+            await connection.WriteLineAsync("c30 NOOP", cancellationToken).ConfigureAwait(false);
+            List<string> removalResponses = await ReadImapUntilTagAsync(connection, "c30", cancellationToken).ConfigureAwait(false);
+            check(
+                "imap.refresh.expunge",
+                removalResponses.Any(line => line == "* 2 EXPUNGE")
+                && removalResponses.Any(line => line == "c30 OK NOOP completed"),
+                "Refresh announced a message removed by synchronisation with its EXPUNGE sequence number.");
+
+            // IDLE reports the same read state change while the client is idling, with the message count
+            // and sequence/UID mapping unchanged.
+            int idleCountBefore = store.MessagesInFolder(inbox.Id).Count;
+            await connection.WriteLineAsync("c31 IDLE", cancellationToken).ConfigureAwait(false);
+            string idleSyncLine = await connection.ReadLineAsync(1_000_000, cancellationToken).ConfigureAwait(false)
+                ?? throw new EndOfStreamException("The IDLE continuation was not received.");
+            bool markedSeenWhileIdle = await store
+                .ReconcileProviderMessageStateAsync(firstMessage.Id, true, false, cancellationToken)
+                .ConfigureAwait(false);
+            string idleFlagLine = await connection.ReadLineAsync(1_000_000, cancellationToken).ConfigureAwait(false)
+                ?? throw new EndOfStreamException("The untagged IDLE FLAGS update was not received.");
+            int idleCountAfter = store.MessagesInFolder(inbox.Id).Count;
+            await connection.WriteLineAsync("DONE", cancellationToken).ConfigureAwait(false);
+            List<string> idleSyncResponses = await ReadImapUntilTagAsync(connection, "c31", cancellationToken).ConfigureAwait(false);
+            check(
+                "imap.idle.flags-update",
+                idleSyncLine == "+ idling"
+                && markedSeenWhileIdle
+                && idleCountBefore == idleCountAfter
+                && idleFlagLine == "* 1 FETCH (FLAGS (\\Seen))"
+                && !idleSyncResponses.Any(line => line.StartsWith("* ", StringComparison.Ordinal))
+                && idleSyncResponses.Any(line => line == "c31 OK IDLE completed"),
+                "IDLE reported a read state change with unchanged message count using only one untagged FLAGS FETCH.");
+
+            await connection.WriteLineAsync("c32 NOOP", cancellationToken).ConfigureAwait(false);
+            List<string> postIdleResponses = await ReadImapUntilTagAsync(connection, "c32", cancellationToken).ConfigureAwait(false);
+            check(
+                "imap.idle.flags-no-duplicate",
+                postIdleResponses.Any(line => line == "c32 OK NOOP completed")
+                && !postIdleResponses.Any(line => line.StartsWith("* ", StringComparison.Ordinal)),
+                "The FLAGS update announced during IDLE was not repeated afterwards.");
+
+            await connection.WriteLineAsync("c33 LOGOUT", cancellationToken).ConfigureAwait(false);
+            List<string> logoutResponses = await ReadImapUntilTagAsync(connection, "c33", cancellationToken).ConfigureAwait(false);
             check(
                 "imap.logout",
                 logoutResponses.Any(line => line.StartsWith("* BYE ", StringComparison.Ordinal))
-                && logoutResponses.Any(line => line == "c23 OK LOGOUT completed"),
+                && logoutResponses.Any(line => line == "c33 OK LOGOUT completed"),
                 "LOGOUT sent the BYE greeting and the tagged completion.");
         }
         finally

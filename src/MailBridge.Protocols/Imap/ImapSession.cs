@@ -202,7 +202,7 @@ internal sealed class ImapSession
                 await WriteLineAsync(command.Tag + " OK CAPABILITY completed", cancellationToken).ConfigureAwait(false);
                 return false;
             case "NOOP":
-                await WriteLineAsync(command.Tag + " OK NOOP completed", cancellationToken).ConfigureAwait(false);
+                await HandleNoopAsync(command, cancellationToken).ConfigureAwait(false);
                 return false;
             case "LOGOUT":
                 await WriteLineAsync("* BYE MailBridge logging out", cancellationToken).ConfigureAwait(false);
@@ -1597,6 +1597,16 @@ internal sealed class ImapSession
             cancellationToken).ConfigureAwait(false);
     }
 
+    private async Task HandleNoopAsync(ImapCommand command, CancellationToken cancellationToken)
+    {
+        if (_selected is not null)
+        {
+            await RefreshSelectedMailboxAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        await WriteLineAsync(command.Tag + " OK NOOP completed", cancellationToken).ConfigureAwait(false);
+    }
+
     private async Task HandleCheckAsync(ImapCommand command, CancellationToken cancellationToken)
     {
         if (!await RequireSelectedAsync(command, cancellationToken).ConfigureAwait(false))
@@ -1604,6 +1614,7 @@ internal sealed class ImapSession
             return;
         }
 
+        await RefreshSelectedMailboxAsync(cancellationToken).ConfigureAwait(false);
         await WriteLineAsync(command.Tag + " OK CHECK completed", cancellationToken).ConfigureAwait(false);
     }
 
@@ -1674,7 +1685,7 @@ internal sealed class ImapSession
             }
 
             cancellationToken.ThrowIfCancellationRequested();
-            await NotifySelectedMailboxChangesAsync(cancellationToken).ConfigureAwait(false);
+            await RefreshSelectedMailboxAsync(cancellationToken).ConfigureAwait(false);
         }
 
         string? line = await readTask.ConfigureAwait(false);
@@ -1692,7 +1703,13 @@ internal sealed class ImapSession
         await WriteLineAsync(command.Tag + " OK IDLE completed", cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task NotifySelectedMailboxChangesAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// Re-reads the selected mailbox and announces the differences that the synchronisation worker introduced:
+    /// removed messages are EXPUNGEd, changed flags are reported with an untagged FLAGS FETCH, and newly
+    /// discovered messages raise EXISTS. Messages already known to the session keep their sequence numbers and
+    /// UIDs, and a change that has already been announced is not reported again.
+    /// </summary>
+    private async Task RefreshSelectedMailboxAsync(CancellationToken cancellationToken)
     {
         ImapSelectedMailbox? selected = _selected;
         if (selected is null)
@@ -1710,28 +1727,98 @@ internal sealed class ImapSession
             return;
         }
 
-        List<Message> messages = [];
+        List<Message> current = [];
         foreach (Message message in stored)
         {
             if (!message.IsLocallyDeleted)
             {
-                messages.Add(message);
+                current.Add(message);
             }
         }
 
-        if (messages.Count == selected.Messages.Count)
+        Dictionary<Guid, Message> byId = new(current.Count);
+        foreach (Message message in current)
         {
-            return;
+            byId[message.Id] = message;
         }
 
-        selected.Messages = messages;
-        uint highestUid = messages.Count == 0 ? 0 : messages.Max(static message => message.LocalUid);
+        // Announce removals from the highest sequence number down so that every remaining sequence number
+        // stays valid for the subsequent untagged responses.
+        List<int> removedIndices = [];
+        for (int index = 0; index < selected.Messages.Count; index++)
+        {
+            if (!byId.ContainsKey(selected.Messages[index].Id))
+            {
+                removedIndices.Add(index);
+            }
+        }
+
+        for (int i = removedIndices.Count - 1; i >= 0; i--)
+        {
+            int index = removedIndices[i];
+            if (index >= selected.Messages.Count)
+            {
+                continue;
+            }
+
+            Message removed = selected.Messages[index];
+            selected.Messages.RemoveAt(index);
+            selected.Deleted.Remove(removed.Id);
+            selected.Answered.Remove(removed.Id);
+            selected.Draft.Remove(removed.Id);
+            selected.Keywords.Remove(removed.Id);
+            await WriteLineAsync(
+                "* " + (index + 1).ToString(CultureInfo.InvariantCulture) + " EXPUNGE",
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        // Update existing messages in place, preserving sequence order and UIDs, and report changed flags only.
+        HashSet<Guid> known = new(selected.Messages.Count);
+        for (int index = 0; index < selected.Messages.Count; index++)
+        {
+            Message existing = selected.Messages[index];
+            if (!byId.TryGetValue(existing.Id, out Message? refreshed))
+            {
+                continue;
+            }
+
+            known.Add(existing.Id);
+            List<string> previousFlags = selected.GetFlags(existing);
+            selected.Messages[index] = refreshed;
+            List<string> updatedFlags = selected.GetFlags(refreshed);
+            if (!previousFlags.SequenceEqual(updatedFlags, StringComparer.Ordinal))
+            {
+                await WriteLineAsync(
+                    "* " + (index + 1).ToString(CultureInfo.InvariantCulture) + " FETCH (FLAGS "
+                    + selected.FormatFlags(refreshed) + ")",
+                    cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        // Append messages discovered by the synchronisation worker in store order so existing sequence
+        // numbers and UIDs remain unchanged.
+        List<Message> additions = [];
+        foreach (Message message in current)
+        {
+            if (!known.Contains(message.Id))
+            {
+                additions.Add(message);
+            }
+        }
+
+        if (additions.Count > 0)
+        {
+            selected.Messages.AddRange(additions);
+            await WriteLineAsync(
+                "* " + selected.Messages.Count.ToString(CultureInfo.InvariantCulture) + " EXISTS",
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        uint highestUid = selected.Messages.Count == 0 ? 0 : selected.Messages.Max(static message => message.LocalUid);
         if (highestUid >= selected.UidNext)
         {
-            selected.UidNext = highestUid + 1;
+            selected.UidNext = highestUid == uint.MaxValue ? highestUid : highestUid + 1;
         }
-
-        await WriteLineAsync("* " + messages.Count.ToString(CultureInfo.InvariantCulture) + " EXISTS", cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<List<Folder>> LoadFoldersAsync(CancellationToken cancellationToken)

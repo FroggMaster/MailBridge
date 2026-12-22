@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using MailBridge.Core.Abstractions;
 using MailBridge.Core.Domain;
 using MailBridge.Core.Logging;
@@ -17,6 +18,10 @@ namespace MailBridge.Sync;
 /// Whether the routine pass summary is left out of the log unless the pass stored something, failed or
 /// paused. Short polls run between full passes and would otherwise log every few seconds.
 /// </param>
+/// <param name="RefreshExisting">
+/// Whether stored messages are revisited in a rotating sweep so provider-side read and flag changes
+/// are observed. Short polls leave this off and only look at the newest pages.
+/// </param>
 public sealed record SyncScope(
     DateTimeOffset? Since = null,
     bool IncludeAllFolders = true,
@@ -24,7 +29,8 @@ public sealed record SyncScope(
     int MaxMessagesPerFolder = 500,
     bool FetchBodies = true,
     bool FetchAttachments = true,
-    bool Quiet = false);
+    bool Quiet = false,
+    bool RefreshExisting = true);
 
 /// <summary>What a synchronisation pass achieved.</summary>
 /// <param name="FoldersSeen">The folders the provider reported.</param>
@@ -79,11 +85,15 @@ public sealed record SyncResult(
 public sealed class SyncEngine
 {
     private const int PageSize = 50;
+    private const int RecentPages = 4;
     private const int MaximumPagesPerFolder = 60;
+
+    private static readonly ConditionalWeakTable<IMailStore, SyncFolderCursors> _sharedCursors = new();
 
     private readonly IMailStore _store;
     private readonly IBlobStore _blobs;
     private readonly IProviderTransport _transport;
+    private readonly SyncFolderCursors _cursors;
 
     /// <summary>Creates the engine.</summary>
     public SyncEngine(IMailStore store, IBlobStore blobs, IProviderTransport transport)
@@ -94,6 +104,9 @@ public sealed class SyncEngine
         _store = store;
         _blobs = blobs;
         _transport = transport;
+        // The sweep position belongs to the store, not to one engine instance, because the worker
+        // builds a fresh engine for every pass. Weak keys keep test stores isolated and collectable.
+        _cursors = _sharedCursors.GetValue(store, static _ => new SyncFolderCursors());
     }
 
     /// <summary>Runs one synchronisation pass for an account.</summary>
@@ -283,74 +296,142 @@ public sealed class SyncEngine
         SyncScope scope,
         CancellationToken cancellationToken)
     {
-        // The pass looks at the newest page or two first so new mail is picked up quickly, then continues
-        // the backfill from where the stored messages end instead of rescanning the whole folder from the
-        // top every time.
-        int existing = await _store.CountMessagesAsync(folder.Id, cancellationToken).ConfigureAwait(false);
-        int startPage = Math.Max(0, existing / PageSize - 1);
+        FolderScan scan = new();
+        int cursor = _cursors.NextPage(accountId, folder.Id);
 
-        if (startPage > 0)
-        {
-            FolderOutcome recent = await ScanPagesAsync(
-                accountId,
-                folder,
-                scope,
-                startPage: 0,
-                maxPages: 4,
-                pauseAtPageLimit: false,
-                stopWhenPageHasNoNew: true,
-                stored: 0,
-                updated: 0,
-                attachments: 0,
-                cancellationToken).ConfigureAwait(false);
-            if (recent.Paused || !recent.Completed)
-            {
-                return recent;
-            }
-
-            return await ScanPagesAsync(
-                accountId,
-                folder,
-                scope,
-                startPage: startPage,
-                maxPages: MaximumPagesPerFolder,
-                pauseAtPageLimit: true,
-                stopWhenPageHasNoNew: false,
-                stored: recent.Stored,
-                updated: recent.Updated,
-                attachments: recent.Attachments,
-                cancellationToken).ConfigureAwait(false);
-        }
-
-        return await ScanPagesAsync(
+        // The newest pages are always checked first so new mail and recent state changes are picked
+        // up quickly without waiting for the rotating sweep to reach the top of the folder.
+        await ScanPagesAsync(
             accountId,
             folder,
             scope,
             startPage: 0,
-            maxPages: MaximumPagesPerFolder,
-            pauseAtPageLimit: true,
-            stopWhenPageHasNoNew: false,
-            stored: 0,
-            updated: 0,
-            attachments: 0,
+            maxPages: RecentPages,
+            stopWhenPageHasNoNew: true,
+            scan,
             cancellationToken).ConfigureAwait(false);
+
+        if (scope.RefreshExisting
+            && scan.Completed
+            && scan.LastCompletedPage >= 0
+            && cursor <= scan.LastCompletedPage)
+        {
+            // The sweep can start after the pages the recent scan just covered.
+            cursor = scan.LastCompletedPage + 1;
+            _cursors.SetNextPage(accountId, folder.Id, cursor);
+        }
+
+        if (!scan.Completed || scan.Paused)
+        {
+            return scan.ToOutcome();
+        }
+
+        if (!scope.RefreshExisting)
+        {
+            return scan.ToOutcome();
+        }
+
+        if (scan.ReachedEnd)
+        {
+            // The recent pages covered the whole folder; the next sweep starts from the top again.
+            _cursors.SetNextPage(accountId, folder.Id, 1);
+            return scan.ToOutcome();
+        }
+
+        int sweepStart = cursor;
+        int completedBefore = scan.CompletedPages;
+        int storedBefore = scan.Stored;
+        scan.ReachedEnd = false;
+        scan.HitPageLimit = false;
+
+        // The sweep continues the initial backfill while it has not reached the end of the folder,
+        // then keeps rotating through the stored pages on later passes. Each page is visited once
+        // per sweep and only the list endpoint is used for stored messages, so revisiting existing
+        // messages costs one request per page rather than a body fetch per message.
+        await ScanPagesAsync(
+            accountId,
+            folder,
+            scope,
+            startPage: sweepStart,
+            maxPages: MaximumPagesPerFolder,
+            stopWhenPageHasNoNew: false,
+            scan,
+            cancellationToken).ConfigureAwait(false);
+
+        int completedSweep = scan.CompletedPages - completedBefore;
+        if (scan.HitPageLimit && scan.Completed && !scan.Paused)
+        {
+            if (scan.Stored > storedBefore)
+            {
+                // More messages were being added when the page allowance was reached, so keep the
+                // pass pending instead of advancing the window past the unfetched mail.
+                MailBridgeLog.Info(
+                    "Sync",
+                    "The pass scanned " + MaximumPagesPerFolder.ToString(CultureInfo.InvariantCulture)
+                    + " pages of " + folder.FullName + " and paused before the end of the folder.");
+                scan.Paused = true;
+            }
+            else
+            {
+                MailBridgeLog.Debug(
+                    "Sync",
+                    "The pass revisited " + completedSweep.ToString(CultureInfo.InvariantCulture)
+                    + " pages of " + folder.FullName + " and will continue on the next pass.");
+            }
+        }
+
+        int nextCursor;
+        if (scan.ReachedEnd)
+        {
+            nextCursor = 1;
+        }
+        else if (completedSweep > 0)
+        {
+            nextCursor = sweepStart + completedSweep;
+        }
+        else
+        {
+            nextCursor = sweepStart;
+        }
+
+        _cursors.SetNextPage(accountId, folder.Id, nextCursor);
+        return scan.ToOutcome();
     }
 
-    private async Task<FolderOutcome> ScanPagesAsync(
+    private async Task<bool> ReconcileExistingStateAsync(
+        Message existingMessage,
+        ProviderMessage providerMessage,
+        CancellationToken cancellationToken)
+    {
+        // A pending local value is passed to the store's reconciliation even when it differs
+        // from the provider listing: only the store knows whether that pending value was
+        // already accepted, in which case the differing listing is newer provider state.
+        bool stateMayChange =
+            existingMessage.PendingRead is not null
+            || existingMessage.PendingFlagged is not null
+            || existingMessage.IsRead != providerMessage.IsRead
+            || existingMessage.IsFlagged != providerMessage.IsFlagged;
+        return stateMayChange
+            && await _store.ReconcileProviderMessageStateAsync(
+                existingMessage.Id,
+                providerMessage.IsRead,
+                providerMessage.IsFlagged,
+                cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task ScanPagesAsync(
         Guid accountId,
         Folder folder,
         SyncScope scope,
         int startPage,
         int maxPages,
-        bool pauseAtPageLimit,
         bool stopWhenPageHasNoNew,
-        int stored,
-        int updated,
-        int attachments,
+        FolderScan scan,
         CancellationToken cancellationToken)
     {
         string? continuation = startPage > 0 ? startPage.ToString(CultureInfo.InvariantCulture) : null;
         int pages = 0;
+        int currentPage = startPage;
 
         while (true)
         {
@@ -364,48 +445,56 @@ public sealed class SyncEngine
             catch (ProviderThrottledException ex)
             {
                 MailBridgeLog.Info("Sync", "The message list of folder " + folder.FullName + " is deferred by the request budget: " + ex.Message);
-                return new FolderOutcome(stored, updated, attachments, true, null, true, ex.RetryAfter);
+                scan.Paused = true;
+                scan.RetryAfter = ex.RetryAfter;
+                return;
             }
             catch (ProviderAuthenticationRequiredException ex)
             {
                 // The account needs a person, so the caller reports it once and keeps it quiet until
                 // the operator signs in again.
-                return new FolderOutcome(
-                    stored,
-                    updated,
-                    attachments,
-                    false,
-                    "the message list of " + folder.FullName + " could not be read: " + ex.Message,
-                    FailureKey: SyncFailureKeys.NeedsOperator);
+                scan.Completed = false;
+                scan.StopReason = "the message list of " + folder.FullName + " could not be read: " + ex.Message;
+                scan.FailureKey = SyncFailureKeys.NeedsOperator;
+                return;
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 // The caller logs the failure and keeps it quiet while it repeats, so the engine
                 // only reports it through the result.
-                return new FolderOutcome(stored, updated, attachments, false, "the message list of " + folder.FullName + " could not be read: " + ex.Message);
+                scan.Completed = false;
+                scan.StopReason = "the message list of " + folder.FullName + " could not be read: " + ex.Message;
+                return;
             }
 
             if (page.Messages.Count == 0)
             {
-                break;
+                scan.ReachedEnd = true;
+                return;
             }
 
-            bool reachedOlderThanWindow = false;
-            int newInPage = 0;
+            bool newInPage = false;
 
             foreach (ProviderMessage providerMessage in page.Messages)
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
-                if (scope.Since is { } since && providerMessage.InternalDateUtc < since)
+                Message? existingMessage = await _store.FindMessageAsync(folder.Id, providerMessage.ProviderMessageId, cancellationToken).ConfigureAwait(false);
+                bool outsideIngestWindow = scope.Since is { } since && providerMessage.InternalDateUtc < since;
+
+                if (outsideIngestWindow)
                 {
-                    // The provider lists a folder newest first, so everything after this point is older than
-                    // the window as well. The rest of the page is still inspected in case the order wobbles.
-                    reachedOlderThanWindow = true;
+                    // New-message ingestion stays window-limited, but a message that is already stored
+                    // still has its provider read and flag state reconciled even when it is older than
+                    // the ingestion window.
+                    if (existingMessage is not null
+                        && await ReconcileExistingStateAsync(existingMessage, providerMessage, cancellationToken).ConfigureAwait(false))
+                    {
+                        scan.Updated++;
+                    }
+
                     continue;
                 }
-
-                Message? existingMessage = await _store.FindMessageAsync(folder.Id, providerMessage.ProviderMessageId, cancellationToken).ConfigureAwait(false);
 
                 if (existingMessage is null || existingMessage.Ingest is not (IngestState.Complete or IngestState.Failed))
                 {
@@ -414,78 +503,62 @@ public sealed class SyncEngine
                     {
                         // The budget ran out before this message could be fetched; it stays unstored and
                         // the next pass picks it up again from the same place.
-                        return new FolderOutcome(stored, updated, attachments, true, null, true, storedOutcome.RetryAfter);
+                        scan.Paused = true;
+                        scan.RetryAfter = storedOutcome.RetryAfter;
+                        return;
                     }
 
                     if (storedOutcome.Failure is not null)
                     {
-                        return new FolderOutcome(
-                            stored,
-                            updated,
-                            attachments,
-                            false,
-                            storedOutcome.Failure,
-                            FailureKey: storedOutcome.FailureKey);
+                        scan.Completed = false;
+                        scan.StopReason = storedOutcome.Failure;
+                        scan.FailureKey = storedOutcome.FailureKey;
+                        return;
                     }
 
-                    stored++;
-                    newInPage++;
-                    attachments += storedOutcome.Attachments;
-                    if (stored >= Math.Max(1, scope.MaxMessagesPerFolder))
+                    scan.Stored++;
+                    newInPage = true;
+                    scan.Attachments += storedOutcome.Attachments;
+                    if (scan.Stored >= Math.Max(1, scope.MaxMessagesPerFolder))
                     {
                         // A paced pause: the next pass picks up from the stored messages and continues.
-                        MailBridgeLog.Info("Sync", "The pass stored its allowance of " + stored.ToString(CultureInfo.InvariantCulture) + " messages in " + folder.FullName + " and paused.");
-                        return new FolderOutcome(stored, updated, attachments, true, null, true);
+                        MailBridgeLog.Info("Sync", "The pass stored its allowance of " + scan.Stored.ToString(CultureInfo.InvariantCulture) + " messages in " + folder.FullName + " and paused.");
+                        scan.Paused = true;
+                        return;
                     }
 
                     continue;
                 }
 
-                bool stateMayChange =
-                    (existingMessage.PendingRead is null && existingMessage.IsRead != providerMessage.IsRead)
-                    || existingMessage.PendingRead == providerMessage.IsRead
-                    || (existingMessage.PendingFlagged is null && existingMessage.IsFlagged != providerMessage.IsFlagged)
-                    || existingMessage.PendingFlagged == providerMessage.IsFlagged;
-                if (stateMayChange
-                    // Reconciliation clears a pending local value only when the provider echoes it.
-                    && await _store.ReconcileProviderMessageStateAsync(
-                        existingMessage.Id,
-                        providerMessage.IsRead,
-                        providerMessage.IsFlagged,
-                        cancellationToken).ConfigureAwait(false))
+                if (await ReconcileExistingStateAsync(existingMessage, providerMessage, cancellationToken).ConfigureAwait(false))
                 {
-                    updated++;
+                    scan.Updated++;
                 }
             }
 
             pages++;
-            if (reachedOlderThanWindow || string.IsNullOrEmpty(page.ContinuationToken))
+            scan.CompletedPages++;
+            scan.LastCompletedPage = currentPage;
+            if (string.IsNullOrEmpty(page.ContinuationToken))
             {
-                break;
+                scan.ReachedEnd = true;
+                return;
             }
 
-            if (stopWhenPageHasNoNew && newInPage == 0)
+            if (stopWhenPageHasNoNew && !newInPage)
             {
-                break;
+                return;
             }
 
             if (pages >= Math.Max(1, maxPages))
             {
-                if (pauseAtPageLimit)
-                {
-                    // More pages remain in this folder. Pause without advancing the window so the next pass
-                    // continues where this one stopped.
-                    MailBridgeLog.Info("Sync", "The pass scanned " + pages.ToString(CultureInfo.InvariantCulture) + " pages of " + folder.FullName + " and paused before the end of the folder.");
-                    return new FolderOutcome(stored, updated, attachments, true, null, true);
-                }
-
-                break;
+                scan.HitPageLimit = true;
+                return;
             }
 
             continuation = page.ContinuationToken;
+            currentPage++;
         }
-
-        return new FolderOutcome(stored, updated, attachments, true, null);
     }
 
     private async Task<StoreOutcome> StoreMessageAsync(
@@ -692,6 +765,68 @@ public sealed class SyncEngine
             storedMessage with { Ingest = IngestState.Complete, LastSeenUtc = DateTimeOffset.UtcNow },
             cancellationToken).ConfigureAwait(false);
         return new StoreOutcome(mimeAttachments.Count, null);
+    }
+
+    private sealed class FolderScan
+    {
+        internal int Stored { get; set; }
+
+        internal int Updated { get; set; }
+
+        internal int Attachments { get; set; }
+
+        internal int CompletedPages { get; set; }
+
+        internal int LastCompletedPage { get; set; } = -1;
+
+        internal bool ReachedEnd { get; set; }
+
+        internal bool HitPageLimit { get; set; }
+
+        internal bool Paused { get; set; }
+
+        internal bool Completed { get; set; } = true;
+
+        internal TimeSpan? RetryAfter { get; set; }
+
+        internal string? StopReason { get; set; }
+
+        internal string? FailureKey { get; set; }
+
+        internal FolderOutcome ToOutcome()
+        {
+            return new FolderOutcome(
+                Stored,
+                Updated,
+                Attachments,
+                Completed,
+                StopReason,
+                Paused,
+                RetryAfter,
+                FailureKey);
+        }
+    }
+
+    private sealed class SyncFolderCursors
+    {
+        private readonly object _gate = new();
+        private readonly Dictionary<(Guid AccountId, Guid FolderId), int> _nextPages = [];
+
+        internal int NextPage(Guid accountId, Guid folderId)
+        {
+            lock (_gate)
+            {
+                return _nextPages.TryGetValue((accountId, folderId), out int page) && page > 0 ? page : 1;
+            }
+        }
+
+        internal void SetNextPage(Guid accountId, Guid folderId, int page)
+        {
+            lock (_gate)
+            {
+                _nextPages[(accountId, folderId)] = page > 0 ? page : 1;
+            }
+        }
     }
 
     private readonly record struct FolderOutcome(int Stored, int Updated, int Attachments, bool Completed, string? StopReason, bool Paused = false, TimeSpan? RetryAfter = null, string? FailureKey = null);

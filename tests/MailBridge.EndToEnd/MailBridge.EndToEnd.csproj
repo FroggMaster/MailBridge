@@ -13,6 +13,7 @@
     <ProjectReference Include="..\..\src\MailBridge.Protocols\MailBridge.Protocols.csproj" />
     <ProjectReference Include="..\..\src\MailBridge.Application\MailBridge.Application.csproj" />
     <ProjectReference Include="..\..\src\MailBridge.Sync\MailBridge.Sync.csproj" />
+    <ProjectReference Include="..\..\src\MailBridge.Service\MailBridge.Service.csproj" />
   </ItemGroup>
 
   <ItemGroup>

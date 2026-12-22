@@ -12,7 +12,7 @@ namespace MailBridge.Storage;
 /// SQLite backed implementation of <see cref="IMailStore"/>. One connection is opened per operation,
 /// and every operation runs with WAL, foreign keys, a five second busy timeout and full synchronous durability.
 /// </summary>
-public sealed class SqliteMailStore : IMailStore
+public sealed class SqliteMailStore : IMailStore, IPendingStateTrackingStore
 {
     private const string TimestampFormat = "yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'";
     private const int MaxAttempts = 10;
@@ -146,6 +146,8 @@ public sealed class SqliteMailStore : IMailStore
             is_flagged = excluded.is_flagged,
             pending_read = excluded.pending_read,
             pending_flagged = excluded.pending_flagged,
+            pushed_read = CASE WHEN @pending_read IS NOT NULL AND pending_read = @pending_read THEN pushed_read ELSE NULL END,
+            pushed_flagged = CASE WHEN @pending_flagged IS NOT NULL AND pending_flagged = @pending_flagged THEN pushed_flagged ELSE NULL END,
             ingest_state = excluded.ingest_state,
             fidelity = excluded.fidelity,
             content_hash = excluded.content_hash,
@@ -176,6 +178,8 @@ public sealed class SqliteMailStore : IMailStore
             is_flagged = @is_flagged,
             pending_read = @pending_read,
             pending_flagged = @pending_flagged,
+            pushed_read = CASE WHEN @pending_read IS NOT NULL AND pending_read = @pending_read THEN pushed_read ELSE NULL END,
+            pushed_flagged = CASE WHEN @pending_flagged IS NOT NULL AND pending_flagged = @pending_flagged THEN pushed_flagged ELSE NULL END,
             ingest_state = @ingest_state,
             fidelity = @fidelity,
             content_hash = @content_hash,
@@ -678,6 +682,84 @@ public sealed class SqliteMailStore : IMailStore
     }
 
     /// <inheritdoc/>
+    public Task<IReadOnlyList<PendingMessageState>> ListPendingMessageStatePushesAsync(
+        Guid accountId,
+        int limit,
+        CancellationToken cancellationToken)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(limit);
+        return RunAsync<IReadOnlyList<PendingMessageState>>(
+            "ListPendingMessageStatePushesAsync",
+            async (connection, ct) =>
+            {
+                await using SqliteCommand command = CreateCommand(
+                    connection,
+                    null,
+                    "SELECT " + MessageColumnsAliased + ", m.pushed_read, m.pushed_flagged FROM messages m "
+                    + "JOIN folders f ON f.id = m.folder_id "
+                    + "WHERE m.account_id = @account_id AND f.account_id = @account_id "
+                    + "AND m.is_locally_deleted = 0 "
+                    + "AND (m.pending_read IS NOT NULL OR m.pending_flagged IS NOT NULL) "
+                    + "ORDER BY m.first_seen_utc, m.id LIMIT @limit;");
+                Bind(command, "@account_id", FormatId(accountId));
+                Bind(command, "@limit", limit);
+                await using SqliteDataReader reader = await command.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                List<PendingMessageState> messages = [];
+                while (await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    Message message = ReadMessage(reader);
+                    bool? pushedRead = GetNullableBool(reader, "pushed_read");
+                    bool? pushedFlagged = GetNullableBool(reader, "pushed_flagged");
+                    messages.Add(new PendingMessageState(
+                        message,
+                        pushedRead is not null
+                            && message.PendingRead is not null
+                            && pushedRead == message.PendingRead,
+                        pushedFlagged is not null
+                            && message.PendingFlagged is not null
+                            && pushedFlagged == message.PendingFlagged));
+                }
+
+                return messages;
+            },
+            cancellationToken);
+    }
+
+    /// <inheritdoc/>
+    public Task<bool> MarkPendingStatePushedAsync(
+        Guid messageId,
+        bool? readValue,
+        bool? flaggedValue,
+        CancellationToken cancellationToken)
+    {
+        return RunAsync(
+            "MarkPendingStatePushedAsync",
+            async (connection, ct) =>
+            {
+                await using SqliteCommand command = CreateCommand(
+                    connection,
+                    null,
+                    """
+                    UPDATE messages
+                    SET pushed_read = CASE
+                            WHEN @read_value IS NOT NULL AND pending_read = @read_value THEN @read_value
+                            ELSE pushed_read END,
+                        pushed_flagged = CASE
+                            WHEN @flagged_value IS NOT NULL AND pending_flagged = @flagged_value THEN @flagged_value
+                            ELSE pushed_flagged END
+                    WHERE id = @id
+                      AND ((@read_value IS NOT NULL AND pending_read = @read_value)
+                        OR (@flagged_value IS NOT NULL AND pending_flagged = @flagged_value));
+                    """);
+                Bind(command, "@id", FormatId(messageId));
+                Bind(command, "@read_value", ToDbValue(readValue));
+                Bind(command, "@flagged_value", ToDbValue(flaggedValue));
+                return await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false) > 0;
+            },
+            cancellationToken);
+    }
+
+    /// <inheritdoc/>
     public Task<Message?> FindMessageAsync(Guid folderId, string providerMessageId, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(providerMessageId);
@@ -985,12 +1067,50 @@ public sealed class SqliteMailStore : IMailStore
                     null,
                     """
                     UPDATE messages
-                    SET is_read = CASE WHEN pending_read IS NULL OR pending_read = @provider_read THEN @provider_read ELSE is_read END,
-                        pending_read = CASE WHEN pending_read IS NULL OR pending_read = @provider_read THEN NULL ELSE pending_read END,
-                        is_flagged = CASE WHEN pending_flagged IS NULL OR pending_flagged = @provider_flagged THEN @provider_flagged ELSE is_flagged END,
-                        pending_flagged = CASE WHEN pending_flagged IS NULL OR pending_flagged = @provider_flagged THEN NULL ELSE pending_flagged END,
+                    SET is_read = CASE
+                            WHEN pending_read IS NULL
+                                OR pending_read = @provider_read
+                                OR (pushed_read IS NOT NULL AND pushed_read = pending_read)
+                            THEN @provider_read
+                            ELSE is_read END,
+                        pending_read = CASE
+                            WHEN pending_read IS NULL
+                                OR pending_read = @provider_read
+                                OR (pushed_read IS NOT NULL AND pushed_read = pending_read)
+                            THEN NULL
+                            ELSE pending_read END,
+                        pushed_read = CASE
+                            WHEN pending_read IS NULL
+                                OR pending_read = @provider_read
+                                OR (pushed_read IS NOT NULL AND pushed_read = pending_read)
+                            THEN NULL
+                            ELSE pushed_read END,
+                        is_flagged = CASE
+                            WHEN pending_flagged IS NULL
+                                OR pending_flagged = @provider_flagged
+                                OR (pushed_flagged IS NOT NULL AND pushed_flagged = pending_flagged)
+                            THEN @provider_flagged
+                            ELSE is_flagged END,
+                        pending_flagged = CASE
+                            WHEN pending_flagged IS NULL
+                                OR pending_flagged = @provider_flagged
+                                OR (pushed_flagged IS NOT NULL AND pushed_flagged = pending_flagged)
+                            THEN NULL
+                            ELSE pending_flagged END,
+                        pushed_flagged = CASE
+                            WHEN pending_flagged IS NULL
+                                OR pending_flagged = @provider_flagged
+                                OR (pushed_flagged IS NOT NULL AND pushed_flagged = pending_flagged)
+                            THEN NULL
+                            ELSE pushed_flagged END,
                         last_seen_utc = @last_seen_utc
-                    WHERE id = @id;
+                    WHERE id = @id
+                      AND ((pending_read IS NULL AND is_read != @provider_read)
+                        OR (pending_read IS NOT NULL AND (pending_read = @provider_read
+                            OR (pushed_read IS NOT NULL AND pushed_read = pending_read)))
+                        OR (pending_flagged IS NULL AND is_flagged != @provider_flagged)
+                        OR (pending_flagged IS NOT NULL AND (pending_flagged = @provider_flagged
+                            OR (pushed_flagged IS NOT NULL AND pushed_flagged = pending_flagged))));
                     """);
                 Bind(command, "@id", FormatId(messageId));
                 Bind(command, "@provider_read", ToDbValue(providerRead));

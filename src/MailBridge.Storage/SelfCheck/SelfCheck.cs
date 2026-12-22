@@ -49,10 +49,10 @@ internal static class SelfCheck
 
             await store.InitializeAsync(cancellationToken).ConfigureAwait(false);
             Check(
-                "second initialize is a no-op that records three migrations",
+                "second initialize is a no-op that records four migrations",
                 Convert.ToInt64(
                     await QueryScalarAsync(databasePath, "SELECT COUNT(*) FROM schema_version;", cancellationToken).ConfigureAwait(false),
-                    CultureInfo.InvariantCulture) == 3);
+                    CultureInfo.InvariantCulture) == 4);
             Check(
                 "fresh store has no accounts",
                 (await store.ListAccountsAsync(cancellationToken).ConfigureAwait(false)).Count == 0);
@@ -303,6 +303,68 @@ internal static class SelfCheck
             Check(
                 "read state change lowers the unread count",
                 await store.CountUnreadMessagesAsync(archive.Id, cancellationToken).ConfigureAwait(false) == 0);
+
+            // A local pending value that has not been accepted yet keeps winning over a provider listing
+            // that still shows the old state.
+            Message pendingRead = readMessage with { IsRead = true, PendingRead = true };
+            await store.UpdateMessageAsync(pendingRead, cancellationToken).ConfigureAwait(false);
+            bool staleListingIgnored = !await store
+                .ReconcileProviderMessageStateAsync(stored.Id, false, false, cancellationToken)
+                .ConfigureAwait(false)
+                && await store.FindMessageAsync(archive.Id, "provider-message-1", cancellationToken).ConfigureAwait(false) is
+                    { IsRead: true, PendingRead: true };
+            Check(
+                "unaccepted pending state is not overwritten by the provider listing",
+                staleListingIgnored);
+
+            // After the provider accepts the value, a listing that reports the other state is newer
+            // provider state: it replaces the stale pending value instead of looping through another push.
+            IReadOnlyList<PendingMessageState> pendingEntries = await store
+                .ListPendingMessageStatePushesAsync(account.Id, 10, cancellationToken)
+                .ConfigureAwait(false);
+            bool readMarked = pendingEntries.Count == 1
+                && !pendingEntries[0].ReadPushed
+                && await store.MarkPendingStatePushedAsync(stored.Id, true, null, cancellationToken).ConfigureAwait(false);
+            IReadOnlyList<PendingMessageState> markedEntries = await store
+                .ListPendingMessageStatePushesAsync(account.Id, 10, cancellationToken)
+                .ConfigureAwait(false);
+            Check(
+                "accepted pending state is recorded for the worker",
+                readMarked && markedEntries.Count == 1 && markedEntries[0].ReadPushed);
+            bool newerProviderStateWins = await store
+                .ReconcileProviderMessageStateAsync(stored.Id, false, false, cancellationToken)
+                .ConfigureAwait(false)
+                && await store.FindMessageAsync(archive.Id, "provider-message-1", cancellationToken).ConfigureAwait(false) is
+                    { IsRead: false, PendingRead: null };
+            Check(
+                "newer provider state replaces an accepted pending value",
+                newerProviderStateWins);
+
+            // A later local change clears the accepted marker so it is pushed as a new change.
+            await store.UpdateMessageAsync(
+                pendingRead with { IsRead = true, PendingRead = true },
+                cancellationToken).ConfigureAwait(false);
+            _ = await store.MarkPendingStatePushedAsync(stored.Id, true, null, cancellationToken).ConfigureAwait(false);
+            await store.UpdateMessageAsync(
+                pendingRead with { IsRead = false, PendingRead = false },
+                cancellationToken).ConfigureAwait(false);
+            IReadOnlyList<PendingMessageState> changedEntries = await store
+                .ListPendingMessageStatePushesAsync(account.Id, 10, cancellationToken)
+                .ConfigureAwait(false);
+            Check(
+                "a changed local pending value is not marked as already accepted",
+                changedEntries.Count == 1
+                && changedEntries[0].Message.PendingRead == false
+                && !changedEntries[0].ReadPushed);
+
+            // Restore the read state the later checks expect.
+            _ = await store.ReconcileProviderMessageStateAsync(stored.Id, false, false, cancellationToken).ConfigureAwait(false);
+            _ = await store.ReconcileProviderMessageStateAsync(stored.Id, true, false, cancellationToken).ConfigureAwait(false);
+            Check(
+                "restored read state after pending checks",
+                await store.FindMessageAsync(archive.Id, "provider-message-1", cancellationToken).ConfigureAwait(false) is
+                    { IsRead: true, PendingRead: null }
+                && await store.CountUnreadMessagesAsync(archive.Id, cancellationToken).ConfigureAwait(false) == 0);
             await using (Stream messageStream = await store.OpenMessageContentAsync(readMessage, cancellationToken).ConfigureAwait(false))
             {
                 byte[] roundTripped = await ReadAllBytesAsync(messageStream, cancellationToken).ConfigureAwait(false);
@@ -588,7 +650,7 @@ internal static class SelfCheck
                 File.Exists(backupArchive)
                 && createdBackup.Manifest.Format == BackupManager.FormatName
                 && createdBackup.Manifest.FormatVersion == BackupManager.CurrentFormatVersion
-                && createdBackup.Manifest.Migrations.Count == 3
+                && createdBackup.Manifest.Migrations.Count == 4
                 && createdBackup.Manifest.Counts.Accounts == 1
                 && createdBackup.Manifest.Counts.Folders == 2
                 && createdBackup.Manifest.Counts.Messages == expectedMessages
