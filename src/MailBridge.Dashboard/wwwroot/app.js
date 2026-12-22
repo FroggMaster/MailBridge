@@ -3563,6 +3563,33 @@
         updateLogFollowIndicator();
     }
 
+    function createLogLineNodes(text) {
+        const fragment = document.createDocumentFragment();
+        const hasTrailingNewline = /\r?\n$/.test(text);
+        const lines = text.split(/\r?\n/);
+        if (hasTrailingNewline) {
+            lines.pop();
+        }
+        lines.forEach((line, index) => {
+            const level = logLineLevel(line);
+            if (level === 'WARNING' || level === 'ERROR') {
+                const span = element('span', `log-line log-line-${level.toLowerCase()}`, line);
+                fragment.append(span);
+            } else {
+                fragment.append(document.createTextNode(line));
+            }
+            if (index < lines.length - 1 || hasTrailingNewline) {
+                fragment.append(document.createTextNode('\n'));
+            }
+        });
+        return fragment;
+    }
+
+    function logLineLevel(line) {
+        const match = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3} \[\d+:\d+\] \[([A-Z]+)\] /.exec(line);
+        return match ? match[1] : '';
+    }
+
     function renderLogs() {
         const data = state.logs.data;
         const shouldFollow = state.logs.follow || isLogNearBottom();
@@ -3607,7 +3634,11 @@
         refs.logOutput.classList.toggle('is-empty', placeholder);
         const contentChanged = refs.logOutput.textContent !== nextText;
         if (contentChanged) {
-            refs.logOutput.textContent = nextText;
+            if (placeholder) {
+                refs.logOutput.textContent = nextText;
+            } else {
+                refs.logOutput.replaceChildren(createLogLineNodes(nextText));
+            }
         }
 
         if (missing) {
