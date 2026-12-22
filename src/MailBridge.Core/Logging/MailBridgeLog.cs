@@ -11,6 +11,31 @@ public static class MailBridgeLog
 {
     private static readonly object Gate = new();
 
+    /// <summary>The minimum severity written. Debug shows everything; the default.</summary>
+    public static LogLevel MinimumLevel { get; set; } = LogLevel.Debug;
+
+    /// <summary>Parses a level name, returning Debug when the value is missing or not recognised.</summary>
+    /// <param name="value">The level name, case insensitive.</param>
+    /// <returns>The parsed level, or <see cref="LogLevel.Debug"/>.</returns>
+    public static LogLevel ParseLevel(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return LogLevel.Debug;
+        }
+
+        return value.Trim().ToLowerInvariant() switch
+        {
+            "trace" => LogLevel.Trace,
+            "debug" => LogLevel.Debug,
+            "info" or "information" => LogLevel.Info,
+            "warn" or "warning" => LogLevel.Warning,
+            "error" => LogLevel.Error,
+            "critical" or "fatal" => LogLevel.Critical,
+            _ => LogLevel.Debug,
+        };
+    }
+
     /// <summary>Writes a line to the console and, when configured, to the log file.</summary>
     /// <param name="level">The severity.</param>
     /// <param name="category">The category, for example <c>Sync</c>.</param>
@@ -18,6 +43,11 @@ public static class MailBridgeLog
     /// <param name="properties">Structured properties, written as key and value pairs.</param>
     public static void Write(LogLevel level, string category, string message, IReadOnlyDictionary<string, object?>? properties = null)
     {
+        if (level < MinimumLevel)
+        {
+            return;
+        }
+
         string line = Format(level, category, message, properties);
         lock (Gate)
         {

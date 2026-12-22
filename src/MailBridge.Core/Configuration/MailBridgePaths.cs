@@ -106,24 +106,46 @@ public sealed record MailBridgePaths(
         return null;
     }
 
-    /// <summary>Resolves the data directory override from the command line, the environment or the platform default.</summary>
+    /// <summary>
+    /// Resolves the data directory and reports how it was chosen: the <c>--data-dir</c> option, the
+    /// <c>MAILBRIDGE_DATA_DIR</c> environment variable, the per-user pointer file written after a move, or
+    /// the platform default.
+    /// </summary>
     /// <param name="args">The command line arguments, which may contain <c>--data-dir</c>.</param>
-    /// <returns>The absolute data directory path.</returns>
-    public static string ResolveDataDirectory(string[] args)
+    /// <param name="pointerPath">The pointer file path, or null for the per-user default.</param>
+    /// <returns>The resolved data directory and its source.</returns>
+    public static DataDirectoryResolution ResolveDataDirectoryWithSource(string[] args, string? pointerPath = null)
     {
         string? fromArguments = FindDataDirectoryArgument(args);
         if (!string.IsNullOrWhiteSpace(fromArguments))
         {
-            return Path.GetFullPath(fromArguments);
+            return new DataDirectoryResolution(Path.GetFullPath(fromArguments), DataDirectorySource.Argument, null);
         }
 
         string? fromEnvironment = Environment.GetEnvironmentVariable(DataDirectoryEnvironmentVariable);
         if (!string.IsNullOrWhiteSpace(fromEnvironment))
         {
-            return Path.GetFullPath(fromEnvironment);
+            return new DataDirectoryResolution(Path.GetFullPath(fromEnvironment), DataDirectorySource.Environment, null);
         }
 
-        return DefaultDataDirectory();
+        DataDirectoryPointer? pointer = DataDirectoryPointer.Read(pointerPath);
+        if (!string.IsNullOrWhiteSpace(pointer?.DataDirectory))
+        {
+            string? previous = string.IsNullOrWhiteSpace(pointer.PreviousDataDirectory)
+                ? null
+                : Path.GetFullPath(pointer.PreviousDataDirectory);
+            return new DataDirectoryResolution(Path.GetFullPath(pointer.DataDirectory), DataDirectorySource.Pointer, previous);
+        }
+
+        return new DataDirectoryResolution(DefaultDataDirectory(), DataDirectorySource.Default, null);
+    }
+
+    /// <summary>Resolves the data directory from the command line, the environment, the per-user pointer or the platform default.</summary>
+    /// <param name="args">The command line arguments, which may contain <c>--data-dir</c>.</param>
+    /// <returns>The absolute data directory path.</returns>
+    public static string ResolveDataDirectory(string[] args)
+    {
+        return ResolveDataDirectoryWithSource(args).DataDirectory;
     }
 
     private static void Ensure(string directory, bool create)

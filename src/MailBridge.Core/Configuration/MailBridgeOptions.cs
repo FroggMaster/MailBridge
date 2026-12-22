@@ -44,6 +44,29 @@ public sealed class MailBridgeOptions
 
     /// <summary>The security settings.</summary>
     public SecurityOptions Security { get; set; } = new();
+
+    /// <summary>The logging settings that are editable from the dashboard.</summary>
+    public LogOptions Log { get; set; } = new();
+
+    /// <summary>The backup settings that are editable from the dashboard.</summary>
+    public BackupOptions Backup { get; set; } = new();
+}
+
+/// <summary>The logging settings that are editable from the dashboard.</summary>
+public sealed class LogOptions
+{
+    /// <summary>The minimum severity written to the log file and the console: Debug, Info, Warning or Error.</summary>
+    public string MinimumLevel { get; set; } = "Debug";
+}
+
+/// <summary>The backup settings that are editable from the dashboard.</summary>
+public sealed class BackupOptions
+{
+    /// <summary>
+    /// Where dashboard backups are written. Empty uses <c>&lt;data-dir&gt;/backups</c>; a relative path is
+    /// resolved against the data directory.
+    /// </summary>
+    public string Directory { get; set; } = string.Empty;
 }
 
 /// <summary>General settings.</summary>

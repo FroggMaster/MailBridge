@@ -8,6 +8,7 @@ namespace MailBridge.Core.Abstractions;
 /// <param name="Accounts">The runtime state of each account.</param>
 /// <param name="Listeners">The protocol listeners and whether they are up.</param>
 /// <param name="DataDirectory">The data directory the service is using, when the service reports it.</param>
+/// <param name="SettingsFingerprint">A fingerprint of the settings the service read at start, so the dashboard can show when a restart is pending.</param>
 public sealed record SyncServiceStatus(
     int ProcessId,
     DateTimeOffset StartedUtc,
@@ -15,7 +16,8 @@ public sealed record SyncServiceStatus(
     string Version,
     IReadOnlyList<SyncAccountState> Accounts,
     IReadOnlyList<ListenerStatus> Listeners,
-    string? DataDirectory = null);
+    string? DataDirectory = null,
+    string? SettingsFingerprint = null);
 
 /// <summary>The runtime state of one account, as the sync service reports it.</summary>
 /// <param name="Id">The account identifier.</param>
