@@ -187,6 +187,11 @@
                 <svg class="icon" aria-hidden="true"><use href="#icon-code"></use></svg>
                 <span>Logs</span>
             </button>
+            <button id="tab-settings" class="tab-button" type="button" role="tab" aria-selected="false" aria-controls="panel-settings" tabindex="-1" data-tab="settings">
+                <svg class="icon" aria-hidden="true"><use href="#icon-server"></use></svg>
+                <span>Settings</span>
+                <span id="settings-tab-dot" class="tab-status-dot" title="A restart is pending or a data directory move is running" hidden></span>
+            </button>
         </div>
 
         <section id="panel-overview" class="tab-panel" role="tabpanel" aria-labelledby="tab-overview">
@@ -388,6 +393,13 @@
                         <span>Adds <code>secrets/account-secrets.key</code> to the next backup so stored environment variables stay readable after restoring on another instance. Anyone with the archive can then decrypt values such as the mail.com password. Off by default; you will be asked to confirm before the backup starts.</span>
                     </span>
                 </label>
+                <label class="backup-option" for="backup-include-settings">
+                    <input id="backup-include-settings" type="checkbox">
+                    <span class="backup-option-copy">
+                        <strong>Include dashboard settings</strong>
+                        <span>Adds <code>settings/settings.json</code> to the next backup so the instance settings (sync timing, request budget, log level and backup folder) can be restored with the archive. Off by default; restoring such an archive replaces the current settings file.</span>
+                    </span>
+                </label>
             </div>
 
             <div id="backup-operation" class="backup-operation" aria-label="Backup operation" hidden>
@@ -472,6 +484,116 @@
                 <p>Log entries will appear here after MailBridge creates the shared log file.</p>
             </div>
             <pre id="log-output" class="log-output" tabindex="0" aria-label="Latest MailBridge log lines" aria-live="off" aria-busy="true">Loading logs...</pre>
+        </section>
+        <section id="panel-settings" class="tab-panel" role="tabpanel" aria-labelledby="tab-settings" hidden>
+            <div class="page-heading">
+                <div>
+                    <p class="eyebrow">Instance configuration</p>
+                    <h1 id="settings-title">Settings</h1>
+                    <p class="page-description">Changes are written to <code>settings.json</code> in the data directory and take effect immediately or after the sync service restarts, as marked.</p>
+                </div>
+                <span id="settings-source" class="last-updated">
+                    <svg class="icon" aria-hidden="true"><use href="#icon-folder"></use></svg>
+                    <span>Loading settings</span>
+                </span>
+            </div>
+
+            <div id="settings-restart-banner" class="settings-banner" role="status" hidden>
+                <div>
+                    <strong>Restart the sync service to apply the saved settings</strong>
+                    <p id="settings-restart-text">The running service is still using the settings it started with.</p>
+                </div>
+                <button id="settings-restart-service" class="button button-primary button-compact" type="button">
+                    <svg class="icon" aria-hidden="true"><use href="#icon-restart"></use></svg>
+                    <span>Restart sync service</span>
+                </button>
+            </div>
+
+            <div id="settings-issues" class="inline-error settings-issues" role="alert" hidden></div>
+            <p id="settings-error" class="inline-error" role="alert" hidden></p>
+
+            <form id="settings-form" class="settings-form" novalidate>
+                <div id="settings-sections" class="settings-sections">
+                    <div class="loading-state" role="status">Loading settings...</div>
+                </div>
+                <div class="settings-actions">
+                    <span id="settings-dirty-note" class="settings-dirty-note"></span>
+                    <button id="settings-refresh" class="button button-compact" type="button">
+                        <svg class="icon" aria-hidden="true"><use href="#icon-restart"></use></svg>
+                        <span>Refresh</span>
+                    </button>
+                    <button id="settings-reset-all" class="button button-compact" type="button" disabled>Discard changes</button>
+                    <button id="settings-save" class="button button-primary" type="submit" disabled>
+                        <svg class="icon" aria-hidden="true"><use href="#icon-check"></use></svg>
+                        <span id="settings-save-label">Save settings</span>
+                    </button>
+                </div>
+            </form>
+
+            <section id="storage-section" class="panel storage-section" aria-labelledby="storage-title">
+                <div class="panel-heading">
+                    <div>
+                        <h2 id="storage-title">Storage</h2>
+                        <p>Where the database, mail, profiles, certificates, logs and backups live, and how the data directory was chosen.</p>
+                    </div>
+                    <div class="log-actions">
+                        <button id="storage-refresh" class="button button-compact" type="button">
+                            <svg class="icon" aria-hidden="true"><use href="#icon-restart"></use></svg>
+                            <span>Refresh</span>
+                        </button>
+                        <button id="storage-move" class="button button-primary button-compact" type="button">
+                            <svg class="icon" aria-hidden="true"><use href="#icon-folder"></use></svg>
+                            <span>Move data directory</span>
+                        </button>
+                    </div>
+                </div>
+                <p id="storage-error" class="inline-error" role="alert" hidden></p>
+                <div id="storage-paths" class="storage-paths">
+                    <div class="loading-state" role="status">Loading storage...</div>
+                </div>
+
+                <div id="storage-migration" class="backup-operation storage-operation" aria-label="Data directory move" hidden>
+                    <div class="backup-operation-top">
+                        <div>
+                            <strong id="storage-migration-kind">Moving data directory</strong>
+                            <p id="storage-migration-stage">Preparing the copy</p>
+                        </div>
+                        <strong id="storage-migration-percent" class="backup-operation-percent">Working</strong>
+                    </div>
+                    <div id="storage-progress" class="backup-progress" role="progressbar" aria-label="Data directory move progress" aria-valuemin="0" aria-valuemax="100">
+                        <span id="storage-progress-bar"></span>
+                    </div>
+                    <p id="storage-operation-message" class="backup-operation-message"></p>
+                    <div class="backup-operation-details">
+                        <span id="storage-operation-files"></span>
+                        <span id="storage-operation-bytes"></span>
+                    </div>
+                    <div id="storage-migration-restart" class="storage-restart-row" hidden>
+                        <p id="storage-migration-restart-note" class="backup-restore-note"></p>
+                        <button id="storage-restart-dashboard" class="button button-primary button-compact" type="button">
+                            <svg class="icon" aria-hidden="true"><use href="#icon-restart"></use></svg>
+                            <span>Restart dashboard now</span>
+                        </button>
+                    </div>
+                </div>
+
+                <div id="storage-previous-card" class="storage-previous-card" hidden>
+                    <div class="storage-previous-heading">
+                        <div>
+                            <h3>Previous data directory</h3>
+                            <p>Left in place by the last move. Delete it once you have checked the new location works.</p>
+                        </div>
+                    </div>
+                    <p id="storage-previous-path" class="storage-path"></p>
+                    <p id="storage-previous-summary" class="storage-note"></p>
+                    <div id="storage-previous-items" class="storage-items"></div>
+                    <p id="storage-previous-blocked" class="inline-error" role="alert" hidden></p>
+                    <button id="storage-cleanup" class="button button-danger-ghost button-compact" type="button">
+                        <svg class="icon" aria-hidden="true"><use href="#icon-trash"></use></svg>
+                        <span id="storage-cleanup-label">Delete previous data directory</span>
+                    </button>
+                </div>
+            </section>
         </section>
     </main>
 
@@ -582,6 +704,7 @@
             <div class="modal-body">
                 <p id="restore-target" class="modal-account"></p>
                 <p id="restore-secrets-note" class="modal-warning" hidden></p>
+                <p id="restore-settings-note" class="modal-warning" hidden></p>
                 <p class="modal-description">The sync service will be stopped. The local database, stored mail and certificates will be replaced.</p>
                 <ul class="restore-details">
                     <li>Existing data is moved to a <code>pre-restore-&lt;timestamp&gt;</code> folder first.</li>
@@ -716,6 +839,77 @@
                 </section>
             </div>
         </div>
+    </dialog>
+
+    <dialog id="storage-move-dialog" class="modal modal-small" aria-labelledby="storage-move-title">
+        <form id="storage-move-form" class="modal-shell">
+            <div class="modal-header">
+                <div>
+                    <p class="eyebrow">Move data directory</p>
+                    <h2 id="storage-move-title">Move the data directory?</h2>
+                </div>
+                <button class="icon-button" type="button" data-close-dialog aria-label="Close data directory move">
+                    <svg class="icon" aria-hidden="true"><use href="#icon-close"></use></svg>
+                </button>
+            </div>
+            <div class="modal-body">
+                <p class="modal-description">The sync service is stopped while the database, stored mail, profiles, secrets, certificates and settings are copied to a new folder and verified. The old folder is left untouched and can be deleted after you restart the dashboard.</p>
+                <div class="field">
+                    <label for="storage-move-target">Destination folder</label>
+                    <input id="storage-move-target" type="text" placeholder="D:\MailBridgeData" autocomplete="off" spellcheck="false" required>
+                    <small class="field-hint">An absolute path. The folder must be empty or not exist yet.</small>
+                </div>
+                <div class="backup-options">
+                    <label class="backup-option" for="storage-move-include-backups">
+                        <input id="storage-move-include-backups" type="checkbox">
+                        <span class="backup-option-copy">
+                            <strong>Include backup archives</strong>
+                            <span id="storage-move-backups-note">Also copy the backup folder. Leave unticked to keep the backups where they are.</span>
+                        </span>
+                    </label>
+                </div>
+                <p class="modal-description">Log files are not copied. When the backup folder is left behind, the old folder keeps those archives too.</p>
+                <p id="storage-move-error" class="inline-error" role="alert" hidden></p>
+            </div>
+            <div class="modal-footer">
+                <button class="button" type="button" data-close-dialog>Cancel</button>
+                <button id="storage-move-confirm" class="button button-primary" type="submit">
+                    <svg class="icon" aria-hidden="true"><use href="#icon-folder"></use></svg>
+                    <span>Move data directory</span>
+                </button>
+            </div>
+        </form>
+    </dialog>
+
+    <dialog id="storage-cleanup-dialog" class="modal modal-small" aria-labelledby="storage-cleanup-title">
+        <form id="storage-cleanup-form" class="modal-shell">
+            <div class="modal-header">
+                <div>
+                    <p class="eyebrow danger-text">Permanent action</p>
+                    <h2 id="storage-cleanup-title">Delete previous data directory?</h2>
+                </div>
+                <button class="icon-button" type="button" data-close-dialog aria-label="Close delete previous data directory">
+                    <svg class="icon" aria-hidden="true"><use href="#icon-close"></use></svg>
+                </button>
+            </div>
+            <div class="modal-body">
+                <p id="storage-cleanup-path" class="modal-account"></p>
+                <p id="storage-cleanup-summary" class="modal-warning"></p>
+                <ul class="restore-details">
+                    <li>This permanently deletes every remaining file in the old folder. This action cannot be undone.</li>
+                    <li>Only the folder recorded as the previous data directory is removed; the current data directory and the configured backup folder are never touched.</li>
+                    <li>If the old folder still holds backup archives, they are deleted with everything else in it.</li>
+                </ul>
+                <p id="storage-cleanup-error" class="inline-error" role="alert" hidden></p>
+            </div>
+            <div class="modal-footer">
+                <button class="button" type="button" data-close-dialog>Keep folder</button>
+                <button id="storage-cleanup-confirm" class="button button-danger" type="submit">
+                    <svg class="icon" aria-hidden="true"><use href="#icon-trash"></use></svg>
+                    <span>Delete folder</span>
+                </button>
+            </div>
+        </form>
     </dialog>
 
     <div id="toast-region" class="toast-region" aria-live="polite" aria-relevant="additions"></div>

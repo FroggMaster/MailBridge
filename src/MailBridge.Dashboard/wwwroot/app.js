@@ -10,12 +10,29 @@
     const LOG_LINE_LIMIT = 200;
     const LOG_FOLLOW_THRESHOLD_PX = 30;
     const ENVIRONMENT_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+    const SMTP_SIZE_KEY = 'Smtp:MaxMessageSizeBytes';
+    const BYTES_PER_MIB = 1024 * 1024;
+    const SETTINGS_SECTION_TITLES = {
+        synchronization: 'Synchronisation',
+        requestBudget: 'Provider request budget',
+        browser: 'Browser',
+        mailServer: 'Mail server',
+        logging: 'Logging',
+        storage: 'Storage'
+    };
+    const DATA_DIRECTORY_SOURCE_LABELS = {
+        argument: 'command line --data-dir',
+        environment: 'MAILBRIDGE_DATA_DIR',
+        pointer: 'saved pointer file',
+        default: 'platform default'
+    };
     const TAB_CONFIG = [
         { name: 'overview', buttonRef: 'tabOverview', panelRef: 'panelOverview' },
         { name: 'accounts', buttonRef: 'tabAccounts', panelRef: 'panelAccounts' },
         { name: 'mail', buttonRef: 'tabMail', panelRef: 'panelMail' },
         { name: 'backups', buttonRef: 'tabBackups', panelRef: 'panelBackups' },
-        { name: 'logs', buttonRef: 'tabLogs', panelRef: 'panelLogs' }
+        { name: 'logs', buttonRef: 'tabLogs', panelRef: 'panelLogs' },
+        { name: 'settings', buttonRef: 'tabSettings', panelRef: 'panelSettings' }
     ];
 
     const state = {
@@ -49,6 +66,30 @@
         removeBackupBusy: false,
         environment: null,
         environmentRequest: 0,
+        settings: {
+            data: null,
+            loaded: false,
+            loading: false,
+            saving: false,
+            error: null,
+            loadError: null,
+            draft: {},
+            initial: {},
+            errors: {}
+        },
+        storage: {
+            data: null,
+            loaded: false,
+            loading: false,
+            error: null,
+            loadError: null,
+            moveBusy: false,
+            cleanupBusy: false,
+            restarting: false,
+            cleanup: null,
+            lastMigrationId: null,
+            lastMigrationStatus: null
+        },
         logs: {
             data: null,
             error: null,
@@ -460,6 +501,11 @@
                     : state.logs.scrollTop;
                 updateLogFollowIndicator();
             });
+        }
+
+        if (target.name === 'settings') {
+            void loadSettings();
+            void loadStorage();
         }
 
         if (scroll && window.scrollY > 0) {
@@ -1194,11 +1240,47 @@
         return Boolean(state.backups.operation && state.backups.operation.status === 'running');
     }
 
+    function isStorageOperationRunning() {
+        const migration = state.storage.data && state.storage.data.migration;
+        return Boolean(migration && migration.status === 'running');
+    }
+
+    function isStorageBusy() {
+        return isStorageOperationRunning()
+            || state.storage.moveBusy === true
+            || state.storage.cleanupBusy === true
+            || state.storage.restarting === true;
+    }
+
     function isBackupControlsBusy() {
         return isBackupOperationRunning()
+            || isStorageMigrationBlockingBackups()
+            || state.storage.restarting === true
             || state.backups.requesting === true
             || state.restoreBusy === true
             || state.removeBackupBusy === true;
+    }
+
+    function isStorageMigrationBlockingBackups() {
+        return isStorageOperationRunning() || state.storage.moveBusy === true;
+    }
+
+    function isSettingsDirty() {
+        const draft = state.settings.draft || {};
+        const initial = state.settings.initial || {};
+        return Object.keys(initial).some((key) => draft[key] !== initial[key]);
+    }
+
+    function updateSettingsTabIndicator() {
+        const settings = state.settings.data;
+        const pending = Boolean(settings && settings.pendingRestart === true);
+        const storageBusy = isStorageOperationRunning() || state.storage.moveBusy === true || state.storage.cleanupBusy === true;
+        refs.settingsTabDot.hidden = !(pending || storageBusy);
+        refs.settingsTabDot.title = storageBusy
+            ? 'A data directory operation is running'
+            : pending
+                ? 'The sync service needs a restart to apply saved settings'
+                : '';
     }
 
     function syncBusyStates() {
@@ -1206,19 +1288,22 @@
         const running = state.status && state.status.service && state.status.service.running === true;
         const noStatus = !state.status;
         const backupBusy = isBackupControlsBusy();
+        const storageBusy = isStorageBusy();
+        const migrationRunning = isStorageOperationRunning();
 
-        refs.serviceStart.disabled = noStatus || running || serviceBusy || backupBusy;
-        refs.serviceStop.disabled = noStatus || !running || serviceBusy || backupBusy;
-        refs.serviceRestart.disabled = noStatus || serviceBusy || backupBusy;
+        refs.serviceStart.disabled = noStatus || running || serviceBusy || backupBusy || storageBusy;
+        refs.serviceStop.disabled = noStatus || !running || serviceBusy || backupBusy || storageBusy;
+        refs.serviceRestart.disabled = noStatus || serviceBusy || backupBusy || storageBusy;
         setBusy(refs.serviceStart, state.pending.has('service:start'));
         setBusy(refs.serviceStop, state.pending.has('service:stop'));
         setBusy(refs.serviceRestart, state.pending.has('service:restart'));
-        refs.retryStatus.disabled = state.statusLoading || backupBusy;
+        refs.retryStatus.disabled = state.statusLoading || backupBusy || storageBusy;
         setBusy(refs.retryStatus, state.statusLoading);
 
         refs.backupCreate.disabled = backupBusy;
         refs.backupRefresh.disabled = backupBusy || state.backups.loading;
         refs.backupIncludeSecrets.disabled = backupBusy;
+        refs.backupIncludeSettings.disabled = backupBusy;
         refs.backupFile.disabled = backupBusy;
         refs.backupUpload.disabled = backupBusy || !state.backupFile;
         setBusy(refs.backupCreate, state.backups.requesting);
@@ -1231,6 +1316,52 @@
         refs.backupList.querySelectorAll('[data-backup-restore], [data-backup-remove]').forEach((button) => {
             button.disabled = backupBusy;
         });
+
+        const settingsLoaded = Boolean(state.settings.data);
+        const settingsDirty = isSettingsDirty();
+        refs.settingsSave.disabled = !settingsLoaded || !settingsDirty || state.settings.saving || state.settings.loading || migrationRunning;
+        refs.settingsSaveLabel.textContent = state.settings.saving ? 'Saving...' : 'Save settings';
+        setBusy(refs.settingsSave, state.settings.saving);
+        refs.settingsResetAll.disabled = !settingsLoaded || !settingsDirty || state.settings.saving || state.settings.loading || migrationRunning;
+        refs.settingsRefresh.disabled = state.settings.loading || state.settings.saving || migrationRunning;
+        setBusy(refs.settingsRefresh, state.settings.loading);
+        refs.settingsRestartService.disabled = !settingsLoaded
+            || state.settings.data.pendingRestart !== true
+            || serviceBusy
+            || backupBusy
+            || storageBusy
+            || state.pending.has('service:restart');
+        setBusy(refs.settingsRestartService, state.pending.has('service:restart'));
+
+        const previous = state.storage.data && state.storage.data.previousDataDirectory
+            ? state.storage.data.previousDataDirectory
+            : null;
+        refs.storageRefresh.disabled = state.storage.loading || storageBusy || migrationRunning;
+        setBusy(refs.storageRefresh, state.storage.loading);
+        refs.storageMove.disabled = !state.storage.loaded
+            || storageBusy
+            || migrationRunning
+            || backupBusy
+            || state.storage.restarting === true;
+        refs.storageRestartDashboard.disabled = state.storage.restarting === true || migrationRunning;
+        refs.storageCleanup.disabled = !previous
+            || previous.canDelete !== true
+            || state.storage.cleanupBusy === true
+            || storageBusy
+            || backupBusy;
+        setBusy(refs.storageCleanup, state.storage.cleanupBusy);
+        refs.storageMoveConfirm.disabled = state.storage.moveBusy === true;
+        setBusy(refs.storageMoveConfirm, state.storage.moveBusy);
+        refs.storageMoveDialog.querySelectorAll('[data-close-dialog]').forEach((button) => {
+            button.disabled = state.storage.moveBusy === true;
+        });
+        refs.storageCleanupConfirm.disabled = state.storage.cleanupBusy === true;
+        setBusy(refs.storageCleanupConfirm, state.storage.cleanupBusy);
+        refs.storageCleanupDialog.querySelectorAll('[data-close-dialog]').forEach((button) => {
+            button.disabled = state.storage.cleanupBusy === true;
+        });
+
+        updateSettingsTabIndicator();
 
         refs.backupRemoveConfirm.disabled = state.removeBackupBusy;
         setBusy(refs.backupRemoveConfirm, state.removeBackupBusy);
@@ -1319,6 +1450,11 @@
                 operation.message || (operation.kind === 'restore' ? 'Restore completed.' : 'Backup completed.'),
                 'success'
             );
+            if (operation.kind === 'restore') {
+                void loadSettings(true);
+                void loadStorage();
+                void loadBackups();
+            }
         } else if (operation.status === 'failed') {
             showToast(operation.error || operation.message || 'The backup operation failed.', 'error');
         }
@@ -1438,6 +1574,11 @@
                 secretsBadge.classList.add('backup-secrets-badge');
                 secretsBadge.title = 'This archive contains the account secrets key and can decrypt stored environment variables.';
                 meta.append(secretsBadge);
+            }
+            if (item.includesSettings === true) {
+                const settingsBadge = createStatusBadge('Includes settings', 'accent');
+                settingsBadge.title = 'This archive contains the dashboard settings file and restoring it replaces settings.json.';
+                meta.append(settingsBadge);
             }
             main.append(meta);
 
@@ -1593,7 +1734,7 @@
         }
     }
 
-    async function startBackup(includeSecrets = false) {
+    async function startBackup(includeSecrets = false, includeSettings = false) {
         if (isBackupControlsBusy()) {
             return false;
         }
@@ -1604,7 +1745,10 @@
         try {
             const { response, data } = await fetchJson('/api/v1/backups', {
                 method: 'POST',
-                body: JSON.stringify({ includeSecrets: includeSecrets === true })
+                body: JSON.stringify({
+                    includeSecrets: includeSecrets === true,
+                    includeSettings: includeSettings === true
+                })
             });
             if (data && typeof data === 'object' && data.operation && typeof data.operation === 'object') {
                 state.backups.operation = data.operation;
@@ -1648,9 +1792,10 @@
             return;
         }
         setInlineError(refs.backupSecretsError, '');
-        const started = await startBackup(true);
+        const started = await startBackup(true, refs.backupIncludeSettings.checked);
         if (started) {
             refs.backupIncludeSecrets.checked = false;
+            refs.backupIncludeSettings.checked = false;
             refs.backupSecretsDialog.close();
         } else {
             setInlineError(refs.backupSecretsError, state.backups.error || 'The backup could not be started.');
@@ -1697,6 +1842,11 @@
         refs.restoreSecretsNote.hidden = !includesSecretsKey;
         refs.restoreSecretsNote.textContent = includesSecretsKey
             ? 'This backup includes the account secrets key. Restoring it will replace the local key and make stored environment variables from the backup readable again.'
+            : '';
+        const includesSettings = Boolean(selectedItem && selectedItem.includesSettings === true);
+        refs.restoreSettingsNote.hidden = !includesSettings;
+        refs.restoreSettingsNote.textContent = includesSettings
+            ? 'This backup includes the dashboard settings file. Restoring it replaces the current settings.json; the previous file is moved to the pre-restore folder.'
             : '';
         setInlineError(refs.restoreError, '');
         refs.restoreDialog.showModal();
@@ -1831,6 +1981,883 @@
             setInlineError(refs.backupRemoveError, `The remove request could not reach MailBridge. ${errorMessage(error)}`);
         } finally {
             state.removeBackupBusy = false;
+            syncBusyStates();
+        }
+    }
+
+    function fieldInputValue(field, raw) {
+        if (field.key === SMTP_SIZE_KEY) {
+            const bytes = Number(raw);
+            if (!Number.isFinite(bytes)) {
+                return '';
+            }
+            return String(Math.round((bytes / BYTES_PER_MIB) * 100) / 100);
+        }
+        return raw === null || raw === undefined ? '' : String(raw);
+    }
+
+    function fieldInputToWire(field, inputValue) {
+        if (field.key === SMTP_SIZE_KEY) {
+            const mib = Number(inputValue);
+            if (!Number.isFinite(mib)) {
+                return String(inputValue ?? '').trim();
+            }
+            return String(Math.round(mib * BYTES_PER_MIB));
+        }
+        return String(inputValue ?? '').trim();
+    }
+
+    function fieldUnitLabel(field) {
+        if (field.key === SMTP_SIZE_KEY) {
+            return 'MiB';
+        }
+        return field.unit ? String(field.unit) : '';
+    }
+
+    function settingsSourceInfo(field) {
+        switch (field.source) {
+            case 'dashboard':
+                return { label: 'Dashboard', tone: 'accent' };
+            case 'appsettings':
+                return { label: 'appsettings.json', tone: 'unknown' };
+            case 'environment':
+                return { label: 'Overridden by environment', tone: 'warning' };
+            case 'commandline':
+                return { label: 'Overridden by command line', tone: 'warning' };
+            default:
+                return { label: 'Default', tone: 'unknown' };
+        }
+    }
+
+    function resetSettingsDrafts() {
+        const fields = state.settings.data && Array.isArray(state.settings.data.fields) ? state.settings.data.fields : [];
+        state.settings.initial = {};
+        state.settings.draft = {};
+        fields.forEach((field) => {
+            const display = fieldInputValue(field, field.value);
+            state.settings.initial[field.key] = display;
+            state.settings.draft[field.key] = display;
+        });
+        state.settings.errors = {};
+    }
+
+    function settingsFieldError(field) {
+        const errors = state.settings.errors || {};
+        if (errors[field.key]) {
+            return errors[field.key];
+        }
+        const issues = state.settings.data && Array.isArray(state.settings.data.issues) ? state.settings.data.issues : [];
+        const issue = issues.find((item) => item && item.key === field.key);
+        return issue ? String(issue.message || '') : '';
+    }
+
+    function updateSettingsDirtyState() {
+        const fields = state.settings.data && Array.isArray(state.settings.data.fields) ? state.settings.data.fields : [];
+        const draft = state.settings.draft || {};
+        const initial = state.settings.initial || {};
+        let dirtyCount = 0;
+        fields.forEach((field) => {
+            if (draft[field.key] !== initial[field.key]) {
+                dirtyCount += 1;
+            }
+        });
+        const migrationRunning = isStorageOperationRunning();
+        refs.settingsDirtyNote.textContent = dirtyCount > 0
+            ? `${formatCount(dirtyCount)} unsaved ${plural(dirtyCount, 'change')}`
+            : '';
+        refs.settingsSave.disabled = !state.settings.data
+            || dirtyCount === 0
+            || state.settings.saving
+            || state.settings.loading
+            || migrationRunning;
+        refs.settingsSaveLabel.textContent = state.settings.saving ? 'Saving...' : 'Save settings';
+        refs.settingsResetAll.disabled = !state.settings.data
+            || dirtyCount === 0
+            || state.settings.saving
+            || state.settings.loading
+            || migrationRunning;
+        refs.settingsSections.querySelectorAll('[data-setting-reset]').forEach((button) => {
+            const key = button.dataset.settingReset;
+            const field = fields.find((item) => item.key === key);
+            if (!field) {
+                return;
+            }
+            const isDefault = (draft[key] ?? '') === fieldInputValue(field, field.defaultValue);
+            button.disabled = field.readOnly === true || isDefault || state.settings.saving || state.settings.loading || migrationRunning;
+        });
+    }
+
+    function renderSettings() {
+        const data = state.settings.data;
+        if (!data) {
+            refs.settingsRestartBanner.hidden = true;
+            setInlineError(refs.settingsIssues, '');
+            setInlineError(refs.settingsError, state.settings.loadError || '');
+            refs.settingsSections.replaceChildren(
+                state.settings.loading
+                    ? createLoadingState('Loading settings...')
+                    : createErrorState('Could not load settings', state.settings.loadError || 'Settings are unavailable.', () => void loadSettings(true))
+            );
+            refs.settingsDirtyNote.textContent = '';
+            updateSettingsTabIndicator();
+            return;
+        }
+
+        const sourceText = refs.settingsSource.querySelector('span');
+        if (sourceText) {
+            sourceText.textContent = data.settingsFile || 'Settings file unavailable';
+        }
+        refs.settingsSource.title = data.settingsFile || '';
+
+        const pendingRestart = data.pendingRestart === true;
+        refs.settingsRestartBanner.hidden = !pendingRestart;
+        refs.settingsRestartText.textContent = pendingRestart
+            ? 'The sync service is still using the settings it started with. Restart it to apply the saved values.'
+            : '';
+
+        const issues = Array.isArray(data.issues) ? data.issues : [];
+        const generalIssues = issues
+            .filter((issue) => issue && !issue.key)
+            .map((issue) => String(issue.message || ''))
+            .filter(Boolean);
+        setInlineError(refs.settingsIssues, generalIssues.join(' '));
+        setInlineError(refs.settingsError, state.settings.error || '');
+
+        const fields = Array.isArray(data.fields) ? data.fields : [];
+        const sections = [];
+        const order = [];
+        const grouped = new Map();
+        fields.forEach((field) => {
+            const section = String(field.section || 'other');
+            if (!grouped.has(section)) {
+                grouped.set(section, []);
+                order.push(section);
+            }
+            grouped.get(section).push(field);
+        });
+
+        order.forEach((section) => {
+            const sectionElement = element('section', 'settings-section');
+            const heading = element('h2', 'settings-section-title', SETTINGS_SECTION_TITLES[section] || section);
+            sectionElement.append(heading);
+            const list = element('div', 'settings-fields');
+            grouped.get(section).forEach((field) => {
+                list.append(createSettingsField(field));
+            });
+            sectionElement.append(list);
+            sections.push(sectionElement);
+        });
+
+        if (sections.length === 0) {
+            refs.settingsSections.replaceChildren(createEmptyState('server', 'No settings available', 'The instance has no editable settings.'));
+        } else {
+            refs.settingsSections.replaceChildren(...sections);
+        }
+
+        updateSettingsDirtyState();
+        updateSettingsTabIndicator();
+    }
+
+    function createSettingsField(field) {
+        const key = field.key;
+        const inputId = `setting-${key.replace(/[^A-Za-z0-9]+/g, '-')}`;
+        const wrapper = element('div', 'settings-field');
+        wrapper.dataset.settingKey = key;
+
+        const head = element('div', 'settings-field-head');
+        const label = element('label', 'settings-label', field.label);
+        label.htmlFor = inputId;
+        head.append(label);
+        const badges = element('div', 'settings-badges');
+        const sourceInfo = settingsSourceInfo(field);
+        badges.append(createStatusBadge(sourceInfo.label, sourceInfo.tone, false));
+        if (field.restartRequired === true) {
+            const restartBadge = createStatusBadge('Restart required', 'unknown', false);
+            restartBadge.title = 'A change takes effect after the sync service restarts.';
+            badges.append(restartBadge);
+        }
+        if (field.readOnly && field.overrideName) {
+            const override = element('code', 'settings-override', field.overrideName);
+            override.title = 'This value comes from the environment or command line and overrides the dashboard setting.';
+            badges.append(override);
+        }
+        head.append(badges);
+        wrapper.append(head);
+
+        const currentValue = state.settings.draft[key] !== undefined
+            ? state.settings.draft[key]
+            : fieldInputValue(field, field.value);
+        let control;
+        if (field.kind === 'choice') {
+            control = element('select', 'settings-control');
+            const choices = Array.isArray(field.choices) ? field.choices : [];
+            choices.forEach((choice) => {
+                const option = element('option', '', String(choice));
+                option.value = String(choice);
+                control.append(option);
+            });
+            control.value = currentValue;
+        } else {
+            control = element('input', 'settings-control');
+            control.type = field.kind === 'integer' ? 'number' : 'text';
+            if (field.kind === 'integer') {
+                if (key === SMTP_SIZE_KEY) {
+                    control.min = '1';
+                    control.max = '100';
+                } else {
+                    if (field.minimum !== null && field.minimum !== undefined) {
+                        control.min = String(field.minimum);
+                    }
+                    if (field.maximum !== null && field.maximum !== undefined) {
+                        control.max = String(field.maximum);
+                    }
+                }
+                control.step = '1';
+                control.inputMode = 'numeric';
+            }
+            if (field.readOnly) {
+                control.readOnly = true;
+            }
+            control.value = currentValue;
+        }
+        control.id = inputId;
+        control.disabled = field.readOnly === true;
+        control.spellcheck = false;
+        control.autocomplete = 'off';
+        control.addEventListener(field.kind === 'choice' ? 'change' : 'input', () => {
+            state.settings.draft[key] = control.value;
+            if (state.settings.errors[key]) {
+                delete state.settings.errors[key];
+            }
+            const errorNode = wrapper.querySelector('.settings-field-error');
+            const remaining = settingsFieldError(field);
+            if (errorNode) {
+                errorNode.textContent = remaining;
+                errorNode.hidden = !remaining;
+            }
+            updateSettingsDirtyState();
+            syncBusyStates();
+        });
+        wrapper.append(control);
+
+        const meta = element('div', 'settings-field-meta');
+        const unit = fieldUnitLabel(field);
+        let rangeText = '';
+        if (field.kind === 'integer') {
+            if (key === SMTP_SIZE_KEY) {
+                rangeText = '1 to 100 MiB';
+            } else if (field.minimum !== null && field.minimum !== undefined && field.maximum !== null && field.maximum !== undefined) {
+                rangeText = `${formatCount(field.minimum)} to ${formatCount(field.maximum)}${field.unit ? ` ${field.unit}` : ''}`;
+            }
+        } else if (field.kind === 'choice' && Array.isArray(field.choices)) {
+            rangeText = `Allowed: ${field.choices.join(', ')}`;
+        }
+        const hintParts = [];
+        if (rangeText) {
+            hintParts.push(rangeText);
+        }
+        if (field.hint) {
+            hintParts.push(String(field.hint));
+        }
+        if (field.readOnly) {
+            hintParts.push('Shown read-only because the environment or command line overrides it.');
+        }
+        if (unit && field.kind === 'integer') {
+            hintParts.push(`Unit: ${unit}.`);
+        }
+        const range = element('span', 'settings-range', hintParts.join(' '));
+        meta.append(range);
+
+        const resetButton = element('button', 'button button-small settings-reset', 'Reset to default');
+        resetButton.type = 'button';
+        resetButton.dataset.settingReset = key;
+        resetButton.title = `Reset to the default value (${fieldInputValue(field, field.defaultValue) || 'empty'}).`;
+        resetButton.addEventListener('click', () => {
+            if (field.readOnly || state.settings.saving) {
+                return;
+            }
+            state.settings.draft[key] = fieldInputValue(field, field.defaultValue);
+            if (state.settings.errors[key]) {
+                delete state.settings.errors[key];
+            }
+            renderSettings();
+            syncBusyStates();
+        });
+        meta.append(resetButton);
+        wrapper.append(meta);
+
+        const errorText = settingsFieldError(field);
+        const errorNode = element('p', 'inline-error settings-field-error', errorText);
+        errorNode.setAttribute('role', 'alert');
+        errorNode.hidden = !errorText;
+        wrapper.append(errorNode);
+        return wrapper;
+    }
+
+    async function loadSettings(force = false) {
+        if (state.settings.loading || state.settings.saving) {
+            return;
+        }
+        if (!force && state.settings.loaded) {
+            return;
+        }
+        state.settings.loading = true;
+        state.settings.loadError = null;
+        syncBusyStates();
+        try {
+            const { response, data } = await fetchJson('/api/v1/settings');
+            if (!response.ok) {
+                throw new Error(responseMessage(data) || `Settings request failed with HTTP ${response.status}.`);
+            }
+            if (!data || typeof data !== 'object' || !Array.isArray(data.fields)) {
+                throw new Error('The settings response was not valid.');
+            }
+            state.settings.data = data;
+            state.settings.loaded = true;
+            state.settings.error = null;
+            resetSettingsDrafts();
+        } catch (error) {
+            state.settings.loadError = errorMessage(error);
+        } finally {
+            state.settings.loading = false;
+            renderSettings();
+            syncBusyStates();
+        }
+    }
+
+    async function handleSettingsSubmit(event) {
+        event.preventDefault();
+        if (state.settings.saving || state.settings.loading || !state.settings.data || isStorageOperationRunning()) {
+            return;
+        }
+        const fields = Array.isArray(state.settings.data.fields) ? state.settings.data.fields : [];
+        const values = {};
+        const clientErrors = {};
+        let hasError = false;
+        fields.forEach((field) => {
+            if (field.readOnly) {
+                return;
+            }
+            const key = field.key;
+            const draftValue = state.settings.draft[key];
+            if (draftValue === state.settings.initial[key]) {
+                return;
+            }
+            if (field.kind === 'integer') {
+                if (draftValue === '' || draftValue === null || draftValue === undefined) {
+                    clientErrors[key] = 'Enter a value.';
+                    hasError = true;
+                    return;
+                }
+                const wire = fieldInputToWire(field, draftValue);
+                if (!/^-?\d+$/.test(wire.trim())) {
+                    clientErrors[key] = 'Enter a whole number.';
+                    hasError = true;
+                    return;
+                }
+                values[key] = wire;
+            } else if (field.kind === 'path') {
+                const wire = String(draftValue ?? '').trim();
+                values[key] = wire === '' ? null : wire;
+            } else {
+                values[key] = String(draftValue ?? '');
+            }
+        });
+        if (hasError) {
+            state.settings.errors = clientErrors;
+            state.settings.error = 'Check the highlighted settings.';
+            renderSettings();
+            return;
+        }
+        if (Object.keys(values).length === 0) {
+            return;
+        }
+
+        state.settings.saving = true;
+        state.settings.error = null;
+        state.settings.errors = {};
+        syncBusyStates();
+        try {
+            const { response, data } = await fetchJson('/api/v1/settings', {
+                method: 'PUT',
+                body: JSON.stringify({ values })
+            });
+            if (!response.ok || !data || data.succeeded !== true) {
+                const mapped = {};
+                if (data && Array.isArray(data.errors)) {
+                    data.errors.forEach((item) => {
+                        if (item && item.key) {
+                            mapped[item.key] = String(item.message || '');
+                        }
+                    });
+                }
+                state.settings.errors = mapped;
+                const message = responseMessage(data) || `The settings could not be saved (HTTP ${response.status}).`;
+                state.settings.error = message;
+                showToast(message, 'error');
+                renderSettings();
+                return;
+            }
+            if (data.settings && typeof data.settings === 'object') {
+                state.settings.data = data.settings;
+                state.settings.loaded = true;
+            }
+            state.settings.errors = {};
+            state.settings.error = null;
+            resetSettingsDrafts();
+            showToast(responseMessage(data) || 'Settings saved.', 'success');
+            renderSettings();
+            void loadBackups();
+            void loadStorage();
+            void loadStatus();
+        } catch (error) {
+            const message = `The settings request could not reach MailBridge. ${errorMessage(error)}`;
+            state.settings.error = message;
+            showToast(message, 'error');
+            renderSettings();
+        } finally {
+            state.settings.saving = false;
+            updateSettingsDirtyState();
+            syncBusyStates();
+        }
+    }
+
+    async function handleSettingsRestartService() {
+        if (state.pending.has('service:restart') || !state.settings.data || state.settings.data.pendingRestart !== true) {
+            return;
+        }
+        const result = await performAction({
+            key: 'service:restart',
+            path: '/api/service/restart'
+        });
+        if (result.succeeded) {
+            await loadSettings(true);
+            await loadStorage();
+        }
+    }
+
+    function createStorageRow(label, path, metaText, options = {}) {
+        const row = element('div', 'storage-row');
+        const copy = element('div', 'storage-row-copy');
+        const name = element('span', 'storage-row-label', label);
+        const pathNode = element('code', 'storage-path', path || 'Not configured');
+        pathNode.title = path || '';
+        copy.append(name, pathNode);
+        row.append(copy);
+        const side = element('div', 'storage-row-side');
+        if (metaText) {
+            side.append(element('span', 'storage-meta', metaText));
+        }
+        if (options.badge) {
+            const badge = createStatusBadge(options.badge, options.badgeTone || 'warning', false);
+            if (options.badgeTitle) {
+                badge.title = options.badgeTitle;
+            }
+            side.append(badge);
+        }
+        if (options.error) {
+            const errorNode = element('span', 'inline-error storage-row-error', options.error);
+            side.append(errorNode);
+        }
+        row.append(side);
+        return row;
+    }
+
+    function renderStorage() {
+        const data = state.storage.data;
+        const errorText = state.storage.error || state.storage.loadError || '';
+        if (!data) {
+            setInlineError(refs.storageError, errorText);
+            if (state.storage.loading) {
+                refs.storagePaths.replaceChildren(createLoadingState('Loading storage...'));
+            } else if (errorText) {
+                refs.storagePaths.replaceChildren(createErrorState('Could not load storage', errorText, () => void loadStorage(true)));
+            } else {
+                refs.storagePaths.replaceChildren(createLoadingState('Loading storage...'));
+            }
+            refs.storageMigration.hidden = true;
+            refs.storagePreviousCard.hidden = true;
+            updateSettingsTabIndicator();
+            return;
+        }
+
+        setInlineError(refs.storageError, state.storage.error || '');
+        const rows = [];
+        const sourceLabel = DATA_DIRECTORY_SOURCE_LABELS[data.dataDirectorySource] || String(data.dataDirectorySource || 'unknown');
+        rows.push(createStorageRow('Data directory', data.dataDirectory, `Chosen by ${sourceLabel}`));
+        if (data.settingsPath) {
+            rows.push(createStorageRow('Settings file', data.settingsPath, ''));
+        }
+
+        const database = data.database || {};
+        rows.push(createStorageRow(
+            'Database',
+            database.path,
+            formatBytes(database.sizeBytes),
+            database.movedByMigration === false
+                ? { badge: 'Not moved by migration', badgeTitle: 'This path is configured outside the data directory and stays where it is.' }
+                : {}
+        ));
+
+        const messages = data.messages || {};
+        rows.push(createStorageRow(
+            'Messages',
+            messages.path,
+            `${formatCount(messages.fileCount)} files, ${formatBytes(messages.sizeBytes)}`,
+            messages.movedByMigration === false
+                ? { badge: 'Not moved by migration', badgeTitle: 'This path is configured outside the data directory and stays where it is.' }
+                : {}
+        ));
+
+        const profiles = data.profiles || {};
+        rows.push(createStorageRow(
+            'Browser profiles',
+            profiles.path,
+            `${formatCount(profiles.fileCount)} files, ${formatBytes(profiles.sizeBytes)}`,
+            profiles.movedByMigration === false
+                ? { badge: 'Not moved by migration', badgeTitle: 'This path is configured outside the data directory and stays where it is.' }
+                : {}
+        ));
+
+        const certificates = data.certificates || {};
+        rows.push(createStorageRow(
+            'Certificates',
+            certificates.path,
+            certificates.fileCount > 0 ? `${formatCount(certificates.fileCount)} files, ${formatBytes(certificates.sizeBytes)}` : 'Not created yet'
+        ));
+
+        const secrets = data.secrets || {};
+        rows.push(createStorageRow('Account secrets key', secrets.path, secrets.present === true ? 'Present' : 'Not created yet'));
+
+        const logs = data.logs || {};
+        rows.push(createStorageRow('Log folder', logs.directory, ''));
+        rows.push(createStorageRow('Log file', logs.filePath, formatBytes(logs.sizeBytes)));
+
+        const backups = data.backups || {};
+        rows.push(createStorageRow(
+            'Backups',
+            backups.path,
+            `${formatCount(backups.archiveCount)} ${plural(Number(backups.archiveCount) || 0, 'archive')}, ${formatBytes(backups.sizeBytes)}`,
+            { error: backups.error || '' }
+        ));
+        refs.storagePaths.replaceChildren(...rows);
+
+        renderStorageMigration(data);
+        renderStoragePrevious(data);
+        updateSettingsTabIndicator();
+    }
+
+    function renderStorageMigration(data) {
+        const operation = data.migration;
+        if (!operation) {
+            refs.storageMigration.hidden = true;
+            refs.storageMigrationRestart.hidden = true;
+            return;
+        }
+
+        refs.storageMigration.hidden = false;
+        const running = operation.status === 'running';
+        const failed = operation.status === 'failed';
+        refs.storageMigrationKind.textContent = running
+            ? 'Data directory move in progress'
+            : failed
+                ? 'Data directory move failed'
+                : 'Data directory move complete';
+        refs.storageMigrationStage.textContent = String(operation.stage || (running ? 'Working...' : failed ? 'Failed' : 'Finished'));
+
+        const percentValue = Number(operation.percent);
+        const percent = Number.isFinite(percentValue) ? Math.max(0, Math.min(100, Math.round(percentValue))) : 0;
+        const hasTotals = (Number(operation.bytesTotal) > 0) || (Number(operation.filesTotal) > 0);
+        const indeterminate = running && !hasTotals;
+        refs.storageProgress.classList.toggle('is-indeterminate', indeterminate);
+        refs.storageProgressBar.style.width = indeterminate ? '' : `${percent}%`;
+        if (indeterminate) {
+            refs.storageProgress.removeAttribute('aria-valuenow');
+        } else {
+            refs.storageProgress.setAttribute('aria-valuenow', String(percent));
+        }
+        refs.storageMigrationPercent.textContent = indeterminate ? 'Working' : `${percent}%`;
+        refs.storageOperationMessage.textContent = String(operation.message || operation.error || '');
+
+        const filesTotal = Number(operation.filesTotal);
+        const filesDone = Number(operation.filesDone);
+        refs.storageOperationFiles.textContent = Number.isFinite(filesTotal) && filesTotal > 0
+            ? `${formatCount(filesDone)} / ${formatCount(filesTotal)} files`
+            : '';
+        const bytesTotal = Number(operation.bytesTotal);
+        const bytesDone = Number(operation.bytesDone);
+        refs.storageOperationBytes.textContent = Number.isFinite(bytesTotal) && bytesTotal > 0
+            ? `${formatBytes(bytesDone)} / ${formatBytes(bytesTotal)}`
+            : '';
+
+        const succeeded = operation.status === 'succeeded';
+        const canRestart = succeeded && operation.canRestartDashboard === true;
+        refs.storageMigrationRestart.hidden = !succeeded;
+        if (succeeded) {
+            refs.storageMigrationRestartNote.textContent = canRestart
+                ? 'Restart the dashboard to start using the new data directory. The sync service starts again automatically.'
+                : 'The dashboard is running as a service or without an interactive session. Restart the dashboard service with your service manager to start using the new data directory.';
+            refs.storageRestartDashboard.hidden = !canRestart;
+            refs.storageRestartDashboard.disabled = state.storage.restarting === true || !canRestart;
+            if (state.storage.restarting) {
+                refs.storageMigrationRestartNote.textContent = 'The dashboard is restarting. Waiting for it to answer...';
+            }
+        } else {
+            refs.storageRestartDashboard.hidden = true;
+        }
+    }
+
+    function renderStoragePrevious(data) {
+        const previous = data.previousDataDirectory;
+        if (!previous) {
+            refs.storagePreviousCard.hidden = true;
+            refs.storageCleanup.hidden = true;
+            return;
+        }
+
+        refs.storagePreviousCard.hidden = false;
+        refs.storageCleanup.hidden = false;
+        refs.storagePreviousPath.textContent = previous.path;
+        refs.storagePreviousPath.title = previous.path || '';
+        if (previous.exists === true) {
+            let summary = `${formatCount(previous.fileCount)} files, ${formatBytes(previous.sizeBytes)}.`;
+            if (Number(previous.backupArchiveCount) > 0) {
+                summary += ` Includes ${formatCount(previous.backupArchiveCount)} ${plural(Number(previous.backupArchiveCount), 'backup archive')} in backups/; deleting removes them too.`;
+            }
+            refs.storagePreviousSummary.textContent = summary;
+            const items = Array.isArray(previous.topLevelItems) ? previous.topLevelItems : [];
+            if (items.length > 0) {
+                const more = Number(previous.moreTopLevelItems) > 0 ? `, and ${formatCount(previous.moreTopLevelItems)} more` : '';
+                refs.storagePreviousItems.textContent = `Top level: ${items.join(', ')}${more}`;
+            } else {
+                refs.storagePreviousItems.textContent = '';
+            }
+        } else {
+            refs.storagePreviousSummary.textContent = 'The folder no longer exists on disk. Clearing the record removes the pointer entry.';
+            refs.storagePreviousItems.textContent = '';
+        }
+        setInlineError(refs.storagePreviousBlocked, previous.blockedReason || '');
+        refs.storageCleanupLabel.textContent = previous.exists === true ? 'Delete previous data directory' : 'Clear record';
+        refs.storageCleanup.dataset.previousExists = previous.exists === true ? 'true' : 'false';
+    }
+
+    function handleMigrationTransitions(previous, next) {
+        const previousOperation = previous && previous.migration ? previous.migration : null;
+        const nextOperation = next && next.migration ? next.migration : null;
+        const completed = previousOperation
+            && previousOperation.id
+            && nextOperation
+            && nextOperation.id === previousOperation.id
+            && previousOperation.status === 'running'
+            && nextOperation.status !== 'running';
+        if (!completed) {
+            return;
+        }
+        if (nextOperation.status === 'succeeded') {
+            showToast(nextOperation.message || 'The data directory was copied and verified.', 'success');
+            void loadSettings(true);
+        } else if (nextOperation.status === 'failed') {
+            showToast(nextOperation.error || nextOperation.message || 'The data directory move failed.', 'error');
+            void loadStatus();
+        }
+    }
+
+    async function loadStorage(force = true) {
+        if (state.storage.loading) {
+            return;
+        }
+        if (!force && state.storage.loaded) {
+            return;
+        }
+        state.storage.loading = true;
+        syncBusyStates();
+        try {
+            const { response, data } = await fetchJson('/api/v1/storage');
+            if (!response.ok) {
+                throw new Error(responseMessage(data) || `Storage request failed with HTTP ${response.status}.`);
+            }
+            if (!data || typeof data !== 'object' || Array.isArray(data)) {
+                throw new Error('The storage response was not valid.');
+            }
+            const previous = state.storage.data;
+            state.storage.data = data;
+            state.storage.loaded = true;
+            state.storage.loadError = null;
+            handleMigrationTransitions(previous, data);
+        } catch (error) {
+            state.storage.loadError = errorMessage(error);
+        } finally {
+            state.storage.loading = false;
+            renderStorage();
+            syncBusyStates();
+        }
+    }
+
+    function openStorageMoveDialog() {
+        if (isStorageBusy() || isStorageOperationRunning() || isBackupControlsBusy()) {
+            return;
+        }
+        const data = state.storage.data;
+        const backups = data && data.backups ? data.backups : null;
+        const inside = Boolean(backups && backups.insideDataDirectory === true && !backups.error);
+        refs.storageMoveTarget.value = '';
+        refs.storageMoveIncludeBackups.checked = false;
+        refs.storageMoveIncludeBackups.disabled = !inside;
+        if (backups && backups.error) {
+            refs.storageMoveBackupsNote.textContent = `The backup folder is not valid: ${backups.error}`;
+        } else if (inside) {
+            refs.storageMoveBackupsNote.textContent = `Also copy ${backups.path} (${formatCount(backups.archiveCount)} ${plural(Number(backups.archiveCount) || 0, 'archive')}, ${formatBytes(backups.sizeBytes)}) to the new location. Leave unticked to keep those backups in the old folder.`;
+        } else if (backups) {
+            refs.storageMoveBackupsNote.textContent = `The backup folder ${backups.path} is outside the data directory and stays where it is.`;
+        } else {
+            refs.storageMoveBackupsNote.textContent = 'The backup folder is not known yet.';
+        }
+        setInlineError(refs.storageMoveError, '');
+        openDialog(refs.storageMoveDialog);
+        refs.storageMoveTarget.focus();
+        syncBusyStates();
+    }
+
+    async function handleStorageMoveSubmit(event) {
+        event.preventDefault();
+        if (state.storage.moveBusy) {
+            return;
+        }
+        const target = refs.storageMoveTarget.value.trim();
+        if (!target) {
+            setInlineError(refs.storageMoveError, 'Enter a destination folder.');
+            refs.storageMoveTarget.focus();
+            return;
+        }
+        state.storage.moveBusy = true;
+        setInlineError(refs.storageMoveError, '');
+        syncBusyStates();
+        try {
+            const { response, data } = await fetchJson('/api/v1/storage/migrate', {
+                method: 'POST',
+                body: JSON.stringify({
+                    targetDirectory: target,
+                    includeBackups: refs.storageMoveIncludeBackups.checked === true
+                })
+            });
+            if (response.ok && data && data.started === true) {
+                if (state.storage.data) {
+                    state.storage.data.migration = data.operation && typeof data.operation === 'object' ? data.operation : null;
+                }
+                refs.storageMoveDialog.close();
+                showToast(responseMessage(data) || 'The data directory move started.', 'success');
+                renderStorage();
+            } else {
+                setInlineError(refs.storageMoveError, responseMessage(data) || `The move could not be started (HTTP ${response.status}).`);
+            }
+        } catch (error) {
+            setInlineError(refs.storageMoveError, `The move request could not reach MailBridge. ${errorMessage(error)}`);
+        } finally {
+            state.storage.moveBusy = false;
+            syncBusyStates();
+        }
+    }
+
+    function openStorageCleanupDialog() {
+        const previous = state.storage.data && state.storage.data.previousDataDirectory
+            ? state.storage.data.previousDataDirectory
+            : null;
+        if (!previous || previous.canDelete !== true || state.storage.cleanupBusy || isStorageOperationRunning()) {
+            return;
+        }
+        state.storage.cleanup = previous;
+        refs.storageCleanupPath.textContent = previous.path;
+        refs.storageCleanupSummary.textContent = previous.exists === true
+            ? `${formatCount(previous.fileCount)} files, ${formatBytes(previous.sizeBytes)}${Number(previous.backupArchiveCount) > 0 ? `, including ${formatCount(previous.backupArchiveCount)} ${plural(Number(previous.backupArchiveCount), 'backup archive')} in backups/` : ''}. Deleting removes all of it.`
+            : 'The folder no longer exists on disk. This clears the recorded previous directory.';
+        setInlineError(refs.storageCleanupError, '');
+        openDialog(refs.storageCleanupDialog);
+        syncBusyStates();
+    }
+
+    async function handleStorageCleanupSubmit(event) {
+        event.preventDefault();
+        if (state.storage.cleanupBusy) {
+            return;
+        }
+        state.storage.cleanupBusy = true;
+        setInlineError(refs.storageCleanupError, '');
+        syncBusyStates();
+        try {
+            const { response, data } = await fetchJson('/api/v1/storage/cleanup-previous', {
+                method: 'POST',
+                body: JSON.stringify({ confirm: true })
+            });
+            if (response.ok && data && data.succeeded === true) {
+                if (refs.storageCleanupDialog.open) {
+                    refs.storageCleanupDialog.close();
+                }
+                state.storage.cleanup = null;
+                showToast(responseMessage(data) || 'The previous data directory was deleted.', 'success');
+                await loadStorage();
+            } else {
+                setInlineError(refs.storageCleanupError, responseMessage(data) || `The folder could not be deleted (HTTP ${response.status}).`);
+            }
+        } catch (error) {
+            setInlineError(refs.storageCleanupError, `The delete request could not reach MailBridge. ${errorMessage(error)}`);
+        } finally {
+            state.storage.cleanupBusy = false;
+            syncBusyStates();
+        }
+    }
+
+    async function requestDashboardRestart() {
+        if (state.storage.restarting || isStorageOperationRunning()) {
+            return;
+        }
+        state.storage.restarting = true;
+        syncBusyStates();
+        try {
+            const { response, data } = await fetchJson('/api/v1/storage/restart-dashboard', { method: 'POST' });
+            if (!response.ok || !data || data.succeeded !== true) {
+                const message = responseMessage(data) || `The dashboard could not be restarted (HTTP ${response.status}).`;
+                showToast(message, 'error');
+                state.storage.restarting = false;
+                syncBusyStates();
+                return;
+            }
+            showToast(responseMessage(data) || 'The dashboard is restarting.', 'success');
+            renderStorage();
+            await waitForDashboardRestart();
+        } catch (error) {
+            showToast(`The restart request could not reach MailBridge. ${errorMessage(error)}`, 'error');
+            state.storage.restarting = false;
+            syncBusyStates();
+        }
+    }
+
+    async function waitForDashboardRestart() {
+        let answered = false;
+        for (let attempt = 0; attempt < 45; attempt += 1) {
+            await new Promise((resolve) => window.setTimeout(resolve, 1000));
+            try {
+                const response = await fetch('/api/v1/storage', { cache: 'no-store', headers: { Accept: 'application/json' } });
+                if (response.ok) {
+                    answered = true;
+                    break;
+                }
+            } catch {
+                // The old process stopped and the new one is starting.
+            }
+        }
+        state.storage.restarting = false;
+        if (answered) {
+            state.status = null;
+            state.connectionError = null;
+            state.settings.loaded = false;
+            state.storage.loaded = false;
+            showToast('The dashboard restarted on the new data directory.', 'success');
+            await loadSettings(true);
+            await loadStorage();
+            await loadBackups();
+            await loadStatus();
+        } else {
+            showToast('The dashboard did not answer after the restart. Check that it is running, then refresh the page.', 'error');
             syncBusyStates();
         }
     }
@@ -2088,6 +3115,10 @@
             render();
         }
 
+        if (outcome.succeeded && key.startsWith('service:') && state.settings.loaded && !isSettingsDirty()) {
+            void loadSettings(true);
+        }
+
         await loadStatus();
         return outcome;
     }
@@ -2288,6 +3319,12 @@
         }
         if (dialog === refs.environmentDialog) {
             return state.environment !== null && state.environment.busy === true;
+        }
+        if (dialog === refs.storageMoveDialog) {
+            return state.storage.moveBusy === true;
+        }
+        if (dialog === refs.storageCleanupDialog) {
+            return state.storage.cleanupBusy === true;
         }
         return false;
     }
@@ -2717,7 +3754,12 @@
             if (refs.backupIncludeSecrets.checked) {
                 openBackupSecretsDialog();
             } else {
-                void startBackup(false);
+                void startBackup(false, refs.backupIncludeSettings.checked).then((started) => {
+                    if (started) {
+                        refs.backupIncludeSecrets.checked = false;
+                        refs.backupIncludeSettings.checked = false;
+                    }
+                });
             }
         });
         refs.backupRefresh.addEventListener('click', () => void loadBackups());
@@ -2731,6 +3773,26 @@
         refs.restoreForm.addEventListener('submit', (event) => void handleRestoreSubmit(event));
         refs.backupRemoveForm.addEventListener('submit', (event) => void handleRemoveBackupSubmit(event));
         refs.environmentForm.addEventListener('submit', (event) => void handleEnvironmentSubmit(event));
+
+        refs.settingsForm.addEventListener('submit', (event) => void handleSettingsSubmit(event));
+        refs.settingsRefresh.addEventListener('click', () => void loadSettings(true));
+        refs.settingsResetAll.addEventListener('click', () => {
+            if (state.settings.saving) {
+                return;
+            }
+            resetSettingsDrafts();
+            state.settings.error = null;
+            renderSettings();
+            syncBusyStates();
+        });
+        refs.settingsRestartService.addEventListener('click', () => void handleSettingsRestartService());
+
+        refs.storageRefresh.addEventListener('click', () => void loadStorage());
+        refs.storageMove.addEventListener('click', () => openStorageMoveDialog());
+        refs.storageMoveForm.addEventListener('submit', (event) => void handleStorageMoveSubmit(event));
+        refs.storageCleanup.addEventListener('click', () => openStorageCleanupDialog());
+        refs.storageCleanupForm.addEventListener('submit', (event) => void handleStorageCleanupSubmit(event));
+        refs.storageRestartDashboard.addEventListener('click', () => void requestDashboardRestart());
 
         refs.togglePassword.addEventListener('click', () => {
             const showPassword = refs.credentialInput.type === 'password';
@@ -2777,6 +3839,8 @@
             setInlineError(refs.restoreError, '');
             refs.restoreSecretsNote.hidden = true;
             refs.restoreSecretsNote.textContent = '';
+            refs.restoreSettingsNote.hidden = true;
+            refs.restoreSettingsNote.textContent = '';
             syncBusyStates();
         });
         refs.backupSecretsDialog.addEventListener('close', () => {
@@ -2805,6 +3869,15 @@
             state.folderRequest += 1;
             state.folderMessageRequest += 1;
             state.folderBrowser = null;
+        });
+        refs.storageMoveDialog.addEventListener('close', () => {
+            setInlineError(refs.storageMoveError, '');
+            syncBusyStates();
+        });
+        refs.storageCleanupDialog.addEventListener('close', () => {
+            state.storage.cleanup = null;
+            setInlineError(refs.storageCleanupError, '');
+            syncBusyStates();
         });
     }
 
@@ -2847,7 +3920,23 @@
             'mail-tab-count', 'tab-backups', 'panel-backups', 'backups-tab-count',
             'backups-tab-dot', 'tab-logs', 'panel-logs',
             'backup-remove-dialog', 'backup-remove-form', 'backup-remove-target',
-            'backup-remove-secrets-note', 'backup-remove-error', 'backup-remove-confirm'
+            'backup-remove-secrets-note', 'backup-remove-error', 'backup-remove-confirm',
+            'backup-include-settings', 'restore-settings-note', 'tab-settings', 'panel-settings',
+            'settings-tab-dot', 'settings-source', 'settings-restart-banner', 'settings-restart-text',
+            'settings-restart-service', 'settings-issues', 'settings-error', 'settings-form',
+            'settings-sections', 'settings-dirty-note', 'settings-refresh', 'settings-reset-all',
+            'settings-save', 'settings-save-label', 'storage-refresh', 'storage-move', 'storage-error',
+            'storage-paths', 'storage-migration', 'storage-migration-kind', 'storage-migration-stage',
+            'storage-migration-percent', 'storage-progress', 'storage-progress-bar',
+            'storage-operation-message', 'storage-operation-files', 'storage-operation-bytes',
+            'storage-migration-restart', 'storage-migration-restart-note', 'storage-restart-dashboard',
+            'storage-previous-card', 'storage-previous-path', 'storage-previous-summary',
+            'storage-previous-items', 'storage-previous-blocked', 'storage-cleanup', 'storage-cleanup-label',
+            'storage-move-dialog', 'storage-move-form', 'storage-move-target',
+            'storage-move-include-backups', 'storage-move-backups-note', 'storage-move-error',
+            'storage-move-confirm', 'storage-cleanup-dialog', 'storage-cleanup-form',
+            'storage-cleanup-path', 'storage-cleanup-summary', 'storage-cleanup-error',
+            'storage-cleanup-confirm'
         ];
         const refNames = {
             versionLabel: 'version-label',
@@ -2985,7 +4074,61 @@
             backupRemoveTarget: 'backup-remove-target',
             backupRemoveSecretsNote: 'backup-remove-secrets-note',
             backupRemoveError: 'backup-remove-error',
-            backupRemoveConfirm: 'backup-remove-confirm'
+            backupRemoveConfirm: 'backup-remove-confirm',
+            backupIncludeSettings: 'backup-include-settings',
+            restoreSettingsNote: 'restore-settings-note',
+            tabSettings: 'tab-settings',
+            panelSettings: 'panel-settings',
+            settingsTabDot: 'settings-tab-dot',
+            settingsSource: 'settings-source',
+            settingsRestartBanner: 'settings-restart-banner',
+            settingsRestartText: 'settings-restart-text',
+            settingsRestartService: 'settings-restart-service',
+            settingsIssues: 'settings-issues',
+            settingsError: 'settings-error',
+            settingsForm: 'settings-form',
+            settingsSections: 'settings-sections',
+            settingsDirtyNote: 'settings-dirty-note',
+            settingsRefresh: 'settings-refresh',
+            settingsResetAll: 'settings-reset-all',
+            settingsSave: 'settings-save',
+            settingsSaveLabel: 'settings-save-label',
+            storageRefresh: 'storage-refresh',
+            storageMove: 'storage-move',
+            storageError: 'storage-error',
+            storagePaths: 'storage-paths',
+            storageMigration: 'storage-migration',
+            storageMigrationKind: 'storage-migration-kind',
+            storageMigrationStage: 'storage-migration-stage',
+            storageMigrationPercent: 'storage-migration-percent',
+            storageProgress: 'storage-progress',
+            storageProgressBar: 'storage-progress-bar',
+            storageOperationMessage: 'storage-operation-message',
+            storageOperationFiles: 'storage-operation-files',
+            storageOperationBytes: 'storage-operation-bytes',
+            storageMigrationRestart: 'storage-migration-restart',
+            storageMigrationRestartNote: 'storage-migration-restart-note',
+            storageRestartDashboard: 'storage-restart-dashboard',
+            storagePreviousCard: 'storage-previous-card',
+            storagePreviousPath: 'storage-previous-path',
+            storagePreviousSummary: 'storage-previous-summary',
+            storagePreviousItems: 'storage-previous-items',
+            storagePreviousBlocked: 'storage-previous-blocked',
+            storageCleanup: 'storage-cleanup',
+            storageCleanupLabel: 'storage-cleanup-label',
+            storageMoveDialog: 'storage-move-dialog',
+            storageMoveForm: 'storage-move-form',
+            storageMoveTarget: 'storage-move-target',
+            storageMoveIncludeBackups: 'storage-move-include-backups',
+            storageMoveBackupsNote: 'storage-move-backups-note',
+            storageMoveError: 'storage-move-error',
+            storageMoveConfirm: 'storage-move-confirm',
+            storageCleanupDialog: 'storage-cleanup-dialog',
+            storageCleanupForm: 'storage-cleanup-form',
+            storageCleanupPath: 'storage-cleanup-path',
+            storageCleanupSummary: 'storage-cleanup-summary',
+            storageCleanupError: 'storage-cleanup-error',
+            storageCleanupConfirm: 'storage-cleanup-confirm'
         };
 
         ids.forEach((id) => {
@@ -3000,6 +4143,8 @@
 
     async function initialize() {
         await loadBackups();
+        await loadSettings();
+        await loadStorage();
         if (!isBackupControlsBusy()) {
             await loadStatus();
         }
@@ -3018,6 +4163,11 @@
         window.setInterval(() => void loadStatus(), POLL_INTERVAL_MS);
         window.setInterval(() => void loadLogs(), LOG_POLL_INTERVAL_MS);
         window.setInterval(() => void pollBackupOperation(), BACKUP_POLL_INTERVAL_MS);
+        window.setInterval(() => {
+            if (!document.hidden && isStorageOperationRunning()) {
+                void loadStorage();
+            }
+        }, BACKUP_POLL_INTERVAL_MS);
         window.setInterval(() => {
             if (!isBackupControlsBusy() && !document.hidden) {
                 void loadBackups();
