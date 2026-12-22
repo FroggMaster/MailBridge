@@ -3,6 +3,7 @@ using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using MailBridge.Core.Abstractions;
+using MailBridge.Core.Configuration;
 using MailBridge.Core.Domain;
 using Microsoft.Data.Sqlite;
 
@@ -813,6 +814,232 @@ internal static class SelfCheck
             }
 
             Check("backup verify rejects an archive with a path traversal entry", traversalRejected);
+
+            string settingsTestRoot = Path.Combine(root, "settings-test");
+            InstanceSettingsFile settingsFile = new(settingsTestRoot);
+            settingsFile.ApplyChanges(new Dictionary<string, string?>
+            {
+                [InstanceSettingsCatalog.IntervalSeconds] = "45",
+                [InstanceSettingsCatalog.LogMinimumLevel] = "Warning",
+                [InstanceSettingsCatalog.BackupDirectory] = "backups-two",
+            });
+            IReadOnlyDictionary<string, string?> storedSettings = settingsFile.ReadValues();
+            Check(
+                "settings file stores only the keys that were written",
+                settingsFile.Exists
+                && storedSettings.Count == 3
+                && storedSettings[InstanceSettingsCatalog.IntervalSeconds] == "45"
+                && storedSettings[InstanceSettingsCatalog.LogMinimumLevel] == "Warning"
+                && storedSettings[InstanceSettingsCatalog.BackupDirectory] == "backups-two");
+            settingsFile.ApplyChanges(new Dictionary<string, string?>
+            {
+                [InstanceSettingsCatalog.IntervalSeconds] = null,
+            });
+            IReadOnlyDictionary<string, string?> afterRemoval = settingsFile.ReadValues();
+            Check(
+                "removing a settings key drops it and its empty section",
+                !afterRemoval.ContainsKey(InstanceSettingsCatalog.IntervalSeconds)
+                && afterRemoval.ContainsKey(InstanceSettingsCatalog.LogMinimumLevel)
+                && !File.ReadAllText(settingsFile.Path).Contains("Synchronization", StringComparison.Ordinal));
+
+            IReadOnlyList<InstanceSettingError> settingsErrors = InstanceSettingsCatalog.Validate(new Dictionary<string, string?>
+            {
+                [InstanceSettingsCatalog.QuickPollSeconds] = "3",
+                [InstanceSettingsCatalog.MinRequestDelayMilliseconds] = "500",
+                [InstanceSettingsCatalog.MaxRequestDelayMilliseconds] = "100",
+            });
+            Check(
+                "settings validation rejects the quick poll gap and a maximum delay below the minimum",
+                settingsErrors.Any(static error => error.Key == InstanceSettingsCatalog.QuickPollSeconds)
+                && settingsErrors.Any(static error => error.Key == InstanceSettingsCatalog.MaxRequestDelayMilliseconds));
+            InstanceSettingDescriptor? logDescriptor = InstanceSettingsCatalog.Find(InstanceSettingsCatalog.LogMinimumLevel);
+            Check(
+                "choice settings are normalized case insensitively",
+                logDescriptor is not null
+                && InstanceSettingsCatalog.TryNormalize(logDescriptor, "warning", out string normalizedLog, out _)
+                && normalizedLog == "Warning");
+
+            MailBridgeOptions fingerprintOptions = new();
+            string fingerprintOne = InstanceSettingsCatalog.ComputeFingerprint(fingerprintOptions);
+            fingerprintOptions.Synchronization.IntervalSeconds = 45;
+            string fingerprintTwo = InstanceSettingsCatalog.ComputeFingerprint(fingerprintOptions);
+            Check("settings fingerprint changes when a service setting changes", fingerprintOne != fingerprintTwo);
+
+            string? resolvedBackup = InstanceSettingsCatalog.ResolveBackupDirectory("backups-two", settingsTestRoot, Path.Combine(settingsTestRoot, "messages"), Path.Combine(settingsTestRoot, "profiles"), out _);
+            string? rejectedBackup = InstanceSettingsCatalog.ResolveBackupDirectory("messages", settingsTestRoot, Path.Combine(settingsTestRoot, "messages"), Path.Combine(settingsTestRoot, "profiles"), out string? rejectedBackupError);
+            Check(
+                "backup folder resolves relative to the data directory and rejects the messages folder",
+                resolvedBackup is not null
+                && string.Equals(Path.GetFullPath(resolvedBackup), Path.GetFullPath(Path.Combine(settingsTestRoot, "backups-two")))
+                && rejectedBackup is null
+                && !string.IsNullOrEmpty(rejectedBackupError));
+
+            string pointerPath = Path.Combine(root, "pointer", "data-directory.json");
+            string pointerTarget = Path.Combine(root, "pointer-target");
+            string pointerPrevious = Path.Combine(root, "pointer-previous");
+            DataDirectoryPointer.Write(
+                new DataDirectoryPointer
+                {
+                    DataDirectory = pointerTarget,
+                    PreviousDataDirectory = pointerPrevious,
+                    MigratedUtc = DateTimeOffset.UtcNow,
+                },
+                pointerPath);
+            DataDirectoryPointer? pointerRead = DataDirectoryPointer.Read(pointerPath);
+            Check(
+                "data directory pointer round trips with its previous directory",
+                pointerRead is not null
+                && string.Equals(Path.GetFullPath(pointerRead.DataDirectory!), Path.GetFullPath(pointerTarget))
+                && string.Equals(Path.GetFullPath(pointerRead.PreviousDataDirectory!), Path.GetFullPath(pointerPrevious)));
+
+            string? savedDataDirEnvironment = Environment.GetEnvironmentVariable(MailBridgePaths.DataDirectoryEnvironmentVariable);
+            try
+            {
+                Environment.SetEnvironmentVariable(MailBridgePaths.DataDirectoryEnvironmentVariable, null);
+                DataDirectoryResolution pointerResolution = MailBridgePaths.ResolveDataDirectoryWithSource([], pointerPath);
+                DataDirectoryResolution argumentResolution = MailBridgePaths.ResolveDataDirectoryWithSource(["--data-dir", Path.Combine(root, "argument-target")], pointerPath);
+                Environment.SetEnvironmentVariable(MailBridgePaths.DataDirectoryEnvironmentVariable, Path.Combine(root, "environment-target"));
+                DataDirectoryResolution environmentResolution = MailBridgePaths.ResolveDataDirectoryWithSource([], pointerPath);
+                Check(
+                    "data directory resolution order is argument, environment, pointer, default",
+                    pointerResolution.Source == DataDirectorySource.Pointer
+                    && pointerResolution.PreviouslyUsedDirectory is not null
+                    && argumentResolution.Source == DataDirectorySource.Argument
+                    && environmentResolution.Source == DataDirectorySource.Environment);
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable(MailBridgePaths.DataDirectoryEnvironmentVariable, savedDataDirEnvironment);
+            }
+
+            DataDirectoryPointer.ClearPreviousDirectory(pointerPath);
+            DataDirectoryPointer? pointerAfterClear = DataDirectoryPointer.Read(pointerPath);
+            Check(
+                "clearing the previous directory keeps the current pointer",
+                pointerAfterClear is not null
+                && string.Equals(Path.GetFullPath(pointerAfterClear.DataDirectory!), Path.GetFullPath(pointerTarget))
+                && string.IsNullOrEmpty(pointerAfterClear.PreviousDataDirectory));
+
+            string settingsJsonPath = Path.Combine(root, "settings.json");
+            string settingsJsonContent = "{\"MailBridge\":{\"Synchronization\":{\"IntervalSeconds\":45}}}";
+            await File.WriteAllTextAsync(settingsJsonPath, settingsJsonContent, cancellationToken).ConfigureAwait(false);
+            string settingsArchivePath = Path.Combine(root, "backup-settings.zip");
+            BackupSummary settingsBackup = await backupManager
+                .CreateAsync(settingsArchivePath, overwrite: false, "0.1.0", cancellationToken, progress: null, includeSettings: true)
+                .ConfigureAwait(false);
+            BackupSummary verifiedSettingsBackup = await backupManager.VerifyAsync(settingsArchivePath, cancellationToken).ConfigureAwait(false);
+            Check(
+                "backup includes the settings file only when requested",
+                !createdBackup.Manifest.IncludesSettings
+                && !ArchiveContainsEntry(backupArchive, BackupManager.SettingsEntryName)
+                && ArchiveContainsEntry(settingsArchivePath, BackupManager.SettingsEntryName)
+                && settingsBackup.Manifest.IncludesSettings
+                && verifiedSettingsBackup.Manifest.IncludesSettings
+                && verifiedSettingsBackup.Manifest.Entries.Any(static entry => entry.Path == BackupManager.SettingsEntryName));
+
+            string restoredSettingsPath = Path.Combine(restoreRoot, "settings.json");
+            string oldSettingsContent = "{\"MailBridge\":{\"Synchronization\":{\"IntervalSeconds\":99}}}";
+            await File.WriteAllTextAsync(restoredSettingsPath, oldSettingsContent, cancellationToken).ConfigureAwait(false);
+            SqliteConnection.ClearAllPools();
+            RestoreSummary settingsRestore = await restoreManager
+                .RestoreAsync(settingsArchivePath, force: true, cancellationToken)
+                .ConfigureAwait(false);
+            string restoredSettingsContent = await File.ReadAllTextAsync(restoredSettingsPath, cancellationToken).ConfigureAwait(false);
+            string? movedOldSettings = settingsRestore.PreRestoreDirectory is null
+                ? null
+                : Path.Combine(settingsRestore.PreRestoreDirectory, "settings.json");
+            Check(
+                "restoring an archive with settings replaces settings.json and keeps the old file",
+                settingsRestore.Manifest.IncludesSettings
+                && restoredSettingsContent == settingsJsonContent
+                && movedOldSettings is not null
+                && File.Exists(movedOldSettings)
+                && await File.ReadAllTextAsync(movedOldSettings, cancellationToken).ConfigureAwait(false) == oldSettingsContent);
+
+            string keepSettingsContent = "{\"MailBridge\":{\"Synchronization\":{\"IntervalSeconds\":77}}}";
+            await File.WriteAllTextAsync(restoredSettingsPath, keepSettingsContent, cancellationToken).ConfigureAwait(false);
+            SqliteConnection.ClearAllPools();
+            RestoreSummary plainRestore = await restoreManager
+                .RestoreAsync(backupArchive, force: true, cancellationToken)
+                .ConfigureAwait(false);
+            Check(
+                "restoring an archive without settings leaves settings.json untouched",
+                !plainRestore.Manifest.IncludesSettings
+                && await File.ReadAllTextAsync(restoredSettingsPath, cancellationToken).ConfigureAwait(false) == keepSettingsContent);
+
+            string migrationSource = Path.Combine(root, "migration-source");
+            string migrationSourceDatabase = Path.Combine(migrationSource, "mailbridge.db");
+            string migrationSourceMessages = Path.Combine(migrationSource, "messages");
+            string migrationSourceProfiles = Path.Combine(migrationSource, "profiles");
+            string migrationSourceLogs = Path.Combine(migrationSource, "logs");
+            string migrationSourceBackups = Path.Combine(migrationSource, "backups");
+            SqliteMailStore migrationStore = new(migrationSourceDatabase, new BlobStore(migrationSourceMessages));
+            await migrationStore.InitializeAsync(cancellationToken).ConfigureAwait(false);
+            Account migrationAccount = new(
+                Guid.NewGuid(),
+                "Migration",
+                "migration@example.com",
+                "mailcom",
+                true,
+                false,
+                DateTimeOffset.UtcNow,
+                null,
+                null,
+                null,
+                600000);
+            await migrationStore.AddAccountAsync(migrationAccount, cancellationToken).ConfigureAwait(false);
+            Directory.CreateDirectory(migrationSourceProfiles);
+            await File.WriteAllTextAsync(Path.Combine(migrationSourceProfiles, "profile.txt"), "profile-state", cancellationToken).ConfigureAwait(false);
+            await File.WriteAllTextAsync(Path.Combine(migrationSource, "settings.json"), "{\"MailBridge\":{}}", cancellationToken).ConfigureAwait(false);
+            Directory.CreateDirectory(migrationSourceBackups);
+            await File.WriteAllBytesAsync(Path.Combine(migrationSourceBackups, "one.zip"), [1, 2, 3], cancellationToken).ConfigureAwait(false);
+            MailBridgePaths migrationPaths = new(
+                migrationSource,
+                migrationSourceDatabase,
+                migrationSourceMessages,
+                migrationSourceLogs,
+                migrationSourceProfiles);
+            DataDirectoryMigrator migrator = new(migrationPaths, migrationSourceBackups);
+
+            string migrationTargetOne = Path.Combine(root, "migration-target-one");
+            MigrationTargetValidation nestedTarget = DataDirectoryMigrator.ValidateTarget(migrationSource, Path.Combine(migrationSource, "nested"), 0);
+            MigrationTargetValidation relativeTarget = DataDirectoryMigrator.ValidateTarget(migrationSource, "relative-target", 0);
+            string nonEmptyTarget = Path.Combine(root, "migration-target-nonempty");
+            Directory.CreateDirectory(nonEmptyTarget);
+            await File.WriteAllTextAsync(Path.Combine(nonEmptyTarget, "existing.txt"), "keep", cancellationToken).ConfigureAwait(false);
+            MigrationTargetValidation nonEmptyValidation = DataDirectoryMigrator.ValidateTarget(migrationSource, nonEmptyTarget, 0);
+            MigrationTargetValidation validTarget = DataDirectoryMigrator.ValidateTarget(migrationSource, migrationTargetOne, 0);
+            Check(
+                "migration rejects a nested, relative or non-empty target",
+                !nestedTarget.Valid && !relativeTarget.Valid && !nonEmptyValidation.Valid && validTarget.Valid);
+
+            MigrationResult migrationWithoutBackups = await migrator
+                .MigrateAsync(migrationTargetOne, includeBackups: false, cancellationToken)
+                .ConfigureAwait(false);
+            SqliteMailStore migratedStore = new(Path.Combine(migrationTargetOne, "mailbridge.db"), new BlobStore(Path.Combine(migrationTargetOne, "messages")));
+            Account? migratedAccount = await migratedStore.GetAccountAsync(migrationAccount.Id, cancellationToken).ConfigureAwait(false);
+            Check(
+                "migration copies the database, settings and profiles and verifies the copy",
+                migrationWithoutBackups.CopiedFiles > 0
+                && migratedAccount is not null
+                && migratedAccount.Address == migrationAccount.Address
+                && File.Exists(Path.Combine(migrationTargetOne, "settings.json"))
+                && File.Exists(Path.Combine(migrationTargetOne, "profiles", "profile.txt"))
+                && !File.Exists(Path.Combine(migrationTargetOne, "backups", "one.zip"))
+                && migrationWithoutBackups.Plan.CopyBackups == false
+                && migrationWithoutBackups.Plan.BackupFolderInsideDataDirectory);
+
+            string migrationTargetTwo = Path.Combine(root, "migration-target-two");
+            MigrationResult migrationWithBackups = await migrator
+                .MigrateAsync(migrationTargetTwo, includeBackups: true, cancellationToken)
+                .ConfigureAwait(false);
+            Check(
+                "migration copies the backup folder when asked and leaves the source untouched",
+                migrationWithBackups.Plan.CopyBackups
+                && File.Exists(Path.Combine(migrationTargetTwo, "backups", "one.zip"))
+                && File.Exists(Path.Combine(migrationSourceBackups, "one.zip"))
+                && File.Exists(migrationSourceDatabase)
+                && File.Exists(Path.Combine(migrationSourceProfiles, "profile.txt")));
 
             await store.RemoveAccountAsync(account.Id, cancellationToken).ConfigureAwait(false);
             Check(

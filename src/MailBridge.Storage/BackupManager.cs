@@ -54,6 +54,11 @@ public sealed record BackupManifest(
     [JsonIgnore]
     public bool IncludesSecretsKey => Entries is not null
         && Entries.Any(static entry => entry is not null && string.Equals(entry.Path, BackupManager.SecretsKeyEntryName, StringComparison.Ordinal));
+
+    /// <summary>Whether the archive includes the dashboard settings file under <c>settings/settings.json</c>.</summary>
+    [JsonIgnore]
+    public bool IncludesSettings => Entries is not null
+        && Entries.Any(static entry => entry is not null && string.Equals(entry.Path, BackupManager.SettingsEntryName, StringComparison.Ordinal));
 }
 
 /// <summary>The outcome of creating or verifying a backup archive.</summary>
@@ -99,11 +104,14 @@ public sealed record BackupArchiveInfo(
 /// database as <c>mailbridge.db</c>, every stored payload under <c>messages/</c> and the server
 /// certificates under <c>certs/</c>. The per-instance account secrets key under <c>secrets/</c> is included
 /// only when explicitly requested, because an archive containing it can decrypt stored environment values.
+/// The dashboard settings file is included as <c>settings/settings.json</c> only when explicitly requested.
 /// Browser profiles and logs are not included. The database snapshot is
 /// taken through SQLite's online backup API, so a backup can be created while the service is running.
 /// Restoring replaces the database, the payloads and the certificates, and requires the service and the
 /// dashboard to be stopped. When the archive includes the account secrets key, restoring replaces that key
-/// too and moves the previous key into the pre-restore directory with the replaced data.
+/// too and moves the previous key into the pre-restore directory with the replaced data. When the archive
+/// includes the settings file, restoring replaces <c>settings.json</c> and moves the previous file into the
+/// pre-restore directory; an archive without it leaves the current settings file untouched.
 /// </remarks>
 public sealed class BackupManager
 {
@@ -116,12 +124,17 @@ public sealed class BackupManager
     /// <summary>The archive entry name of the per-instance account secrets key, included only when requested.</summary>
     public const string SecretsKeyEntryName = "secrets/account-secrets.key";
 
+    /// <summary>The archive entry name of the dashboard settings file, included only when requested.</summary>
+    public const string SettingsEntryName = "settings/settings.json";
+
     private const string ManifestEntryName = "manifest.json";
     private const string DatabaseEntryName = "mailbridge.db";
     private const string MessagesDirectoryName = "messages";
     private const string CertificatesDirectoryName = "certs";
     private const string SecretsDirectoryName = "secrets";
     private const string SecretsKeyFileName = "account-secrets.key";
+    private const string SettingsFileName = "settings.json";
+    private const string SettingsDirectoryName = "settings";
     private const string MessagesPrefix = MessagesDirectoryName + "/";
     private const string CertificatesPrefix = CertificatesDirectoryName + "/";
     private const int CopyBufferSize = 81920;
@@ -140,6 +153,7 @@ public sealed class BackupManager
     private readonly string _certificatesDirectory;
     private readonly string _secretsDirectory;
     private readonly string _secretsKeyPath;
+    private readonly string _settingsPath;
 
     /// <summary>Initializes a manager over the given data directory layout.</summary>
     /// <param name="dataDirectory">The root data directory.</param>
@@ -156,6 +170,7 @@ public sealed class BackupManager
         _certificatesDirectory = Path.Combine(_dataDirectory, CertificatesDirectoryName);
         _secretsDirectory = Path.Combine(_dataDirectory, SecretsDirectoryName);
         _secretsKeyPath = Path.Combine(_secretsDirectory, SecretsKeyFileName);
+        _settingsPath = Path.Combine(_dataDirectory, SettingsFileName);
     }
 
     /// <summary>The root data directory the manager reads and restores.</summary>
@@ -175,6 +190,9 @@ public sealed class BackupManager
     /// Whether to include the per-instance account secrets key (<c>secrets/account-secrets.key</c>) when it
     /// exists, so stored environment values stay readable after restoring on another instance.
     /// </param>
+    /// <param name="includeSettings">
+    /// Whether to include the dashboard settings file (<c>settings/settings.json</c>) when it exists.
+    /// </param>
     /// <returns>The written archive and its manifest.</returns>
     public async Task<BackupSummary> CreateAsync(
         string archivePath,
@@ -182,7 +200,8 @@ public sealed class BackupManager
         string applicationVersion,
         CancellationToken cancellationToken,
         IProgress<BackupProgress>? progress = null,
-        bool includeSecrets = false)
+        bool includeSecrets = false,
+        bool includeSettings = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(archivePath);
         ArgumentException.ThrowIfNullOrWhiteSpace(applicationVersion);
@@ -234,7 +253,20 @@ public sealed class BackupManager
                     + "' does not exist; the backup does not include a secrets key.");
             }
 
-            int totalFiles = 1 + payloadFiles.Count + certificateFiles.Count + secretsKeyFiles.Count;
+            List<(string EntryName, string SourcePath)> settingsFiles = [];
+            if (includeSettings && File.Exists(_settingsPath))
+            {
+                settingsFiles.Add((SettingsEntryName, _settingsPath));
+            }
+            else if (includeSettings)
+            {
+                MailBridgeLog.Info(
+                    "Backup",
+                    "The settings file was requested for the backup but '" + _settingsPath
+                    + "' does not exist; the backup does not include settings.");
+            }
+
+            int totalFiles = 1 + payloadFiles.Count + certificateFiles.Count + secretsKeyFiles.Count + settingsFiles.Count;
             long totalBytes = GetFileLengthSafe(snapshotPath);
             foreach ((string _, string sourcePath) in payloadFiles)
             {
@@ -247,6 +279,11 @@ public sealed class BackupManager
             }
 
             foreach ((string _, string sourcePath) in secretsKeyFiles)
+            {
+                totalBytes += GetFileLengthSafe(sourcePath);
+            }
+
+            foreach ((string _, string sourcePath) in settingsFiles)
             {
                 totalBytes += GetFileLengthSafe(sourcePath);
             }
@@ -302,6 +339,15 @@ public sealed class BackupManager
                     progress?.Report(new BackupProgress("Archiving files", filesDone, totalFiles, bytesDone, totalBytes));
                 }
 
+                foreach ((string entryName, string sourcePath) in settingsFiles)
+                {
+                    BackupEntry entry = await AddFileEntryAsync(archive, entryName, sourcePath, cancellationToken).ConfigureAwait(false);
+                    entries.Add(entry);
+                    filesDone++;
+                    bytesDone += entry.SizeBytes;
+                    progress?.Report(new BackupProgress("Archiving files", filesDone, totalFiles, bytesDone, totalBytes));
+                }
+
                 BackupCounts counts = databaseCounts with
                 {
                     BlobFiles = payloadFiles.Count,
@@ -330,7 +376,8 @@ public sealed class BackupManager
                 "Backup created at " + target + " (" + archiveBytes.ToString("N0", CultureInfo.InvariantCulture) + " bytes, "
                 + manifest.Counts.Messages.ToString("N0", CultureInfo.InvariantCulture) + " messages, "
                 + manifest.Counts.BlobFiles.ToString("N0", CultureInfo.InvariantCulture) + " payload files"
-                + (manifest.IncludesSecretsKey ? ", including the account secrets key" : "") + ").");
+                + (manifest.IncludesSecretsKey ? ", including the account secrets key" : "")
+                + (manifest.IncludesSettings ? ", including the settings file" : "") + ").");
             return new BackupSummary(target, archiveBytes, manifest);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SqliteException)
@@ -502,13 +549,14 @@ public sealed class BackupManager
             SqliteConnection.ClearAllPools();
 
             progress?.Report(new BackupProgress("Replacing local data", manifest.Entries.Count, manifest.Entries.Count, manifest.Counts.BlobBytes, manifest.Counts.BlobBytes));
-            ApplyRestore(stagingDirectory, preRestoreDirectory, manifest.IncludesSecretsKey);
+            ApplyRestore(stagingDirectory, preRestoreDirectory, manifest.IncludesSecretsKey, manifest.IncludesSettings);
             MailBridgeLog.Info(
                 "Backup",
                 "Backup restored from " + source + " into " + _dataDirectory + " ("
                 + manifest.Counts.Messages.ToString("N0", CultureInfo.InvariantCulture) + " messages, "
                 + manifest.Counts.BlobFiles.ToString("N0", CultureInfo.InvariantCulture) + " payload files"
-                + (manifest.IncludesSecretsKey ? ", account secrets key restored" : "") + ").");
+                + (manifest.IncludesSecretsKey ? ", account secrets key restored" : "")
+                + (manifest.IncludesSettings ? ", settings file restored" : "") + ").");
             return new RestoreSummary(source, manifest, preRestoreDirectory);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SqliteException)
@@ -614,7 +662,7 @@ public sealed class BackupManager
         return candidate;
     }
 
-    private void ApplyRestore(string stagingDirectory, string? preRestoreDirectory, bool restoreSecretsKey)
+    private void ApplyRestore(string stagingDirectory, string? preRestoreDirectory, bool restoreSecretsKey, bool restoreSettings)
     {
         List<(string Name, string Path)> items =
         [
@@ -629,6 +677,13 @@ public sealed class BackupManager
             // The archive replaces the per-instance key, so the previous key is preserved with the
             // rest of the replaced data. Archives without the key leave the existing key untouched.
             items.Add((SecretsDirectoryName, _secretsDirectory));
+        }
+
+        if (restoreSettings)
+        {
+            // Likewise, an archive with settings replaces settings.json and preserves the previous file;
+            // an archive without settings leaves the current settings.json untouched.
+            items.Add((SettingsFileName, _settingsPath));
         }
 
         List<(string From, string To)> movedOld = [];
@@ -709,6 +764,18 @@ public sealed class BackupManager
                 {
                     RestrictSecretsPermissions();
                 }
+            }
+
+            if (restoreSettings)
+            {
+                string stagedSettings = Path.Combine(stagingDirectory, SettingsDirectoryName, SettingsFileName);
+                if (!File.Exists(stagedSettings))
+                {
+                    throw new MailStoreException("BackupManager.RestoreAsync: the staged settings file is missing.");
+                }
+
+                MovePath(stagedSettings, _settingsPath);
+                movedNew.Add((stagedSettings, _settingsPath));
             }
 
             if (!Directory.Exists(_messagesDirectory))
@@ -1082,6 +1149,7 @@ public sealed class BackupManager
             long blobBytes = 0;
             int certificateFiles = 0;
             int secretsKeyFiles = 0;
+            int settingsFiles = 0;
             foreach (BackupEntry entry in manifest.Entries)
             {
                 if (entry.Path.StartsWith(MessagesPrefix, StringComparison.Ordinal))
@@ -1097,6 +1165,10 @@ public sealed class BackupManager
                 {
                     secretsKeyFiles++;
                 }
+                else if (string.Equals(entry.Path, SettingsEntryName, StringComparison.Ordinal))
+                {
+                    settingsFiles++;
+                }
                 else if (!string.Equals(entry.Path, DatabaseEntryName, StringComparison.Ordinal))
                 {
                     throw new MailStoreException("Backup manifest lists unexpected entry '" + entry.Path + "'.");
@@ -1106,6 +1178,11 @@ public sealed class BackupManager
             if (secretsKeyFiles > 1)
             {
                 throw new MailStoreException("Backup manifest lists the account secrets key more than once.");
+            }
+
+            if (settingsFiles > 1)
+            {
+                throw new MailStoreException("Backup manifest lists the settings file more than once.");
             }
 
             BackupCounts actualCounts = databaseCounts with
@@ -1241,7 +1318,8 @@ public sealed class BackupManager
 
         if (string.Equals(name, ManifestEntryName, StringComparison.Ordinal)
             || string.Equals(name, DatabaseEntryName, StringComparison.Ordinal)
-            || string.Equals(name, SecretsKeyEntryName, StringComparison.Ordinal))
+            || string.Equals(name, SecretsKeyEntryName, StringComparison.Ordinal)
+            || string.Equals(name, SettingsEntryName, StringComparison.Ordinal))
         {
             return true;
         }
