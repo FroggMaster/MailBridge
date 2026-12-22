@@ -374,7 +374,7 @@ made the call, in `X-UI-App`, and the `Origin` and `Referer` of the webmailer.
 | Message list | `POST https://maillist.mail.com/Mailbox/Mail` | request `application/vnd.1and1.mms.inboxadrequest-v1+json`, response `application/vnd.1and1.mms.unified-maillist-v1+json` |
 | One message | `GET https://webmail-cats-live.mail.com/mailbox/primary/mailheader/{mailId}` | `application/vnd.ui.trinity.message+json` |
 | Message body | `POST https://mailcom.mailbody-ui.de/Mail/{mailId}/Body/html` | `text/html` |
-| Read state and flags | `POST https://mailcollector.mail.com/mailcollectors/trigger` | empty |
+| Read state and flags | `POST https://webmail-cats-live.mail.com/mailbox/primary/MailBatchUpdate` | `application/vnd.ui.trinity.message.batchupdate-v2+json` |
 | Account settings | `GET https://webmail-cats-live.mail.com/mailaccount/primary/Setting` | `application/vnd.ui.trinity.usersettings-v1+json` |
 | Aliases | `GET https://webmail-cats-live.mail.com/mailaccount/primary/emailaddresses` | `application/vnd.ui.trinity.mailaddress.list-v5+json` |
 | Signature | `GET https://webmail-cats-live.mail.com/mailaccount/primary/emailsignature/{address}/usersignature` | `text/plain` |
@@ -445,15 +445,12 @@ rather than from the raw message. A message in this archive is therefore
 always reconstructed, and the reconstruction is complete: the headers are
 structured and exact, and the body is the provider's own rendered HTML.
 
-**Reading a body does not mark the message read.** The read state is driven
-by a separate call, `POST https://mailcollector.mail.com/mailcollectors/trigger`,
-which the application makes when a message is opened. The body endpoint takes
-a token and returns the body on its own. An archive can therefore fetch bodies
-for a backfill without touching the read state on the provider, which is the
-difference between archiving a mailbox and marking the whole mailbox read.
-This is confirmed by the capture, in which the body was fetched and the
-collector trigger was made separately, but the next capture should compare a
-message's read flag before and after a body only fetch to close it.
+**Reading a body does not mark the message read.** Opening a message also
+produces a separate collector trigger in the web application, but explicit
+read, unread, and flag updates use the mailbox `MailBatchUpdate` endpoint with
+the target message URI in `mailURIs`. The body endpoint takes a token and
+returns the body on its own. An archive can therefore fetch bodies for a
+backfill without touching the read state on the provider.
 
 **The header set is complete and structured**, which is better than the
 partly guesswork the earlier research left. `messageId`, `from`, `to`, `cc`,

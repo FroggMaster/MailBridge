@@ -33,7 +33,7 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
     private const string MailHeaderBaseUrl = "https://webmail-cats-live.mail.com/mailbox/primary/mailheader/";
     private const string MailBodyBaseUrl = "https://mailcom.mailbody-ui.de/Mail/";
     private const string AttachmentDownloadBase = "https://attachment-download.mail.com";
-    private const string CollectorTriggerUrl = "https://mailcollector.mail.com/mailcollectors/trigger";
+    private const string MailBatchUpdateUrl = "https://webmail-cats-live.mail.com/mailbox/primary/MailBatchUpdate";
     private const string WebmailerOrigin = "https://webmailer.mail.com";
     private const string WebmailerReferer = "https://webmailer.mail.com/";
     private const string SidebarUiApp = "mailcom.webmailer.mail-sidebar/5.3.9";
@@ -47,7 +47,7 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
     private const string BodyAccept = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
     private const string ScopeMailboxRead = "mail_mailbox_r";
     private const string ScopeAttachmentRead = "mail_attachment_r";
-    private const string ScopeMailCollectWrite = "mail_mailcollect_w";
+    private const string ScopeMailboxWrite = "mail_mailbox_w";
     private const int PageSize = 50;
 
     private static readonly TimeSpan _tokenWaitTimeout = TimeSpan.FromSeconds(30);
@@ -1749,19 +1749,20 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
         CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(providerMessageId);
-        AccountState state = GetAccountState(accountId);
-        if (Interlocked.Exchange(ref state.CollectorShapeWarningLogged, 1) == 0)
-        {
-            MailBridgeLog.Warn(
-                "MailCom",
-                "The mail.com collector trigger request payload was not observed live. Sending the reconstructed JSON payload with mailIdentifier and the requested state field; verify against a live capture before relying on remote read or flag changes.");
-        }
-
-        string token = await GetTokenAsync(accountId, ScopeMailCollectWrite, cancellationToken).ConfigureAwait(false);
-        using HttpRequestMessage request = CreateApiRequest(HttpMethod.Post, CollectorTriggerUrl, token, "application/json", MailListUiApp);
-        string json = "{\"mailIdentifier\":" + JsonSerializer.Serialize(providerMessageId)
-            + "," + JsonSerializer.Serialize(field) + ":" + (value ? "true" : "false") + "}";
-        AddJsonBody(request, json, "application/json");
+        string token = await GetTokenAsync(accountId, ScopeMailboxWrite, cancellationToken).ConfigureAwait(false);
+        string url = MailBatchUpdateUrl + "?absoluteURI=false&no_cache=" + NoCacheToken();
+        using HttpRequestMessage request = CreateApiRequest(
+            HttpMethod.Post,
+            url,
+            token,
+            "application/vnd.ui.trinity.message.batchupdate.result-v2+json",
+            MailListUiApp);
+        string json = "{\"" + field + "\":" + (value ? "true" : "false")
+            + ",\"mailURIs\":[" + JsonSerializer.Serialize("../../Mail/" + providerMessageId) + "]}";
+        AddJsonBody(
+            request,
+            json,
+            "application/vnd.ui.trinity.message.batchupdate-v2+json");
 
         using HttpResponseMessage response = await SendWithBudgetAsync(
             accountId,
@@ -2003,7 +2004,6 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
         /// <summary>Download authorisation paths per message, reused for every attachment of the message while fresh.</summary>
         public ConcurrentDictionary<string, CachedAuthorization> AuthorizationCatalog { get; } = new(StringComparer.Ordinal);
 
-        public int CollectorShapeWarningLogged;
     }
 
     private sealed record CachedAttachments(MailComAttachments Attachments, DateTimeOffset ObservedAtUtc);
