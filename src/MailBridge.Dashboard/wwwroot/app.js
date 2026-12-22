@@ -3572,7 +3572,7 @@
         }
         lines.forEach((line, index) => {
             const level = logLineLevel(line);
-            if (level === 'WARNING' || level === 'ERROR') {
+            if (level === 'DEBUG' || level === 'WARNING' || level === 'ERROR' || level === 'CRITICAL') {
                 const span = element('span', `log-line log-line-${level.toLowerCase()}`, line);
                 fragment.append(span);
             } else {

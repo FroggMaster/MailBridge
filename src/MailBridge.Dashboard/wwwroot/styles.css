@@ -2407,8 +2407,17 @@ h3 {
     color: var(--warning);
 }
 
+.log-line-debug {
+    color: var(--subtle);
+}
+
 .log-line-error {
     color: #ff6b78;
+}
+
+.log-line-critical {
+    color: #ff6b78;
+    font-weight: 700;
 }
 
 .logs-empty {
