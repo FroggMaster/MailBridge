@@ -223,7 +223,11 @@ public sealed class SyncWorker : BackgroundService
                 FetchBodies: true,
                 FetchAttachments: true,
                 Quiet: quickFolders is not null);
-            SyncResult result = await engine.RunAsync(account.Id, scope, cancellationToken).ConfigureAwait(false);
+            SyncResult result = await engine.RunAsync(
+                account.Id,
+                scope,
+                cancellationToken,
+                folder => _tracker.SetCurrentSyncFolder(account.Id, folder)).ConfigureAwait(false);
 
             if (result.Completed)
             {
@@ -279,6 +283,10 @@ public sealed class SyncWorker : BackgroundService
             _tracker.SetError(account.Id, ex.Message);
             MailBridgeLog.Error("Sync", "The synchronisation of " + account.Address + " failed: " + ex.Message);
             return new SyncResult(0, 0, 0, 0, false, ex.Message);
+        }
+        finally
+        {
+            _tracker.SetCurrentSyncFolder(account.Id, null);
         }
     }
 

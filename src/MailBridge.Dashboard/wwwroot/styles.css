@@ -1139,6 +1139,119 @@ h3 {
     overflow-wrap: anywhere;
 }
 
+.account-sync-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    margin-top: 14px;
+    padding: 9px 11px;
+    border: 1px solid var(--accent-border);
+    border-radius: var(--radius-small);
+    background: var(--accent-surface);
+    color: var(--text-soft);
+    font-size: 0.73rem;
+}
+
+.account-sync-row .account-sync-icon {
+    width: 15px;
+    height: 15px;
+    margin-top: 1px;
+    color: var(--accent);
+    animation: spin 1.2s linear infinite;
+}
+
+.account-sync-copy {
+    display: flex;
+    align-items: baseline;
+    min-width: 0;
+    flex-wrap: wrap;
+    gap: 3px 8px;
+}
+
+.account-sync-copy strong {
+    color: var(--accent-strong);
+    overflow-wrap: anywhere;
+}
+
+.account-sync-copy span {
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+}
+
+.account-folders {
+    margin-top: 13px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border-soft);
+}
+
+.account-folders-summary {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px 8px;
+    color: var(--muted);
+    font-size: 0.72rem;
+}
+
+.account-folders-summary > .icon {
+    width: 14px;
+    height: 14px;
+    color: var(--subtle);
+}
+
+.account-folders-summary-text {
+    color: var(--text-soft);
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+}
+
+.account-folders-differs {
+    color: var(--warning);
+    font-size: 0.68rem;
+}
+
+.account-folder-details {
+    margin-top: 9px;
+    border: 1px solid var(--border-soft);
+    border-radius: var(--radius-small);
+    background: var(--surface-soft);
+}
+
+.account-folder-details-summary {
+    padding: 8px 10px;
+    color: var(--accent-strong);
+    cursor: pointer;
+    font-size: 0.73rem;
+    font-weight: 650;
+    list-style-position: inside;
+}
+
+.account-folder-details-summary:hover {
+    color: var(--accent);
+}
+
+.account-folder-details-summary:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    border-radius: var(--radius-small);
+}
+
+.account-folder-details-body {
+    padding: 0 10px 10px;
+    border-top: 1px solid var(--border-soft);
+}
+
+.account-folder-details-body .folder-rows {
+    margin-top: 10px;
+    background: var(--surface);
+}
+
+.account-folder-empty {
+    margin-top: 10px;
+    color: var(--muted);
+    font-size: 0.7rem;
+}
+
 .account-error {
     display: flex;
     align-items: flex-start;

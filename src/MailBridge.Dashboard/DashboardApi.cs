@@ -236,6 +236,7 @@ public static class DashboardApi
                     pendingFolders = states.TryGetValue(account.Id, out SyncAccountState? pendingState)
                         ? pendingState.PendingFolders ?? []
                         : [],
+                    currentSyncFolder = state?.CurrentSyncFolder,
                     folderDetails,
                     environmentVariables = await services.Store.ListAccountEnvironmentAsync(account.Id, ct).ConfigureAwait(false),
                 });

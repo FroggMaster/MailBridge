@@ -47,6 +47,7 @@
         folderBrowser: null,
         folderRequest: 0,
         folderMessageRequest: 0,
+        openFolderDetails: new Set(),
         backups: {
             directory: '',
             items: null,
@@ -222,6 +223,18 @@
 
     function isKnownNumber(value) {
         return typeof value === 'number' && Number.isFinite(value);
+    }
+
+    function sumKnownNumbers(values) {
+        let total = 0;
+        let found = false;
+        values.forEach((value) => {
+            if (isKnownNumber(value)) {
+                total += value;
+                found = true;
+            }
+        });
+        return found ? total : null;
     }
 
     function formatBytes(value) {
@@ -754,72 +767,180 @@
         return stat;
     }
 
-    function folderSyncProgress(folder, pending) {
-        const name = String(folder.name || folder.fullName || 'Folder');
-        const fullName = String(folder.fullName || name);
-        const stored = Number(folder.storedMessages);
-        const hasStored = Number.isFinite(stored);
-        const providerTotal = isKnownNumber(folder.providerTotal) ? Number(folder.providerTotal) : null;
-        const fetching = pending.has(fullName);
+    function isServiceRunning() {
+        const service = state.status && state.status.service;
+        return Boolean(service && service.running === true);
+    }
 
-        if (providerTotal !== null) {
-            const ratio = `${formatCount(hasStored ? stored : 0)} / ${formatCount(providerTotal)}`;
-            return fetching ? `${name}: ${ratio} (still fetching)` : `${name}: ${ratio}`;
+    function currentSyncFolderName(account) {
+        if (!account || !isServiceRunning()) {
+            return '';
         }
-        if (fetching) {
-            return hasStored
-                ? `${name}: ${formatCount(stored)} stored (still fetching)`
-                : `${name}: still fetching`;
+        if (account.enabled !== true || account.paused === true) {
+            return '';
         }
-        return hasStored ? `${name}: ${formatCount(stored)} stored` : `${name}: count unavailable`;
+        const current = account.currentSyncFolder;
+        return typeof current === 'string' ? current.trim() : '';
+    }
+
+    function pendingFolderNames(account) {
+        if (!account || !Array.isArray(account.pendingFolders)) {
+            return [];
+        }
+        return Array.from(new Set(account.pendingFolders
+            .map((name) => String(name || '').trim())
+            .filter(Boolean)));
+    }
+
+    function folderMatchesName(folder, name) {
+        const target = String(name || '').trim().toLowerCase();
+        if (!target) {
+            return false;
+        }
+        const fullName = String(folder.fullName || '').trim().toLowerCase();
+        const folderName = String(folder.name || '').trim().toLowerCase();
+        return fullName === target || folderName === target;
     }
 
     function accountMessageStats(account) {
-        const details = [];
         const stored = isKnownNumber(account.messagesStored) ? account.messagesStored : null;
-        const pendingNames = Array.isArray(account.pendingFolders)
-            ? Array.from(new Set(account.pendingFolders.map(String).filter(Boolean)))
-            : [];
-        const pending = new Set(pendingNames);
-        const folders = (Array.isArray(account.folderDetails) ? account.folderDetails : [])
-            .filter((folder) => folder && folder.isVirtual !== true);
-        const knownFolders = new Set();
-
-        // The headline is the number of messages the account holds, which is what the archive has
-        // and what the local mail server serves. Per-folder progress sits below it, with a ratio
-        // only where the provider's count for that folder is known.
-        folders.forEach((folder) => {
-            knownFolders.add(String(folder.fullName || folder.name || 'Folder'));
-            details.push(folderSyncProgress(folder, pending));
-        });
-
-        // A pass can stop before a pending folder has been stored, so name those folders directly
-        // instead of inventing a progress ratio for them.
-        pendingNames.forEach((name) => {
-            if (!knownFolders.has(name)) {
-                details.push(`${name}: still fetching`);
-            }
-        });
-
-        if (details.length === 0 && isKnownNumber(account.remainingToSync)) {
-            details.push(account.remainingToSync > 0
-                ? `${formatCount(account.remainingToSync)} left to sync`
-                : 'Nothing left to sync');
-        }
-
         const differing = differingFolderNames([account]);
-        const titleParts = details.slice();
-        if (differing.length > 0 && stored !== null) {
-            titleParts.push(`The counts differ for ${differing.join(', ')}`);
-        }
-        const title = titleParts.length > 0 ? `${titleParts.join('. ')}.` : '';
+        const title = stored !== null
+            ? `The mailbox holds ${formatCount(stored)} messages across all folders.`
+                + (differing.length > 0 ? ` The counts differ for ${differing.join(', ')}.` : '')
+            : '';
 
         return {
             label: 'Messages in the mailbox',
             value: stored,
-            details,
             title
         };
+    }
+
+    function createAccountSyncProgress(account) {
+        const folderName = currentSyncFolderName(account);
+        if (!folderName) {
+            return null;
+        }
+
+        const folders = (Array.isArray(account.folderDetails) ? account.folderDetails : [])
+            .filter((folder) => folder && folder.isVirtual !== true);
+        const currentFolder = folders.find((folder) => folderMatchesName(folder, folderName)) || null;
+        const stored = currentFolder
+            ? (isKnownNumber(currentFolder.storedMessages) ? currentFolder.storedMessages : null)
+            : (isKnownNumber(account.messagesStored) ? account.messagesStored : null);
+        const provider = currentFolder
+            ? (isKnownNumber(currentFolder.providerTotal) ? currentFolder.providerTotal : null)
+            : (isKnownNumber(account.providerTotal) ? account.providerTotal : null);
+
+        let countsText = 'Counts unavailable';
+        if (stored !== null && provider !== null) {
+            countsText = `${formatCount(stored)} / ${formatCount(provider)} stored`;
+        } else if (stored !== null) {
+            countsText = `${formatCount(stored)} stored`;
+        } else if (provider !== null) {
+            countsText = `${formatCount(provider)} provider`;
+        }
+
+        const row = element('div', 'account-sync-row');
+        row.setAttribute('role', 'status');
+        row.title = `Synchronizing ${folderName}: ${countsText}`;
+        const copy = element('span', 'account-sync-copy');
+        copy.append(
+            element('strong', '', `Syncing ${folderName}`),
+            element('span', '', countsText)
+        );
+        row.append(icon('sync', 'icon account-sync-icon'), copy);
+        return row;
+    }
+
+    function createAccountFolders(account) {
+        const id = String(account.id || '');
+        const stateKey = id || String(account.address || account.displayName || '');
+        const folderDetails = (Array.isArray(account.folderDetails) ? account.folderDetails : [])
+            .filter((folder) => folder && folder.isVirtual !== true);
+        const pendingNames = pendingFolderNames(account);
+        const pending = new Set(pendingNames);
+        const knownNames = new Set(folderDetails
+            .map((folder) => String(folder.fullName || folder.name || 'Folder')));
+        const pendingOnly = pendingNames
+            .filter((name) => !knownNames.has(name))
+            .map((name) => ({
+                name: String(name).split(/[\\/]/).filter(Boolean).pop() || String(name),
+                fullName: name,
+                storedMessages: null,
+                providerTotal: null
+            }));
+        const rows = folderDetails.concat(pendingOnly);
+        const reportedFolderCount = isKnownNumber(account.folders) ? account.folders : 0;
+        const folderCount = Math.max(reportedFolderCount, rows.length);
+        if (folderCount === 0 && rows.length === 0) {
+            return null;
+        }
+
+        const storedTotal = isKnownNumber(account.messagesStored)
+            ? account.messagesStored
+            : sumKnownNumbers(folderDetails.map((folder) => folder.storedMessages));
+        const providerTotal = isKnownNumber(account.providerTotal)
+            ? account.providerTotal
+            : sumKnownNumbers(folderDetails.map((folder) => folder.providerTotal));
+        const differing = differingFolderNames([account]);
+
+        const section = element('div', 'account-folders');
+        const compact = element('div', 'account-folders-summary');
+        compact.append(icon('folder'));
+        const summaryParts = [`${formatCount(folderCount)} ${plural(folderCount, 'folder')}`];
+        if (storedTotal !== null) {
+            summaryParts.push(`${formatCount(storedTotal)} stored`);
+        }
+        if (providerTotal !== null) {
+            summaryParts.push(`${formatCount(providerTotal)} provider`);
+        }
+        const summaryText = element('span', 'account-folders-summary-text', summaryParts.join(' · '));
+        summaryText.title = summaryParts.join(', ');
+        compact.append(summaryText);
+        if (differing.length > 0) {
+            const differs = element(
+                'span',
+                'account-folders-differs',
+                `${formatCount(differing.length)} ${plural(differing.length, 'folder')} with a different count`
+            );
+            differs.title = `The counts differ for ${differing.join(', ')}`;
+            compact.append(differs);
+        }
+
+        const disclosure = element('details', 'account-folder-details');
+        if (stateKey && state.openFolderDetails.has(stateKey)) {
+            disclosure.open = true;
+        }
+        const summary = element('summary', 'account-folder-details-summary');
+        summary.dataset.focusKey = `account-${id}-folder-details`;
+        summary.append(element('span', '', 'Folder details'));
+        disclosure.append(summary);
+
+        const detailsBody = element('div', 'account-folder-details-body');
+        if (rows.length > 0) {
+            const list = element('div', 'folder-rows');
+            list.append(createFolderHeader());
+            list.append(...rows.map((folder) => createFolderRow(folder, pending)));
+            detailsBody.append(list);
+        } else {
+            detailsBody.append(element('p', 'account-folder-empty', 'No folder counts are available yet.'));
+        }
+        disclosure.append(detailsBody);
+        disclosure.addEventListener('toggle', () => {
+            if (!disclosure.isConnected || !stateKey) {
+                return;
+            }
+            if (disclosure.open) {
+                state.openFolderDetails.add(stateKey);
+            } else {
+                state.openFolderDetails.delete(stateKey);
+            }
+        });
+
+        section.append(compact, disclosure);
+        return section;
     }
 
     function createAccountCard(account) {
@@ -864,8 +985,7 @@
             createAccountStat(
                 messageStats.label,
                 messageStats.value === null ? 'N/A' : formatCount(messageStats.value),
-                messageStats.title,
-                messageStats.details
+                messageStats.title
             ),
             createAccountStat('Folders', formatCount(account.folders)),
             createAccountStat(
@@ -880,6 +1000,15 @@
             )
         );
         body.append(stats);
+
+        const syncProgress = createAccountSyncProgress(account);
+        if (syncProgress) {
+            body.append(syncProgress);
+        }
+        const accountFolders = createAccountFolders(account);
+        if (accountFolders) {
+            body.append(accountFolders);
+        }
 
         if (account.lastError) {
             const errorText = String(account.lastError);
@@ -1165,11 +1294,14 @@
     }
 
     function createFolderRow(folder, pending) {
-        const stored = Number(folder.storedMessages);
+        const storedValue = folder.storedMessages === null || folder.storedMessages === undefined
+            ? NaN
+            : Number(folder.storedMessages);
+        const stored = Number.isFinite(storedValue) ? storedValue : null;
         const providerTotal = isKnownNumber(folder.providerTotal) ? Number(folder.providerTotal) : null;
         const name = String(folder.name || 'Folder');
         const fullName = String(folder.fullName || name);
-        const differs = providerTotal !== null && providerTotal !== stored;
+        const differs = stored !== null && providerTotal !== null && providerTotal !== stored;
         const fetching = pending instanceof Set && pending.has(fullName);
 
         const row = element('div', 'folder-row');
@@ -1180,7 +1312,7 @@
         nameCell.title = name;
         row.append(nameCell);
 
-        const storedCell = element('div', 'folder-number', formatCount(stored));
+        const storedCell = element('div', 'folder-number', stored === null ? 'N/A' : formatCount(stored));
         storedCell.title = 'Messages stored here';
         row.append(storedCell);
 

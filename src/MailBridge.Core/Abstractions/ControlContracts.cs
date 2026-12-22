@@ -27,6 +27,7 @@ public sealed record SyncServiceStatus(
 /// <param name="LastSyncUtc">When the account last completed a synchronisation pass.</param>
 /// <param name="LastError">The last error, when there is one.</param>
 /// <param name="PendingFolders">The folders whose mail is still being fetched.</param>
+/// <param name="CurrentSyncFolder">The folder the account's current pass is processing, when there is one.</param>
 public sealed record SyncAccountState(
     Guid Id,
     bool Enabled,
@@ -34,4 +35,5 @@ public sealed record SyncAccountState(
     string AuthenticationState,
     DateTimeOffset? LastSyncUtc,
     string? LastError,
-    IReadOnlyList<string>? PendingFolders = null);
+    IReadOnlyList<string>? PendingFolders = null,
+    string? CurrentSyncFolder = null);

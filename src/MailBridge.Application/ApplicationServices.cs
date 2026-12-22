@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using MailBridge.Core.Abstractions;
 using MailBridge.Core.Domain;
@@ -197,6 +198,7 @@ public sealed class AccountStateTracker
     private readonly Dictionary<Guid, DateTimeOffset?> _lastSync = [];
     private readonly Dictionary<Guid, string?> _lastError = [];
     private readonly Dictionary<Guid, IReadOnlyList<string>> _pendingFolders = [];
+    private readonly ConcurrentDictionary<Guid, string> _currentSyncFolder = [];
 
     /// <summary>Records the authentication state of an account.</summary>
     public void Register(Guid accountId, string state)
@@ -253,5 +255,27 @@ public sealed class AccountStateTracker
     public IReadOnlyList<string> PendingFoldersOf(Guid accountId)
     {
         return _pendingFolders.TryGetValue(accountId, out IReadOnlyList<string>? folders) ? folders : [];
+    }
+
+    /// <summary>Records the folder an account's pass is processing, or clears it.</summary>
+    /// <param name="accountId">The account.</param>
+    /// <param name="folder">The folder name, or null when no folder is being processed.</param>
+    public void SetCurrentSyncFolder(Guid accountId, string? folder)
+    {
+        if (folder is null)
+        {
+            _currentSyncFolder.TryRemove(accountId, out _);
+            return;
+        }
+
+        _currentSyncFolder[accountId] = folder;
+    }
+
+    /// <summary>The folder an account's pass is processing, when there is one.</summary>
+    /// <param name="accountId">The account.</param>
+    /// <returns>The folder name, or null when no folder is being processed.</returns>
+    public string? CurrentSyncFolderOf(Guid accountId)
+    {
+        return _currentSyncFolder.TryGetValue(accountId, out string? folder) ? folder : null;
     }
 }

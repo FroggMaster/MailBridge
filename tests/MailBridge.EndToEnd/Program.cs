@@ -964,6 +964,36 @@ internal static class Program
                     + " second=" + keyedSecond.ToString()
                     + " third=" + keyedThird.ToString());
 
+            List<string?> currentFolderChanges = [];
+            SyncResult trackedFailure = await folderEngine
+                .RunAsync(account.Id, scope, cancellationToken, currentFolderChanges.Add)
+                .ConfigureAwait(false);
+            AccountStateTracker folderState = new();
+            bool currentStartsCleared = folderState.CurrentSyncFolderOf(account.Id) is null;
+            folderState.SetPendingFolders(account.Id, ["Archive"]);
+            folderState.SetCurrentSyncFolder(account.Id, "INBOX");
+            string? currentFolder = folderState.CurrentSyncFolderOf(account.Id);
+            folderState.SetCurrentSyncFolder(account.Id, null);
+            bool currentCleared = folderState.CurrentSyncFolderOf(account.Id) is null;
+            bool pendingKept = folderState.PendingFoldersOf(account.Id).Contains("Archive", StringComparer.Ordinal);
+            bool callbackTracksFolder = currentFolderChanges.Count == 2
+                && string.Equals(currentFolderChanges[0], "INBOX", StringComparison.Ordinal)
+                && currentFolderChanges[1] is null
+                && !trackedFailure.Completed;
+            Check(
+                "application.state.current-folder",
+                currentStartsCleared
+                && string.Equals(currentFolder, "INBOX", StringComparison.Ordinal)
+                && currentCleared
+                && pendingKept
+                && callbackTracksFolder,
+                "startsCleared=" + currentStartsCleared.ToString(CultureInfo.InvariantCulture)
+                    + " current=" + (currentFolder ?? "none")
+                    + " cleared=" + currentCleared.ToString(CultureInfo.InvariantCulture)
+                    + " pending=" + string.Join(",", folderState.PendingFoldersOf(account.Id))
+                    + " callback=" + string.Join(",", currentFolderChanges.Select(static folder => folder ?? "none"))
+                    + " completed=" + trackedFailure.Completed.ToString(CultureInfo.InvariantCulture));
+
             bool imapRefused = false;
             string imapRefusedDetail = string.Empty;
             ImapClient probe = new();

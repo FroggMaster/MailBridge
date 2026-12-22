@@ -100,8 +100,16 @@ public sealed class SyncEngine
     /// <param name="accountId">The account to synchronise.</param>
     /// <param name="scope">What the pass covers.</param>
     /// <param name="cancellationToken">Cancellation.</param>
+    /// <param name="onFolderChanged">
+    /// Called with the full name of the folder the pass starts processing, and with null when it stops
+    /// processing that folder.
+    /// </param>
     /// <returns>What the pass achieved.</returns>
-    public async Task<SyncResult> RunAsync(Guid accountId, SyncScope scope, CancellationToken cancellationToken)
+    public async Task<SyncResult> RunAsync(
+        Guid accountId,
+        SyncScope scope,
+        CancellationToken cancellationToken,
+        Action<string?>? onFolderChanged = null)
     {
         ArgumentNullException.ThrowIfNull(scope);
         cancellationToken.ThrowIfCancellationRequested();
@@ -194,7 +202,17 @@ public sealed class SyncEngine
                 continue;
             }
 
-            FolderOutcome outcome = await SyncFolderAsync(accountId, folder, scope, cancellationToken).ConfigureAwait(false);
+            FolderOutcome outcome;
+            onFolderChanged?.Invoke(folder.FullName);
+            try
+            {
+                outcome = await SyncFolderAsync(accountId, folder, scope, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                onFolderChanged?.Invoke(null);
+            }
+
             stored += outcome.Stored;
             updated += outcome.Updated;
             attachmentsStored += outcome.Attachments;
