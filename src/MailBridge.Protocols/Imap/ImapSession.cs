@@ -988,6 +988,20 @@ internal sealed class ImapSession
 
         using (parsed)
         {
+            bool isSentFolder = string.Equals(destination.Type, "SENT", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(destination.Name, "Sent", StringComparison.OrdinalIgnoreCase);
+            if (isSentFolder && await IsCopyOfRecentSubmissionAsync(parsed.MessageId, cancellationToken).ConfigureAwait(false))
+            {
+                // The mail client saves its own copy of a message it just sent through the outgoing queue.
+                // The provider stores its own copy in the Sent folder and the synchronisation brings that
+                // one in, so keeping this copy as well would list the message twice.
+                MailBridgeLog.Info(
+                    "Imap",
+                    "Accepted an APPEND of a message this bridge just submitted; the provider's copy is synchronised instead.");
+                await WriteLineAsync(command.Tag + " OK APPEND completed", cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
             string contentHash = await _blobs.WriteAsync(_account.Id, content, cancellationToken).ConfigureAwait(false);
             uint uid = await _store.AllocateUidAsync(destination.Id, cancellationToken).ConfigureAwait(false);
             if (uid == 0)
@@ -1050,8 +1064,57 @@ internal sealed class ImapSession
         }
     }
 
-    private static void AddSessionFlags(ImapSelectedMailbox selected, Message message, IReadOnlyList<string> flags)
+    /// <summary>Checks whether a message being appended is a copy of a message this account just sent.</summary>
+    /// <param name="messageId">The Message-ID header of the appended message.</param>
+    /// <param name="cancellationToken">Cancellation.</param>
+    /// <returns>True when a recent outgoing message for this account carries the same Message-ID.</returns>
+    private async Task<bool> IsCopyOfRecentSubmissionAsync(string? messageId, CancellationToken cancellationToken)
     {
+        string normalized = NormalizeMessageId(messageId);
+        Account? account = _account;
+        if (normalized.Length == 0 || account is null)
+        {
+            return false;
+        }
+
+        DateTimeOffset cutoff = DateTimeOffset.UtcNow.AddHours(-1);
+        IReadOnlyList<OutgoingMessage> recent = await _store.ListOutgoingAsync(null, 50, cancellationToken).ConfigureAwait(false);
+        foreach (OutgoingMessage outgoing in recent)
+        {
+            if (outgoing.AccountId != account.Id || outgoing.CreatedUtc < cutoff)
+            {
+                continue;
+            }
+
+            if (outgoing.State is not (OutgoingState.Pending or OutgoingState.Processing or OutgoingState.Submitted))
+            {
+                continue;
+            }
+
+            try
+            {
+                await using Stream content = await _store.OpenOutgoingContentAsync(outgoing, cancellationToken).ConfigureAwait(false);
+                using MimeMessage candidate = await MimeMessage.LoadAsync(content, cancellationToken).ConfigureAwait(false);
+                if (string.Equals(NormalizeMessageId(candidate.MessageId), normalized, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                MailBridgeLog.Warn("Imap", "An outgoing message could not be read while checking an APPEND for a duplicate: " + ex.Message);
+            }
+        }
+
+        return false;
+    }
+
+    private static string NormalizeMessageId(string? messageId)
+    {
+        return (messageId ?? string.Empty).Trim().Trim('<', '>');
+    }
+
+    private static void AddSessionFlags(ImapSelectedMailbox selected, Message message, IReadOnlyList<string> flags)    {
         foreach (string raw in flags)
         {
             string flag = raw.Trim();

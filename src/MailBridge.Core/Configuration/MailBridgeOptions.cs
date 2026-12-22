@@ -97,6 +97,13 @@ public sealed class SynchronizationOptions
     /// <summary>The interval between synchronisation passes, in seconds.</summary>
     public int IntervalSeconds { get; set; } = 60;
 
+    /// <summary>
+    /// How often the inbox alone is polled between full passes, in seconds. Zero turns the short poll
+    /// off. The inbox is listed first in every pass, so a shorter poll lets new mail arrive sooner at
+    /// the cost of two requests per poll.
+    /// </summary>
+    public int InboxPollSeconds { get; set; } = 15;
+
     /// <summary>The window of history the first synchronisation covers, in days.</summary>
     public int InitialWindowDays { get; set; } = 365;
 

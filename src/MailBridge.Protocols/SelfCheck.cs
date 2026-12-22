@@ -304,6 +304,63 @@ public static class SelfCheck
                 && store.ContentExists(account.Id, appended.ContentHash),
                 "APPEND stored the literal through the content writer, allocated UID 3 and returned APPENDUID.");
 
+            // A client that saves its own copy of a message it just sent appends it to Sent; the provider
+            // keeps its own copy that the synchronisation brings in, so the append is accepted without
+            // storing a second copy.
+            Folder sent = CreateSent(account);
+            store.SeedFolder(sent);
+            byte[] recentSentContent = BuildMessage(
+                "ada@example.test",
+                "bob@example.test",
+                "Recently sent",
+                "Tue, 02 Jan 2024 10:00:00 +0000",
+                "<recent-sent@example.test>",
+                "Sent body.");
+            string recentSentHash = await store.WriteAsync(account.Id, recentSentContent, cancellationToken).ConfigureAwait(false);
+            OutgoingMessage pendingSent = new(
+                Guid.NewGuid(),
+                account.Id,
+                "ada@example.test",
+                ["bob@example.test"],
+                [],
+                [],
+                "Recently sent",
+                recentSentHash,
+                recentSentContent.LongLength,
+                OutgoingState.Submitted,
+                1,
+                null,
+                DateTimeOffset.UtcNow,
+                null,
+                "submission-1");
+            await store.EnqueueOutgoingAsync(pendingSent, cancellationToken).ConfigureAwait(false);
+            byte[] duplicateContent = BuildMessage(
+                "ada@example.test",
+                "bob@example.test",
+                "Recently sent",
+                "Tue, 02 Jan 2024 10:00:01 +0000",
+                "<recent-sent@example.test>",
+                "Sent body.");
+            await connection.WriteLineAsync(
+                "c10 APPEND Sent (\\Seen) \"02-Jan-2024 10:00:01 +0000\" {"
+                + duplicateContent.Length.ToString(CultureInfo.InvariantCulture) + "}",
+                cancellationToken).ConfigureAwait(false);
+            await connection.ReadLineAsync(1_000_000, cancellationToken).ConfigureAwait(false);
+            using (IDisposable lease = await connection.LockWritesAsync(cancellationToken).ConfigureAwait(false))
+            {
+                await connection.WriteRawAsync(duplicateContent, cancellationToken).ConfigureAwait(false);
+                await connection.WriteRawAsync("\r\n"u8.ToArray(), cancellationToken).ConfigureAwait(false);
+                await connection.FlushRawAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            List<string> duplicateResponses = await ReadImapUntilTagAsync(connection, "c10", cancellationToken).ConfigureAwait(false);
+            check(
+                "imap.append.sent-copy-not-duplicated",
+                duplicateResponses.Any(line => line == "c10 OK APPEND completed")
+                && duplicateResponses.All(line => !line.Contains("APPENDUID", StringComparison.Ordinal))
+                && store.MessagesInFolder(sent.Id).Count == 0,
+                "APPEND of a copy of a recently sent message was accepted without storing a second copy.");
+
             await connection.WriteLineAsync("c9 STATUS INBOX (MESSAGES UIDNEXT UIDVALIDITY UNSEEN)", cancellationToken).ConfigureAwait(false);
             List<string> statusResponses = await ReadImapUntilTagAsync(connection, "c9", cancellationToken).ConfigureAwait(false);
             check(
@@ -743,6 +800,24 @@ public static class SelfCheck
             null,
             7,
             3);
+    }
+
+    private static Folder CreateSent(Account account)
+    {
+        return new Folder(
+            Guid.NewGuid(),
+            account.Id,
+            "SENT",
+            "Sent",
+            "Sent",
+            "SENT",
+            [],
+            true,
+            false,
+            false,
+            null,
+            9,
+            1);
     }
 
     private static Message CreateMessage(

@@ -62,11 +62,44 @@ public sealed class SyncWorker : BackgroundService
             try
             {
                 // A pass that paused because the request budget ran out resumes as soon as the budget says
-                // the window has room again; a pass that completed waits the full interval.
+                // the window has room again; a pass that completed waits the full interval. While a full
+                // pass waits, the inbox alone is polled so new mail arrives sooner.
                 double delaySeconds = paused
-                    ? (retryAfter is { } wait ? Math.Clamp(wait.TotalSeconds + 1.0, 2.0, 300.0) : PausedRetrySeconds)
+                    ? (retryAfter is { } waitSeconds ? Math.Clamp(waitSeconds.TotalSeconds + 1.0, 2.0, 300.0) : PausedRetrySeconds)
                     : Math.Max(5, _options.IntervalSeconds);
-                await Task.Delay(TimeSpan.FromSeconds(delaySeconds), stoppingToken).ConfigureAwait(false);
+                DateTimeOffset nextPassUtc = DateTimeOffset.UtcNow.AddSeconds(delaySeconds);
+                TimeSpan pollInterval = paused || _options.InboxPollSeconds <= 0
+                    ? TimeSpan.Zero
+                    : TimeSpan.FromSeconds(Math.Max(5, _options.InboxPollSeconds));
+
+                while (true)
+                {
+                    TimeSpan remaining = nextPassUtc - DateTimeOffset.UtcNow;
+                    if (remaining <= TimeSpan.Zero)
+                    {
+                        break;
+                    }
+
+                    TimeSpan wait = pollInterval > TimeSpan.Zero && pollInterval < remaining ? pollInterval : remaining;
+                    await Task.Delay(wait, stoppingToken).ConfigureAwait(false);
+                    if (pollInterval <= TimeSpan.Zero || DateTimeOffset.UtcNow >= nextPassUtc)
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        await RunInboxOnceAsync(stoppingToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        MailBridgeLog.Error("Sync", "The inbox poll failed: " + ex.Message);
+                    }
+                }
             }
             catch (OperationCanceledException)
             {
@@ -75,6 +108,31 @@ public sealed class SyncWorker : BackgroundService
         }
 
         MailBridgeLog.Info("Sync", "The synchronisation worker stopped.");
+    }
+
+    /// <summary>Polls the inbox of every enabled account between full passes.</summary>
+    /// <param name="cancellationToken">Cancellation.</param>
+    /// <returns>A task that completes when the inbox of every account has been polled.</returns>
+    public async Task RunInboxOnceAsync(CancellationToken cancellationToken)
+    {
+        IReadOnlyList<Account> accounts = await _runtime.Store.ListAccountsAsync(cancellationToken).ConfigureAwait(false);
+        foreach (Account account in accounts)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (!account.Enabled || account.Paused)
+            {
+                continue;
+            }
+
+            IProviderTransport? transport = _runtime.GetTransport(account);
+            if (transport is null)
+            {
+                continue;
+            }
+
+            await RunAccountAsync(account, transport, cancellationToken, inboxOnly: true).ConfigureAwait(false);
+        }
     }
 
     /// <summary>Runs one pass over every enabled account.</summary>
@@ -119,35 +177,63 @@ public sealed class SyncWorker : BackgroundService
     /// <param name="account">The account.</param>
     /// <param name="transport">The account's transport.</param>
     /// <param name="cancellationToken">Cancellation.</param>
+    /// <param name="inboxOnly">
+    /// Whether the pass covers only the inbox, as the short poll between full passes does.
+    /// </param>
     /// <returns>The pass result.</returns>
-    public async Task<SyncResult> RunAccountAsync(Account account, IProviderTransport transport, CancellationToken cancellationToken)
+    public async Task<SyncResult> RunAccountAsync(
+        Account account,
+        IProviderTransport transport,
+        CancellationToken cancellationToken,
+        bool inboxOnly = false)
     {
         DateTimeOffset passStartedUtc = DateTimeOffset.UtcNow;
         DateTimeOffset since = _windows.SinceFor(account.Id, _options);
 
         try
         {
+            IReadOnlyList<string>? inboxFolders = null;
+            if (inboxOnly)
+            {
+                IReadOnlyList<Folder> folders = await _runtime.Store.ListFoldersAsync(account.Id, cancellationToken).ConfigureAwait(false);
+                Folder? inbox = folders.FirstOrDefault(
+                    static folder => string.Equals(folder.Type, "INBOX", StringComparison.OrdinalIgnoreCase));
+                if (inbox is null)
+                {
+                    return new SyncResult(0, 0, 0, 0, true, null);
+                }
+
+                inboxFolders = [inbox.ProviderFolderId];
+            }
+
             SyncEngine engine = new(_runtime.Store, _runtime.Blobs, transport);
             SyncScope scope = new(
                 Since: since,
+                IncludeAllFolders: inboxFolders is null,
+                FolderProviderIds: inboxFolders,
                 MaxMessagesPerFolder: MessagesPerFolderPerPass,
                 FetchBodies: true,
-                FetchAttachments: true);
+                FetchAttachments: true,
+                Quiet: inboxFolders is not null);
             SyncResult result = await engine.RunAsync(account.Id, scope, cancellationToken).ConfigureAwait(false);
 
             if (result.Completed)
             {
                 _tracker.SetAuthentication(account.Id, "connected");
                 _tracker.SetError(account.Id, null);
-                _tracker.SetPendingFolders(account.Id, []);
 
                 // The last sync time is when the account last ran a pass to its end without an error, whether
                 // the pass finished the folder scan or paused at its message allowance; a pass cut short by a
                 // failure leaves it alone.
                 _tracker.SetLastSync(account.Id, DateTimeOffset.UtcNow);
-                if (!result.Paused)
+                if (!inboxOnly)
                 {
-                    _windows.Advance(account.Id, passStartedUtc);
+                    // A short inbox poll must not speak for the other folders or move the shared window.
+                    _tracker.SetPendingFolders(account.Id, []);
+                    if (!result.Paused)
+                    {
+                        _windows.Advance(account.Id, passStartedUtc);
+                    }
                 }
 
                 ReportRecovery(account);
@@ -164,7 +250,11 @@ public sealed class SyncWorker : BackgroundService
                 }
 
                 _tracker.SetError(account.Id, result.StopReason);
-                _tracker.SetPendingFolders(account.Id, result.PendingFolders ?? []);
+                if (!inboxOnly)
+                {
+                    _tracker.SetPendingFolders(account.Id, result.PendingFolders ?? []);
+                }
+
                 ReportFailure(account, result.StopReason, result.FailureKey);
             }
 

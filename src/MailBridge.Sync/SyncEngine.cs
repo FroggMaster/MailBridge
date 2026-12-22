@@ -13,13 +13,18 @@ namespace MailBridge.Sync;
 /// <param name="MaxMessagesPerFolder">How many new messages one pass stores per folder before it pauses.</param>
 /// <param name="FetchBodies">Whether the body is fetched and stored.</param>
 /// <param name="FetchAttachments">Whether the attachments are fetched and stored.</param>
+/// <param name="Quiet">
+/// Whether the routine pass summary is left out of the log unless the pass stored something, failed or
+/// paused. Short inbox polls run between full passes and would otherwise log every few seconds.
+/// </param>
 public sealed record SyncScope(
     DateTimeOffset? Since = null,
     bool IncludeAllFolders = true,
     IReadOnlyList<string>? FolderProviderIds = null,
     int MaxMessagesPerFolder = 500,
     bool FetchBodies = true,
-    bool FetchAttachments = true);
+    bool FetchAttachments = true,
+    bool Quiet = false);
 
 /// <summary>What a synchronisation pass achieved.</summary>
 /// <param name="FoldersSeen">The folders the provider reported.</param>
@@ -214,13 +219,16 @@ public sealed class SyncEngine
             }
         }
 
-        MailBridgeLog.Info(
-            "Sync",
-            "Synchronisation pass finished for account " + accountId.ToString("N") + ": " + stored.ToString(CultureInfo.InvariantCulture)
-            + " stored, " + updated.ToString(CultureInfo.InvariantCulture) + " updated, "
-            + attachmentsStored.ToString(CultureInfo.InvariantCulture) + " attachments, "
-            + (!completed ? "stopped: " + stopReason : paused ? "paused at its message allowance." : "completed."),
-            new Dictionary<string, object?> { ["accountId"] = accountId.ToString("N") });
+        if (!scope.Quiet || stored > 0 || updated > 0 || !completed || paused)
+        {
+            MailBridgeLog.Info(
+                "Sync",
+                "Synchronisation pass finished for account " + accountId.ToString("N") + ": " + stored.ToString(CultureInfo.InvariantCulture)
+                + " stored, " + updated.ToString(CultureInfo.InvariantCulture) + " updated, "
+                + attachmentsStored.ToString(CultureInfo.InvariantCulture) + " attachments, "
+                + (!completed ? "stopped: " + stopReason : paused ? "paused at its message allowance." : "completed."),
+                new Dictionary<string, object?> { ["accountId"] = accountId.ToString("N") });
+        }
 
         return new SyncResult(folders.Count, stored, updated, attachmentsStored, completed, stopReason, paused, retryAfter, failureKey, pendingFolders);
     }
