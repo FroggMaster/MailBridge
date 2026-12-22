@@ -15,7 +15,7 @@ namespace MailBridge.Sync;
 /// <param name="FetchAttachments">Whether the attachments are fetched and stored.</param>
 /// <param name="Quiet">
 /// Whether the routine pass summary is left out of the log unless the pass stored something, failed or
-/// paused. Short inbox polls run between full passes and would otherwise log every few seconds.
+/// paused. Short polls run between full passes and would otherwise log every few seconds.
 /// </param>
 public sealed record SyncScope(
     DateTimeOffset? Since = null,

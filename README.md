@@ -297,10 +297,11 @@ including the mail.com password.
   this build; do not expose the ports.
 - `src\MailBridge.Dashboard\appsettings.json` configures the dashboard port and
   whether it starts the sync service; `src\MailBridge.Service\appsettings.json`
-  configures the sync interval, the interval at which the inbox alone is polled
-  between full passes (`Synchronization.InboxPollSeconds`, 15 seconds; zero
-  turns it off), initial window in days, request budget, browser and protocol
-  listeners, and the control endpoint.
+  configures the sync interval, the interval at which the inbox and the Sent
+  folder alone are polled between full passes
+  (`Synchronization.QuickPollSeconds`, 15 seconds; zero turns it off), initial
+  window in days, request budget, browser and protocol listeners, and the
+  control endpoint.
 
 ### Tests and self checks
 
