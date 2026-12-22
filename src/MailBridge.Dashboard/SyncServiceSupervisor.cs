@@ -19,13 +19,15 @@ public sealed class SyncServiceSupervisor
     private readonly HttpClient _http;
     private readonly string _dataDirectory;
     private readonly string? _configuredExePath;
+    private readonly IReadOnlyList<string> _additionalArguments;
     private readonly object _gate = new();
     private Process? _child;
 
     /// <summary>Creates the supervisor.</summary>
     /// <param name="options">The bound configuration.</param>
     /// <param name="dataDirectory">The data directory shared with the sync service.</param>
-    public SyncServiceSupervisor(MailBridgeOptions options, string dataDirectory)
+    /// <param name="additionalArguments">Command line arguments passed through to the sync service, such as settings overrides.</param>
+    public SyncServiceSupervisor(MailBridgeOptions options, string dataDirectory, IReadOnlyList<string>? additionalArguments = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentException.ThrowIfNullOrWhiteSpace(dataDirectory);
@@ -37,6 +39,7 @@ public sealed class SyncServiceSupervisor
         _http = new HttpClient { BaseAddress = new Uri(Endpoint + "/"), Timeout = TimeSpan.FromSeconds(3) };
         _dataDirectory = dataDirectory;
         _configuredExePath = options.Dashboard.ServiceExePath;
+        _additionalArguments = additionalArguments ?? [];
         AutoStart = options.Dashboard.AutoStartService;
     }
 
@@ -45,6 +48,25 @@ public sealed class SyncServiceSupervisor
 
     /// <summary>Whether the dashboard starts the sync service when it is not running.</summary>
     public bool AutoStart { get; }
+
+    /// <summary>Whether the sync service process currently running was started by this dashboard.</summary>
+    public bool IsChildRunning
+    {
+        get
+        {
+            lock (_gate)
+            {
+                try
+                {
+                    return _child is { HasExited: false };
+                }
+                catch (InvalidOperationException)
+                {
+                    return false;
+                }
+            }
+        }
+    }
 
     /// <summary>Reads the sync service status, or null when it is not running.</summary>
     /// <param name="cancellationToken">Cancellation.</param>
@@ -139,6 +161,11 @@ public sealed class SyncServiceSupervisor
                 UseShellExecute = false,
                 WorkingDirectory = Path.GetDirectoryName(exe) ?? AppContext.BaseDirectory,
             };
+            foreach (string argument in _additionalArguments)
+            {
+                info.ArgumentList.Add(argument);
+            }
+
             info.ArgumentList.Add("--data-dir");
             info.ArgumentList.Add(_dataDirectory);
             lock (_gate)
@@ -281,15 +308,20 @@ public sealed class SyncServiceSupervisor
         }
     }
 
-    private string? ResolveExePath()
+    /// <summary>Finds the sync service executable near the dashboard or at the configured path.</summary>
+    /// <param name="options">The bound dashboard configuration.</param>
+    /// <returns>The executable path, or null when it cannot be found.</returns>
+    public static string? FindServiceExePath(MailBridgeOptions options)
     {
+        ArgumentNullException.ThrowIfNull(options);
         string exeName = OperatingSystem.IsWindows() ? "mailbridge.exe" : "mailbridge";
         List<string> candidates = [];
-        if (!string.IsNullOrWhiteSpace(_configuredExePath))
+        if (!string.IsNullOrWhiteSpace(options.Dashboard.ServiceExePath))
         {
-            candidates.Add(Path.IsPathRooted(_configuredExePath)
-                ? _configuredExePath
-                : Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, _configuredExePath)));
+            string configured = options.Dashboard.ServiceExePath;
+            candidates.Add(Path.IsPathRooted(configured)
+                ? configured
+                : Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, configured)));
         }
 
         candidates.Add(Path.Combine(AppContext.BaseDirectory, exeName));
@@ -309,5 +341,11 @@ public sealed class SyncServiceSupervisor
         }
 
         return null;
+    }
+
+    private string? ResolveExePath()
+    {
+        MailBridgeOptions options = new() { Dashboard = { ServiceExePath = _configuredExePath } };
+        return FindServiceExePath(options);
     }
 }

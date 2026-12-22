@@ -50,6 +50,8 @@ internal sealed class BackupListItemView
 
     public bool IncludesSecretsKey { get; init; }
 
+    public bool IncludesSettings { get; init; }
+
     public string? Error { get; init; }
 }
 
@@ -93,40 +95,54 @@ internal sealed class BackupOperationView
     public bool ServiceRestarted { get; init; }
 
     public bool IncludesSecretsKey { get; init; }
+
+    public bool IncludesSettings { get; init; }
 }
 
 /// <summary>Runs dashboard backup and restore operations one at a time in the background.</summary>
 internal sealed class BackupOperationManager
 {
-    private const string BackupDirectoryName = "backups";
     private const string BackupArchivePrefix = "mailbridge-backup-";
     private const string ArchiveExtension = ".zip";
 
     private readonly object _gate = new();
     private readonly BackupManager _backups;
+    private readonly SettingsManager _settings;
     private readonly SqliteMailStore _store;
     private readonly SyncServiceSupervisor _supervisor;
-    private readonly string _backupsDirectory;
     private readonly CancellationToken _shutdownToken;
     private OperationState? _current;
 
     internal BackupOperationManager(
         MailBridge.Core.Configuration.MailBridgePaths paths,
+        SettingsManager settings,
         SqliteMailStore store,
         SyncServiceSupervisor supervisor,
         CancellationToken shutdownToken)
     {
         ArgumentNullException.ThrowIfNull(paths);
+        ArgumentNullException.ThrowIfNull(settings);
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(supervisor);
         _backups = new BackupManager(paths.DataDirectory, paths.DatabasePath, paths.MessagesDirectory);
+        _settings = settings;
         _store = store;
         _supervisor = supervisor;
-        _backupsDirectory = Path.Combine(Path.GetFullPath(paths.DataDirectory), BackupDirectoryName);
         _shutdownToken = shutdownToken;
     }
 
-    internal string BackupsDirectory => _backupsDirectory;
+    internal string BackupsDirectory => _settings.BackupDirectory;
+
+    internal bool IsOperationRunning
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _current is { Status: OperationState.Running };
+            }
+        }
+    }
 
     /// <summary>Whether a restore operation is currently running (including an upload still being received).</summary>
     internal bool IsRestoreInProgress
@@ -150,7 +166,8 @@ internal sealed class BackupOperationManager
 
     internal async Task<IReadOnlyList<BackupListItemView>> ListBackupsAsync(CancellationToken cancellationToken)
     {
-        if (!Directory.Exists(_backupsDirectory))
+        string backupsDirectory = BackupsDirectory;
+        if (!Directory.Exists(backupsDirectory))
         {
             return [];
         }
@@ -158,7 +175,7 @@ internal sealed class BackupOperationManager
         List<FileInfo> files;
         try
         {
-            files = new DirectoryInfo(_backupsDirectory)
+            files = new DirectoryInfo(backupsDirectory)
                 .EnumerateFiles("*", SearchOption.TopDirectoryOnly)
                 .Where(static file => file.Extension.Equals(ArchiveExtension, StringComparison.OrdinalIgnoreCase))
                 .OrderByDescending(static file => file.LastWriteTimeUtc)
@@ -198,6 +215,7 @@ internal sealed class BackupOperationManager
                 ApplicationVersion = manifest?.ApplicationVersion,
                 Counts = manifest?.Counts,
                 IncludesSecretsKey = manifest?.IncludesSecretsKey == true,
+                IncludesSettings = manifest?.IncludesSettings == true,
                 Error = info.Error,
             });
         }
@@ -205,7 +223,7 @@ internal sealed class BackupOperationManager
         return items;
     }
 
-    internal BackupStartResult StartBackup(bool includeSecrets)
+    internal BackupStartResult StartBackup(bool includeSecrets, bool includeSettings = false)
     {
         OperationState operation;
         lock (_gate)
@@ -215,17 +233,18 @@ internal sealed class BackupOperationManager
                 return new BackupStartResult(false, "Another backup or restore operation is already running.", _current.Snapshot());
             }
 
+            string backupsDirectory = BackupsDirectory;
             try
             {
-                Directory.CreateDirectory(_backupsDirectory);
+                Directory.CreateDirectory(backupsDirectory);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 return new BackupStartResult(false, "The backup folder could not be created: " + ex.Message, null);
             }
 
-            string archiveName = NextArchiveName();
-            string archivePath = Path.Combine(_backupsDirectory, archiveName);
+            string archiveName = NextArchiveName(backupsDirectory);
+            string archivePath = Path.Combine(backupsDirectory, archiveName);
             operation = OperationState.Start(
                 OperationState.BackupKind,
                 archiveName,
@@ -235,6 +254,7 @@ internal sealed class BackupOperationManager
                     ? "Backup started, including the account secrets key."
                     : "Backup started.");
             operation.IncludesSecretsKey = includeSecrets;
+            operation.IncludesSettings = includeSettings;
             _current = operation;
         }
 
@@ -259,8 +279,9 @@ internal sealed class BackupOperationManager
             return false;
         }
 
-        string candidate = Path.GetFullPath(Path.Combine(_backupsDirectory, trimmed));
-        string directoryPrefix = Path.TrimEndingDirectorySeparator(_backupsDirectory) + Path.DirectorySeparatorChar;
+        string backupsDirectory = BackupsDirectory;
+        string candidate = Path.GetFullPath(Path.Combine(backupsDirectory, trimmed));
+        string directoryPrefix = Path.TrimEndingDirectorySeparator(backupsDirectory) + Path.DirectorySeparatorChar;
         StringComparison comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         if (!candidate.StartsWith(directoryPrefix, comparison))
         {
@@ -392,6 +413,7 @@ internal sealed class BackupOperationManager
         try
         {
             bool includeSecretsRequested = operation.IncludesSecretsKey;
+            bool includeSettingsRequested = operation.IncludesSettings;
             IProgress<BackupProgress> progress = new InlineProgress(item => ApplyProgress(operation, item));
             BackupSummary summary = await _backups
                 .CreateAsync(
@@ -400,7 +422,8 @@ internal sealed class BackupOperationManager
                     ApplicationServices.ProductVersion,
                     _shutdownToken,
                     progress,
-                    includeSecretsRequested)
+                    includeSecretsRequested,
+                    includeSettingsRequested)
                 .ConfigureAwait(false);
             lock (_gate)
             {
@@ -410,12 +433,14 @@ internal sealed class BackupOperationManager
                 }
 
                 bool includesSecretsKey = summary.Manifest.IncludesSecretsKey;
+                bool includesSettings = summary.Manifest.IncludesSettings;
                 operation.Status = OperationState.Succeeded;
                 operation.Stage = "Finished";
                 operation.Percent = 100;
                 operation.FinishedUtc = DateTimeOffset.UtcNow;
                 operation.Counts = summary.Manifest.Counts;
                 operation.IncludesSecretsKey = includesSecretsKey;
+                operation.IncludesSettings = includesSettings;
                 string message = "Backup created: " + summary.ArchivePath + " (" + FormatBytes(summary.ArchiveBytes) + ").";
                 if (includesSecretsKey)
                 {
@@ -428,6 +453,15 @@ internal sealed class BackupOperationManager
                 else
                 {
                     message += " Store the archive securely because it contains account settings and certificates.";
+                }
+
+                if (includesSettings)
+                {
+                    message += " The archive includes the dashboard settings file.";
+                }
+                else if (includeSettingsRequested)
+                {
+                    message += " Settings were requested but no settings.json exists in the data directory yet, so the archive does not include settings.";
                 }
 
                 operation.Message = message;
@@ -475,6 +509,7 @@ internal sealed class BackupOperationManager
 
             // A backup made by an older build may not yet have the migrations this build knows.
             await _store.InitializeAsync(_shutdownToken).ConfigureAwait(false);
+            _settings.Reload();
 
             string message = "Backup restored: "
                 + summary.Manifest.Counts.Messages.ToString("N0", CultureInfo.InvariantCulture) + " messages, "
@@ -488,6 +523,11 @@ internal sealed class BackupOperationManager
             if (summary.Manifest.IncludesSecretsKey)
             {
                 message += " The archive's account secrets key replaced the local key, so stored environment variables from the backup are readable again.";
+            }
+
+            if (summary.Manifest.IncludesSettings)
+            {
+                message += " The archive's settings file replaced settings.json; the dashboard's log level follows on the next dashboard start.";
             }
 
             SetStage(operation, "Restarting the sync service", 100);
@@ -524,6 +564,7 @@ internal sealed class BackupOperationManager
                 operation.PreRestoreDirectory = summary.PreRestoreDirectory;
                 operation.ServiceRestarted = restarted;
                 operation.IncludesSecretsKey = summary.Manifest.IncludesSecretsKey;
+                operation.IncludesSettings = summary.Manifest.IncludesSettings;
                 operation.Message = message;
             }
 
@@ -633,12 +674,12 @@ internal sealed class BackupOperationManager
         MailBridgeLog.Warn("Backup", message);
     }
 
-    private string NextArchiveName()
+    private string NextArchiveName(string backupsDirectory)
     {
         string stamp = DateTimeOffset.UtcNow.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
         string candidate = BackupArchivePrefix + stamp + ArchiveExtension;
         int suffix = 1;
-        while (File.Exists(Path.Combine(_backupsDirectory, candidate)))
+        while (File.Exists(Path.Combine(backupsDirectory, candidate)))
         {
             candidate = BackupArchivePrefix + stamp + "-" + suffix.ToString(CultureInfo.InvariantCulture) + ArchiveExtension;
             suffix++;
@@ -781,6 +822,8 @@ internal sealed class BackupOperationManager
 
         internal bool IncludesSecretsKey { get; set; }
 
+        internal bool IncludesSettings { get; set; }
+
         internal static OperationState Start(string kind, string archiveName, string archivePath, string stage, string message)
         {
             return new OperationState(kind, archiveName, archivePath, stage, message);
@@ -818,6 +861,7 @@ internal sealed class BackupOperationManager
                 PreRestoreDirectory = PreRestoreDirectory,
                 ServiceRestarted = ServiceRestarted,
                 IncludesSecretsKey = IncludesSecretsKey,
+                IncludesSettings = IncludesSettings,
             };
         }
     }

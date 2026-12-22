@@ -100,18 +100,28 @@ public static class DashboardApi
     /// <param name="supervisor">The sync service supervisor.</param>
     /// <param name="startedUtc">When the dashboard started.</param>
     /// <param name="paths">The resolved data directory layout.</param>
-    public static void Map(
+    /// <param name="settings">The settings manager.</param>
+    /// <param name="backups">The backup operation manager.</param>
+    /// <param name="storage">The storage operation manager.</param>
+    /// <param name="dataDirectorySource">How the data directory was chosen.</param>
+    internal static void Map(
         WebApplication app,
         ApplicationServices services,
         SqliteMailStore store,
         SyncServiceSupervisor supervisor,
         DateTimeOffset startedUtc,
-        MailBridgePaths paths)
+        MailBridgePaths paths,
+        SettingsManager settings,
+        BackupOperationManager backups,
+        StorageOperationManager storage,
+        DataDirectorySource dataDirectorySource)
     {
         ArgumentNullException.ThrowIfNull(paths);
+        ArgumentNullException.ThrowIfNull(settings);
+        ArgumentNullException.ThrowIfNull(backups);
+        ArgumentNullException.ThrowIfNull(storage);
         string logDirectory = paths.LogsDirectory;
         string dataDirectory = paths.DataDirectory;
-        BackupOperationManager backups = new(paths, store, supervisor, app.Lifetime.ApplicationStopping);
 
         // A restore replaces the database files underneath the dashboard. Reject other API calls while
         // it runs so polling pages cannot open a connection mid-restore or compete with the restart.
@@ -124,6 +134,19 @@ public static class DashboardApi
             {
                 await Results.Json(
                     new OperationResult(false, "A restore operation is running. Wait for it to finish before using the dashboard."),
+                    statusCode: StatusCodes.Status503ServiceUnavailable).ExecuteAsync(context).ConfigureAwait(false);
+                return;
+            }
+
+            // A data directory move stops the service and copies the database. Only the storage
+            // endpoints answer while it runs, so nothing writes while the copy is verified.
+            if (storage.IsMigrationRunning
+                && context.Request.Path.StartsWithSegments("/api")
+                && !context.Request.Path.StartsWithSegments("/api/v1/storage")
+                && !context.Request.Path.StartsWithSegments("/api/v1/logs"))
+            {
+                await Results.Json(
+                    new OperationResult(false, "A data directory move is running. Wait for it to finish before using the dashboard."),
                     statusCode: StatusCodes.Status503ServiceUnavailable).ExecuteAsync(context).ConfigureAwait(false);
                 return;
             }
@@ -509,7 +532,7 @@ public static class DashboardApi
                 return error;
             }
 
-            BackupStartResult result = backups.StartBackup(createRequest?.IncludeSecrets == true);
+            BackupStartResult result = backups.StartBackup(createRequest?.IncludeSecrets == true, createRequest?.IncludeSettings == true);
             return Results.Json(result, statusCode: result.Started ? 200 : 409);
         });
 
@@ -659,11 +682,369 @@ public static class DashboardApi
             }
         });
 
+        app.MapGet("/api/v1/settings", async (CancellationToken ct) =>
+        {
+            return Results.Json(await BuildSettingsPayloadAsync(ct).ConfigureAwait(false));
+        });
+
+        app.MapPut("/api/v1/settings", async (HttpRequest request, CancellationToken ct) =>
+        {
+            (Dictionary<string, string?>? values, IResult? error) = await ReadSettingsUpdateAsync(request, ct).ConfigureAwait(false);
+            if (error is not null)
+            {
+                return error;
+            }
+
+            SettingsSaveResult result = settings.Save(values!);
+            if (!result.Succeeded)
+            {
+                return Results.Json(
+                    new { succeeded = false, message = result.Message, errors = result.Errors, settings = (object?)null },
+                    statusCode: result.InvalidInput ? StatusCodes.Status400BadRequest : StatusCodes.Status500InternalServerError);
+            }
+
+            object payload = await BuildSettingsPayloadAsync(ct).ConfigureAwait(false);
+            return Results.Json(new
+            {
+                succeeded = true,
+                message = result.Message,
+                errors = Array.Empty<InstanceSettingError>(),
+                settings = payload,
+            });
+        });
+
+        app.MapGet("/api/v1/storage", () => Results.Json(BuildStoragePayload()));
+
+        app.MapPost("/api/v1/storage/migrate", async (HttpRequest request, CancellationToken ct) =>
+        {
+            (string? body, IResult? error) = await ReadJsonBodyAsync(request, 16 * 1024, ct).ConfigureAwait(false);
+            if (error is not null)
+            {
+                return error;
+            }
+
+            StorageMigrateRequest? migrateRequest;
+            try
+            {
+                migrateRequest = string.IsNullOrWhiteSpace(body)
+                    ? null
+                    : JsonSerializer.Deserialize<StorageMigrateRequest>(body, _web);
+            }
+            catch (JsonException)
+            {
+                return Results.Json(new { started = false, message = "The request body is not valid JSON." }, statusCode: 400);
+            }
+
+            if (migrateRequest is null)
+            {
+                return Results.Json(new { started = false, message = "Enter a destination folder." }, statusCode: 400);
+            }
+
+            StorageStartResult result = await storage
+                .StartMigrationAsync(migrateRequest.TargetDirectory, migrateRequest.IncludeBackups, ct)
+                .ConfigureAwait(false);
+            int statusCode = result.Outcome switch
+            {
+                StorageStartOutcome.Started => StatusCodes.Status200OK,
+                StorageStartOutcome.InvalidTarget => StatusCodes.Status400BadRequest,
+                _ => StatusCodes.Status409Conflict,
+            };
+            return Results.Json(
+                new
+                {
+                    started = result.Outcome == StorageStartOutcome.Started,
+                    outcome = result.Outcome.ToString().ToLowerInvariant(),
+                    message = result.Message,
+                    operation = result.Operation,
+                },
+                statusCode: statusCode);
+        });
+
+        app.MapPost("/api/v1/storage/restart-dashboard", () =>
+        {
+            OperationResult result = storage.RequestDashboardRestart();
+            return Results.Json(result, statusCode: result.Succeeded ? StatusCodes.Status200OK : StatusCodes.Status409Conflict);
+        });
+
+        app.MapPost("/api/v1/storage/cleanup-previous", async (HttpRequest request, CancellationToken ct) =>
+        {
+            (string? body, IResult? error) = await ReadJsonBodyAsync(request, 4 * 1024, ct).ConfigureAwait(false);
+            if (error is not null)
+            {
+                return error;
+            }
+
+            StorageCleanupRequest? cleanupRequest;
+            try
+            {
+                cleanupRequest = string.IsNullOrWhiteSpace(body)
+                    ? null
+                    : JsonSerializer.Deserialize<StorageCleanupRequest>(body, _web);
+            }
+            catch (JsonException)
+            {
+                return Results.Json(new OperationResult(false, "The request body is not valid JSON."), statusCode: 400);
+            }
+
+            if (cleanupRequest is null || !cleanupRequest.Confirm)
+            {
+                return Results.Json(
+                    new OperationResult(false, "Confirm the deletion before removing the previous data directory."),
+                    statusCode: StatusCodes.Status400BadRequest);
+            }
+
+            OperationResult result = storage.CleanupPrevious();
+            return Results.Json(result, statusCode: result.Succeeded ? StatusCodes.Status200OK : StatusCodes.Status409Conflict);
+        });
+
         app.MapGet("/api/v1/queue", async (int? limit, CancellationToken ct) =>
         {
             IReadOnlyList<OutgoingMessage> queued = await services.Store.ListOutgoingAsync(null, Math.Clamp(limit ?? 100, 1, 1000), ct).ConfigureAwait(false);
             return Results.Json(queued.Select(static m => new QueuedMessage(m.Id, m.AccountId, m.Subject, m.To, m.State.ToString(), m.Attempts, m.CreatedUtc, m.LastError)));
         });
+
+        async Task<object> BuildSettingsPayloadAsync(CancellationToken ct)
+        {
+            SyncServiceStatus? serviceStatus = await supervisor.GetStatusAsync(ct).ConfigureAwait(false);
+            string expected = settings.ExpectedFingerprint;
+            string? serviceFingerprint = serviceStatus?.SettingsFingerprint;
+            bool pendingRestart = serviceStatus is not null
+                && serviceFingerprint is not null
+                && !string.Equals(serviceFingerprint, expected, StringComparison.Ordinal);
+            return new
+            {
+                settingsFile = settings.SettingsPath,
+                dataDirectory = settings.DataDirectory,
+                dataDirectorySource = DescribeDataDirectorySource(dataDirectorySource),
+                serviceRunning = serviceStatus is not null,
+                pendingRestart,
+                expectedFingerprint = expected,
+                serviceFingerprint,
+                issues = settings.Issues,
+                backupDirectory = settings.BackupDirectory,
+                backupDirectoryError = settings.BackupDirectoryError,
+                fields = settings.GetViews(),
+            };
+        }
+
+        object BuildStoragePayload()
+        {
+            string defaultDatabase = Path.Combine(paths.DataDirectory, "mailbridge.db");
+            string defaultMessages = Path.Combine(paths.DataDirectory, "messages");
+            string defaultProfiles = Path.Combine(paths.DataDirectory, "profiles");
+            DirectoryStats messagesStats = StorageInspector.MeasureDirectory(paths.MessagesDirectory);
+            DirectoryStats profilesStats = StorageInspector.MeasureDirectory(paths.ProfilesDirectory);
+            string certificatesDirectory = Path.Combine(paths.DataDirectory, "certs");
+            DirectoryStats certificateStats = StorageInspector.MeasureDirectory(certificatesDirectory);
+            string secretsKey = Path.Combine(paths.DataDirectory, "secrets", "account-secrets.key");
+            string logFilePath = Path.Combine(paths.LogsDirectory, "mailbridge.log");
+            string backupDirectory = settings.BackupDirectory;
+            int backupArchiveCount = 0;
+            DirectoryStats backupStats = new(0, 0);
+            try
+            {
+                if (Directory.Exists(backupDirectory))
+                {
+                    backupArchiveCount = Directory.EnumerateFiles(backupDirectory, "*.zip", SearchOption.TopDirectoryOnly).Count();
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                backupArchiveCount = 0;
+            }
+
+            backupStats = StorageInspector.MeasureDirectory(backupDirectory);
+            bool backupInsideDataDirectory = InstanceSettingsCatalog.IsSameOrUnder(backupDirectory, paths.DataDirectory)
+                && !PathEquals(backupDirectory, paths.DataDirectory);
+
+            return new
+            {
+                dataDirectory = paths.DataDirectory,
+                dataDirectorySource = DescribeDataDirectorySource(dataDirectorySource),
+                settingsPath = settings.SettingsPath,
+                database = new
+                {
+                    path = paths.DatabasePath,
+                    sizeBytes = StorageInspector.MeasureFile(paths.DatabasePath),
+                    movedByMigration = PathEquals(paths.DatabasePath, defaultDatabase),
+                },
+                messages = new
+                {
+                    path = paths.MessagesDirectory,
+                    sizeBytes = messagesStats.TotalBytes,
+                    fileCount = messagesStats.FileCount,
+                    movedByMigration = PathEquals(paths.MessagesDirectory, defaultMessages),
+                },
+                profiles = new
+                {
+                    path = paths.ProfilesDirectory,
+                    sizeBytes = profilesStats.TotalBytes,
+                    fileCount = profilesStats.FileCount,
+                    movedByMigration = PathEquals(paths.ProfilesDirectory, defaultProfiles),
+                },
+                logs = new
+                {
+                    directory = paths.LogsDirectory,
+                    filePath = logFilePath,
+                    sizeBytes = StorageInspector.MeasureFile(logFilePath),
+                },
+                certificates = new
+                {
+                    path = certificatesDirectory,
+                    sizeBytes = certificateStats.TotalBytes,
+                    fileCount = certificateStats.FileCount,
+                },
+                secrets = new
+                {
+                    path = secretsKey,
+                    present = File.Exists(secretsKey),
+                },
+                backups = new
+                {
+                    path = backupDirectory,
+                    error = settings.BackupDirectoryError,
+                    archiveCount = backupArchiveCount,
+                    sizeBytes = backupStats.TotalBytes,
+                    insideDataDirectory = backupInsideDataDirectory,
+                },
+                previousDataDirectory = storage.GetPreviousDirectoryInfo(),
+                canRestartDashboard = Environment.UserInteractive,
+                migration = storage.GetOperationView(),
+            };
+        }
+    }
+
+    private static async Task<(string? Body, IResult? Error)> ReadJsonBodyAsync(HttpRequest request, int maximumBytes, CancellationToken cancellationToken)
+    {
+        if (!request.HasJsonContentType())
+        {
+            return (null, Results.Json(new OperationResult(false, "The request body must be JSON."), statusCode: 415));
+        }
+
+        if (request.ContentLength > maximumBytes)
+        {
+            return (null, Results.Json(new OperationResult(false, "The request body is too large."), statusCode: 413));
+        }
+
+        string body;
+        using (StreamReader reader = new(
+            request.Body,
+            Encoding.UTF8,
+            detectEncodingFromByteOrderMarks: false,
+            bufferSize: 1024,
+            leaveOpen: true))
+        {
+            char[] buffer = new char[maximumBytes + 1];
+            int total = 0;
+            while (total <= maximumBytes)
+            {
+                int read = await reader.ReadAsync(buffer.AsMemory(total, buffer.Length - total), cancellationToken).ConfigureAwait(false);
+                if (read == 0)
+                {
+                    break;
+                }
+
+                total += read;
+            }
+
+            if (total > maximumBytes)
+            {
+                return (null, Results.Json(new OperationResult(false, "The request body is too large."), statusCode: 413));
+            }
+
+            body = new string(buffer, 0, total);
+        }
+
+        return (body, null);
+    }
+
+    private static async Task<(Dictionary<string, string?>? Values, IResult? Error)> ReadSettingsUpdateAsync(HttpRequest request, CancellationToken cancellationToken)
+    {
+        (string? body, IResult? error) = await ReadJsonBodyAsync(request, 64 * 1024, cancellationToken).ConfigureAwait(false);
+        if (error is not null)
+        {
+            return (null, error);
+        }
+
+        if (string.IsNullOrWhiteSpace(body))
+        {
+            return (null, Results.Json(new { succeeded = false, message = "The settings request body is empty." }, statusCode: 400));
+        }
+
+        try
+        {
+            using JsonDocument document = JsonDocument.Parse(body);
+            JsonElement root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return (null, Results.Json(new { succeeded = false, message = "The settings request body must be a JSON object." }, statusCode: 400));
+            }
+
+            JsonElement valuesElement = root;
+            if (root.TryGetProperty("values", out JsonElement nested))
+            {
+                if (nested.ValueKind != JsonValueKind.Object)
+                {
+                    return (null, Results.Json(new { succeeded = false, message = "The values property must be a JSON object." }, statusCode: 400));
+                }
+
+                valuesElement = nested;
+            }
+
+            Dictionary<string, string?> values = new(StringComparer.Ordinal);
+            foreach (JsonProperty property in valuesElement.EnumerateObject())
+            {
+                switch (property.Value.ValueKind)
+                {
+                    case JsonValueKind.Null:
+                        values[property.Name] = null;
+                        break;
+                    case JsonValueKind.String:
+                        values[property.Name] = property.Value.GetString();
+                        break;
+                    case JsonValueKind.Number:
+                        values[property.Name] = property.Value.GetRawText();
+                        break;
+                    default:
+                        return (null, Results.Json(
+                            new { succeeded = false, message = "The value for " + property.Name + " must be a string, number or null." },
+                            statusCode: 400));
+                }
+            }
+
+            return (values, null);
+        }
+        catch (JsonException)
+        {
+            return (null, Results.Json(new { succeeded = false, message = "The settings request body is not valid JSON." }, statusCode: 400));
+        }
+    }
+
+    private static string DescribeDataDirectorySource(DataDirectorySource source)
+    {
+        return source switch
+        {
+            DataDirectorySource.Argument => "argument",
+            DataDirectorySource.Environment => "environment",
+            DataDirectorySource.Pointer => "pointer",
+            _ => "default",
+        };
+    }
+
+    private static bool PathEquals(string left, string right)
+    {
+        StringComparison comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        try
+        {
+            return string.Equals(
+                Path.TrimEndingDirectorySeparator(Path.GetFullPath(left)),
+                Path.TrimEndingDirectorySeparator(Path.GetFullPath(right)),
+                comparison);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
     }
 
     private static (string Text, long SizeBytes, bool Missing) ReadLogTail(string path, int maxLines)
@@ -740,6 +1121,10 @@ public static class DashboardApi
 
 internal sealed record RestoreConfirmation(bool Confirm);
 
-internal sealed record BackupCreateRequest(bool IncludeSecrets);
+internal sealed record BackupCreateRequest(bool IncludeSecrets, bool IncludeSettings);
+
+internal sealed record StorageMigrateRequest(string? TargetDirectory, bool IncludeBackups);
+
+internal sealed record StorageCleanupRequest(bool Confirm);
 
 internal sealed record SetEnvironmentVariableRequest(string? Value);

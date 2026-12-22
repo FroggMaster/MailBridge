@@ -1,11 +1,17 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
+using System.Reflection;
 using MailBridge.Application;
 using MailBridge.Core.Abstractions;
 using MailBridge.Core.Configuration;
 using MailBridge.Core.Logging;
 using MailBridge.Dashboard;
 using MailBridge.Storage;
+using Microsoft.Extensions.Configuration.CommandLine;
+using Microsoft.Extensions.Configuration.EnvironmentVariables;
+using Microsoft.Extensions.Configuration.Json;
+using Microsoft.Extensions.FileProviders;
 
 namespace MailBridge.Dashboard;
 
@@ -48,16 +54,56 @@ public static class Program
     private static async Task<int> RunAsync(string[] args, CancellationToken cancellationToken)
     {
         DateTimeOffset startedUtc = DateTimeOffset.UtcNow;
+        DataDirectoryResolution resolution = MailBridgePaths.ResolveDataDirectoryWithSource(args);
+        string dataDirectory = resolution.DataDirectory;
+        InstanceSettingsFile settingsFile = new(dataDirectory);
+        List<string> settingsFileWarnings = [];
+        bool useSettingsFile = true;
+        if (settingsFile.Exists)
+        {
+            try
+            {
+                IReadOnlyDictionary<string, string?> stored = settingsFile.ReadValues();
+                IReadOnlyList<InstanceSettingError> errors = InstanceSettingsCatalog.Validate(stored);
+                if (errors.Count > 0)
+                {
+                    useSettingsFile = false;
+                    foreach (InstanceSettingError error in errors)
+                    {
+                        settingsFileWarnings.Add(
+                            "The settings file value for " + error.Key + " is invalid (" + error.Message + "); the settings file was ignored.");
+                    }
+                }
+            }
+            catch (InstanceSettingsException ex)
+            {
+                useSettingsFile = false;
+                settingsFileWarnings.Add("The settings file could not be read (" + ex.Message + "); the settings file was ignored.");
+            }
+        }
 
         WebApplicationBuilder builder = WebApplication.CreateBuilder(new WebApplicationOptions
         {
             Args = args,
             ContentRootPath = AppContext.BaseDirectory,
         });
+        if (useSettingsFile)
+        {
+            InsertSettingsSource(builder.Configuration, settingsFile.Path);
+        }
 
         MailBridgeOptions options = builder.Configuration.GetSection(MailBridgeOptions.SectionName).Get<MailBridgeOptions>() ?? new MailBridgeOptions();
-        string dataDirectory = MailBridgePaths.ResolveDataDirectory(args);
+        IReadOnlyList<string> sanitizeWarnings = InstanceSettingsCatalog.Sanitize(options);
         MailBridgePaths paths = MailBridgePaths.Resolve(options, dataDirectory);
+        string? serviceExePath = SyncServiceSupervisor.FindServiceExePath(options);
+        SettingsManager settings = new(
+            builder.Configuration,
+            paths,
+            DescribeSource(resolution.Source),
+            serviceExePath,
+            builder.Environment.EnvironmentName,
+            settingsFileWarnings);
+        MailBridgeLog.MinimumLevel = settings.LogLevel;
 
         StreamWriter logFile = new(new FileStream(
             Path.Combine(paths.LogsDirectory, "mailbridge.log"),
@@ -71,13 +117,23 @@ public static class Program
         MailBridgeLog.Info(
             "Dashboard",
             "MailBridge dashboard starting. Version " + ApplicationServices.ProductVersion
-            + ", data directory " + paths.DataDirectory + ", process " + Environment.ProcessId.ToString(CultureInfo.InvariantCulture) + ".");
+            + ", data directory " + paths.DataDirectory + " (" + DescribeSource(resolution.Source) + "), process "
+            + Environment.ProcessId.ToString(CultureInfo.InvariantCulture) + ".");
+        foreach (string warning in settingsFileWarnings)
+        {
+            MailBridgeLog.Warn("Dashboard", warning);
+        }
+
+        foreach (string warning in sanitizeWarnings)
+        {
+            MailBridgeLog.Warn("Dashboard", warning);
+        }
 
         BlobStore blobs = new(paths.MessagesDirectory);
         SqliteMailStore store = new(paths.DatabasePath, blobs);
         await store.InitializeAsync(cancellationToken).ConfigureAwait(false);
         ApplicationServices services = new(store, new AccountStateTracker());
-        SyncServiceSupervisor supervisor = new(options, dataDirectory);
+        SyncServiceSupervisor supervisor = new(options, dataDirectory, ExtractSettingsArguments(args));
 
         builder.WebHost.ConfigureKestrel(kestrel =>
         {
@@ -116,10 +172,18 @@ public static class Program
         }
 
         WebApplication app = builder.Build();
+        BackupOperationManager backups = new(paths, settings, store, supervisor, app.Lifetime.ApplicationStopping);
+        StorageOperationManager storage = new(
+            paths,
+            settings,
+            backups,
+            supervisor,
+            app.Lifetime,
+            app.Lifetime.ApplicationStopping);
 
         app.UseDefaultFiles();
         app.UseStaticFiles();
-        DashboardApi.Map(app, services, store, supervisor, startedUtc, paths);
+        DashboardApi.Map(app, services, store, supervisor, startedUtc, paths, settings, backups, storage, resolution.Source);
 
         app.Lifetime.ApplicationStopping.Register(() =>
         {
@@ -134,9 +198,169 @@ public static class Program
         MailBridgeLog.Info("Dashboard", "MailBridge dashboard listening on http://" + options.Dashboard.BindAddress + ":" + options.Dashboard.Port.ToString(CultureInfo.InvariantCulture) + "/.");
 
         await app.RunAsync(cancellationToken).ConfigureAwait(false);
+        string? restartDirectory = storage.PendingRestartDataDirectory;
+        if (!string.IsNullOrWhiteSpace(restartDirectory))
+        {
+            StartRestartedDashboard(restartDirectory, args);
+        }
+
         MailBridgeLog.LogFile = null;
         await logFile.DisposeAsync().ConfigureAwait(false);
         return 0;
+    }
+
+    private static void InsertSettingsSource(ConfigurationManager configuration, string settingsPath)
+    {
+        string? directory = Path.GetDirectoryName(settingsPath);
+        if (string.IsNullOrEmpty(directory))
+        {
+            return;
+        }
+
+        Directory.CreateDirectory(directory);
+        JsonConfigurationSource source = new()
+        {
+            FileProvider = new PhysicalFileProvider(directory),
+            Path = Path.GetFileName(settingsPath),
+            Optional = true,
+            ReloadOnChange = false,
+        };
+
+        // Precedence: defaults < appsettings.json < settings.json < environment < command line. The
+        // builder also adds a host environment source before appsettings, so find the appsettings JSON
+        // sources first and insert after them, before the application environment and command line sources.
+        int lastAppsettingsIndex = -1;
+        for (int i = 0; i < configuration.Sources.Count; i++)
+        {
+            if (configuration.Sources[i] is JsonConfigurationSource json
+                && json.Path is not null
+                && json.Path.StartsWith("appsettings", StringComparison.OrdinalIgnoreCase))
+            {
+                lastAppsettingsIndex = i;
+            }
+        }
+
+        int insertIndex = -1;
+        for (int i = lastAppsettingsIndex + 1; i < configuration.Sources.Count; i++)
+        {
+            if (configuration.Sources[i] is EnvironmentVariablesConfigurationSource or CommandLineConfigurationSource)
+            {
+                insertIndex = i;
+                break;
+            }
+        }
+
+        if (insertIndex >= 0)
+        {
+            configuration.Sources.Insert(insertIndex, source);
+        }
+        else if (lastAppsettingsIndex >= 0)
+        {
+            configuration.Sources.Insert(lastAppsettingsIndex + 1, source);
+        }
+        else
+        {
+            configuration.Sources.Add(source);
+        }
+    }
+
+    private static string DescribeSource(DataDirectorySource source)
+    {
+        return source switch
+        {
+            DataDirectorySource.Argument => "argument",
+            DataDirectorySource.Environment => "environment",
+            DataDirectorySource.Pointer => "pointer",
+            _ => "default",
+        };
+    }
+
+    private static IReadOnlyList<string> ExtractSettingsArguments(string[] args)
+    {
+        List<string> forwarded = [];
+        for (int i = 0; i < args.Length; i++)
+        {
+            string argument = args[i];
+            if (argument.StartsWith("--", StringComparison.Ordinal) || (argument.StartsWith('/') && argument.Length > 1))
+            {
+                string body = argument.StartsWith("--", StringComparison.Ordinal) ? argument[2..] : argument[1..];
+                int equals = body.IndexOf('=', StringComparison.Ordinal);
+                string key = equals >= 0 ? body[..equals] : body;
+                if (key.StartsWith(MailBridgeOptions.SectionName + ":", StringComparison.OrdinalIgnoreCase))
+                {
+                    forwarded.Add(argument);
+                    if (equals < 0 && i + 1 < args.Length)
+                    {
+                        forwarded.Add(args[++i]);
+                    }
+                }
+            }
+            else if (argument.StartsWith(MailBridgeOptions.SectionName + ":", StringComparison.OrdinalIgnoreCase)
+                && argument.Contains('=', StringComparison.Ordinal))
+            {
+                forwarded.Add(argument);
+            }
+        }
+
+        return forwarded;
+    }
+
+    private static void StartRestartedDashboard(string dataDirectory, string[] originalArgs)
+    {
+        string? processPath = Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(processPath))
+        {
+            MailBridgeLog.Warn("Dashboard", "The dashboard could not be restarted because its executable path is unknown.");
+            return;
+        }
+
+        List<string> arguments = [];
+        if (string.Equals(Path.GetFileNameWithoutExtension(processPath), "dotnet", StringComparison.OrdinalIgnoreCase))
+        {
+            string? entry = Assembly.GetEntryAssembly()?.Location;
+            if (!string.IsNullOrEmpty(entry))
+            {
+                arguments.Add(entry);
+            }
+        }
+
+        for (int i = 0; i < originalArgs.Length; i++)
+        {
+            if (string.Equals(originalArgs[i], MailBridgePaths.DataDirectoryOption, StringComparison.OrdinalIgnoreCase))
+            {
+                i++;
+                continue;
+            }
+
+            if (originalArgs[i].StartsWith(MailBridgePaths.DataDirectoryOption + "=", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            arguments.Add(originalArgs[i]);
+        }
+
+        arguments.Add(MailBridgePaths.DataDirectoryOption);
+        arguments.Add(dataDirectory);
+        ProcessStartInfo info = new(processPath)
+        {
+            UseShellExecute = false,
+            WorkingDirectory = Environment.CurrentDirectory,
+        };
+        foreach (string argument in arguments)
+        {
+            info.ArgumentList.Add(argument);
+        }
+
+        try
+        {
+            Process.Start(info);
+            MailBridgeLog.Info("Dashboard", "Started the dashboard again on " + dataDirectory + ".");
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
+        {
+            MailBridgeLog.Warn("Dashboard", "The dashboard could not be restarted automatically: " + ex.Message);
+        }
     }
 }
 
