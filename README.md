@@ -100,6 +100,18 @@ pwsh -NoProfile -ExecutionPolicy Bypass `
    Open <http://127.0.0.1:18080/>. The dashboard starts the synchronization
    service when it is not already running.
 
+For convenient local start and stop commands, use the scripts in `scripts/`:
+
+```powershell
+.\scripts\startmailbridge.ps1
+.\scripts\stopmailbridge.ps1
+```
+
+Both scripts accept an optional `-DataDir <path>` argument. The start script
+launches the dashboard and waits for it to become ready; the dashboard starts
+the synchronization service. The stop script requests a clean service shutdown
+and then stops the dashboard.
+
 An optional foreground synchronization can be started with:
 
 ```powershell
