@@ -24,6 +24,7 @@ public static class ControlApi
     /// <param name="challenges">The pending second factor code coordinator.</param>
     /// <param name="listeners">The protocol listeners.</param>
     /// <param name="dataDirectory">The data directory the service is using.</param>
+    /// <param name="settingsFingerprint">The fingerprint of the settings the service read at start.</param>
     public static void Map(
         WebApplication app,
         ApplicationServices services,
@@ -31,7 +32,8 @@ public static class ControlApi
         SyncWorker syncWorker,
         ChallengeCoordinator challenges,
         IReadOnlyList<IProtocolListener> listeners,
-        string dataDirectory)
+        string dataDirectory,
+        string settingsFingerprint)
     {
         ConcurrentDictionary<Guid, byte> runningPasses = new();
 
@@ -63,7 +65,8 @@ public static class ControlApi
                 ApplicationServices.ProductVersion,
                 states,
                 listenerStatuses,
-                dataDirectory));
+                dataDirectory,
+                settingsFingerprint));
         });
 
         app.MapPost("/control/stop", (IHostApplicationLifetime lifetime) =>

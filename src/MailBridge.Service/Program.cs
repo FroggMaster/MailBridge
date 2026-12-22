@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 using MailBridge.Application;
 using MailBridge.Core.Abstractions;
 using MailBridge.Core.Configuration;
@@ -8,6 +9,10 @@ using MailBridge.Core.Security;
 using MailBridge.Protocols;
 using MailBridge.Service;
 using MailBridge.Storage;
+using Microsoft.Extensions.Configuration.CommandLine;
+using Microsoft.Extensions.Configuration.EnvironmentVariables;
+using Microsoft.Extensions.Configuration.Json;
+using Microsoft.Extensions.FileProviders;
 
 namespace MailBridge.Service;
 
@@ -50,15 +55,47 @@ public static class Program
     private static async Task<int> RunAsync(string[] args, CancellationToken cancellationToken)
     {
         DateTimeOffset startedUtc = DateTimeOffset.UtcNow;
+        string dataDirectory = MailBridgePaths.ResolveDataDirectory(args);
+        InstanceSettingsFile settingsFile = new(dataDirectory);
+        List<string> settingsFileWarnings = [];
+        bool useSettingsFile = true;
+        if (settingsFile.Exists)
+        {
+            try
+            {
+                IReadOnlyDictionary<string, string?> stored = settingsFile.ReadValues();
+                IReadOnlyList<InstanceSettingError> errors = InstanceSettingsCatalog.Validate(stored);
+                if (errors.Count > 0)
+                {
+                    useSettingsFile = false;
+                    foreach (InstanceSettingError error in errors)
+                    {
+                        settingsFileWarnings.Add(
+                            "The settings file value for " + error.Key + " is invalid (" + error.Message + "); the settings file was ignored.");
+                    }
+                }
+            }
+            catch (InstanceSettingsException ex)
+            {
+                useSettingsFile = false;
+                settingsFileWarnings.Add("The settings file could not be read (" + ex.Message + "); the settings file was ignored.");
+            }
+        }
 
         WebApplicationBuilder builder = WebApplication.CreateBuilder(new WebApplicationOptions
         {
             Args = args,
             ContentRootPath = AppContext.BaseDirectory,
         });
+        if (useSettingsFile)
+        {
+            InsertSettingsSource(builder.Configuration, settingsFile.Path);
+        }
 
         MailBridgeOptions options = builder.Configuration.GetSection(MailBridgeOptions.SectionName).Get<MailBridgeOptions>() ?? new MailBridgeOptions();
-        string dataDirectory = MailBridgePaths.ResolveDataDirectory(args);
+        IReadOnlyList<string> sanitizeWarnings = InstanceSettingsCatalog.Sanitize(options);
+        MailBridgeLog.MinimumLevel = MailBridgeLog.ParseLevel(options.Log.MinimumLevel);
+        string settingsFingerprint = InstanceSettingsCatalog.ComputeFingerprint(options);
         MailBridgePaths paths = MailBridgePaths.Resolve(options, dataDirectory);
         if (string.IsNullOrWhiteSpace(options.Browser.ProfileRoot))
         {
@@ -79,6 +116,17 @@ public static class Program
             "Init",
             "MailBridge service starting. Version " + ApplicationServices.ProductVersion
             + ", data directory " + paths.DataDirectory + ", process " + Environment.ProcessId.ToString(CultureInfo.InvariantCulture) + ".");
+        foreach (string warning in settingsFileWarnings)
+        {
+            MailBridgeLog.Warn("Init", warning);
+        }
+
+        foreach (string warning in sanitizeWarnings)
+        {
+            MailBridgeLog.Warn("Init", warning);
+        }
+
+        MailBridgeLog.Info("Init", "Effective settings: " + DescribeEffectiveSettings(options) + ".");
 
         BlobStore blobs = new(paths.MessagesDirectory);
         SqliteMailStore store = new(paths.DatabasePath, blobs);
@@ -191,7 +239,7 @@ public static class Program
 
         WebApplication app = builder.Build();
 
-        ControlApi.Map(app, services, runtime, app.Services.GetRequiredService<SyncWorker>(), challenges, listeners, paths.DataDirectory);
+        ControlApi.Map(app, services, runtime, app.Services.GetRequiredService<SyncWorker>(), challenges, listeners, paths.DataDirectory, settingsFingerprint);
 
         app.Lifetime.ApplicationStopping.Register(() =>
         {
@@ -209,5 +257,84 @@ public static class Program
         MailBridgeLog.LogFile = null;
         await logFile.DisposeAsync().ConfigureAwait(false);
         return 0;
+    }
+
+    private static void InsertSettingsSource(ConfigurationManager configuration, string settingsPath)
+    {
+        string? directory = Path.GetDirectoryName(settingsPath);
+        if (string.IsNullOrEmpty(directory))
+        {
+            return;
+        }
+
+        Directory.CreateDirectory(directory);
+        JsonConfigurationSource source = new()
+        {
+            FileProvider = new PhysicalFileProvider(directory),
+            Path = Path.GetFileName(settingsPath),
+            Optional = true,
+            ReloadOnChange = false,
+        };
+
+        // Precedence: defaults < appsettings.json < settings.json < environment < command line. The
+        // builder also adds a host environment source before appsettings, so find the appsettings JSON
+        // sources first and insert after them, before the application environment and command line sources.
+        int lastAppsettingsIndex = -1;
+        for (int i = 0; i < configuration.Sources.Count; i++)
+        {
+            if (configuration.Sources[i] is JsonConfigurationSource json
+                && json.Path is not null
+                && json.Path.StartsWith("appsettings", StringComparison.OrdinalIgnoreCase))
+            {
+                lastAppsettingsIndex = i;
+            }
+        }
+
+        int insertIndex = -1;
+        for (int i = lastAppsettingsIndex + 1; i < configuration.Sources.Count; i++)
+        {
+            if (configuration.Sources[i] is EnvironmentVariablesConfigurationSource or CommandLineConfigurationSource)
+            {
+                insertIndex = i;
+                break;
+            }
+        }
+
+        if (insertIndex >= 0)
+        {
+            configuration.Sources.Insert(insertIndex, source);
+        }
+        else if (lastAppsettingsIndex >= 0)
+        {
+            configuration.Sources.Insert(lastAppsettingsIndex + 1, source);
+        }
+        else
+        {
+            configuration.Sources.Add(source);
+        }
+    }
+
+    private static string DescribeEffectiveSettings(MailBridgeOptions options)
+    {
+        IReadOnlyDictionary<string, string> values = InstanceSettingsCatalog.EffectiveValues(options);
+        StringBuilder text = new();
+        bool first = true;
+        foreach (InstanceSettingDescriptor descriptor in InstanceSettingsCatalog.All)
+        {
+            if (!descriptor.ServiceApplied)
+            {
+                continue;
+            }
+
+            if (!first)
+            {
+                text.Append(", ");
+            }
+
+            first = false;
+            text.Append(descriptor.Key).Append('=').Append(values[descriptor.Key]);
+        }
+
+        return text.ToString();
     }
 }
