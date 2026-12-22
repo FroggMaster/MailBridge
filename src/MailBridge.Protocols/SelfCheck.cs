@@ -361,6 +361,55 @@ public static class SelfCheck
                 && store.MessagesInFolder(sent.Id).Count == 0,
                 "APPEND of a copy of a recently sent message was accepted without storing a second copy.");
 
+            // While the submission is still in flight the copy is stored at once so the client sees the
+            // message immediately; the queue takes over the provider's identifier when it is accepted.
+            byte[] inFlightContent = BuildMessage(
+                "ada@example.test",
+                "bob@example.test",
+                "Still sending",
+                "Tue, 02 Jan 2024 10:05:00 +0000",
+                "<still-sending@example.test>",
+                "Sending body.");
+            string inFlightHash = await store.WriteAsync(account.Id, inFlightContent, cancellationToken).ConfigureAwait(false);
+            OutgoingMessage inFlight = new(
+                Guid.NewGuid(),
+                account.Id,
+                "ada@example.test",
+                ["bob@example.test"],
+                [],
+                [],
+                "Still sending",
+                inFlightHash,
+                inFlightContent.LongLength,
+                OutgoingState.Processing,
+                1,
+                null,
+                DateTimeOffset.UtcNow,
+                null,
+                "submission-2");
+            await store.EnqueueOutgoingAsync(inFlight, cancellationToken).ConfigureAwait(false);
+            await connection.WriteLineAsync(
+                "c11 APPEND Sent (\\Seen) \"02-Jan-2024 10:05:01 +0000\" {"
+                + inFlightContent.Length.ToString(CultureInfo.InvariantCulture) + "}",
+                cancellationToken).ConfigureAwait(false);
+            await connection.ReadLineAsync(1_000_000, cancellationToken).ConfigureAwait(false);
+            using (IDisposable lease = await connection.LockWritesAsync(cancellationToken).ConfigureAwait(false))
+            {
+                await connection.WriteRawAsync(inFlightContent, cancellationToken).ConfigureAwait(false);
+                await connection.WriteRawAsync("\r\n"u8.ToArray(), cancellationToken).ConfigureAwait(false);
+                await connection.FlushRawAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            List<string> inFlightResponses = await ReadImapUntilTagAsync(connection, "c11", cancellationToken).ConfigureAwait(false);
+            IReadOnlyList<Message> sentCopy = store.MessagesInFolder(sent.Id);
+            check(
+                "imap.append.sent-copy-while-sending",
+                inFlightResponses.Any(line => line.Contains("OK [APPENDUID", StringComparison.Ordinal))
+                && sentCopy.Count == 1
+                && sentCopy[0].MessageIdHeader == "still-sending@example.test"
+                && sentCopy[0].ProviderMessageId.StartsWith("append.", StringComparison.Ordinal),
+                "APPEND of a message still being sent was stored at once for the client.");
+
             await connection.WriteLineAsync("c9 STATUS INBOX (MESSAGES UIDNEXT UIDVALIDITY UNSEEN)", cancellationToken).ConfigureAwait(false);
             List<string> statusResponses = await ReadImapUntilTagAsync(connection, "c9", cancellationToken).ConfigureAwait(false);
             check(

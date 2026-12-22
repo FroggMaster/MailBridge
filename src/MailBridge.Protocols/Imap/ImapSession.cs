@@ -990,16 +990,21 @@ internal sealed class ImapSession
         {
             bool isSentFolder = string.Equals(destination.Type, "SENT", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(destination.Name, "Sent", StringComparison.OrdinalIgnoreCase);
-            if (isSentFolder && await IsCopyOfRecentSubmissionAsync(parsed.MessageId, cancellationToken).ConfigureAwait(false))
+            if (isSentFolder)
             {
-                // The mail client saves its own copy of a message it just sent through the outgoing queue.
-                // The provider stores its own copy in the Sent folder and the synchronisation brings that
-                // one in, so keeping this copy as well would list the message twice.
-                MailBridgeLog.Info(
-                    "Imap",
-                    "Accepted an APPEND of a message this bridge just submitted; the provider's copy is synchronised instead.");
-                await WriteLineAsync(command.Tag + " OK APPEND completed", cancellationToken).ConfigureAwait(false);
-                return;
+                OutgoingMessage? submission = await FindRecentSubmissionAsync(parsed.MessageId, cancellationToken).ConfigureAwait(false);
+                if (submission is not null && submission.State == OutgoingState.Submitted)
+                {
+                    // The provider already holds its own copy of this sent message and the synchronisation
+                    // brings it in, so keeping this copy as well would list the message twice. While the
+                    // submission is still in flight the copy is stored here instead, so the client sees the
+                    // message at once, and the queue hands it the provider's identifier once accepted.
+                    MailBridgeLog.Info(
+                        "Imap",
+                        "Accepted an APPEND of a message this bridge already submitted; the provider's copy is synchronised instead.");
+                    await WriteLineAsync(command.Tag + " OK APPEND completed", cancellationToken).ConfigureAwait(false);
+                    return;
+                }
             }
 
             string contentHash = await _blobs.WriteAsync(_account.Id, content, cancellationToken).ConfigureAwait(false);
@@ -1064,17 +1069,17 @@ internal sealed class ImapSession
         }
     }
 
-    /// <summary>Checks whether a message being appended is a copy of a message this account just sent.</summary>
+    /// <summary>Finds a recent outgoing message of this account that carries the given Message-ID.</summary>
     /// <param name="messageId">The Message-ID header of the appended message.</param>
     /// <param name="cancellationToken">Cancellation.</param>
-    /// <returns>True when a recent outgoing message for this account carries the same Message-ID.</returns>
-    private async Task<bool> IsCopyOfRecentSubmissionAsync(string? messageId, CancellationToken cancellationToken)
+    /// <returns>The matching outgoing message, or null when there is none.</returns>
+    private async Task<OutgoingMessage?> FindRecentSubmissionAsync(string? messageId, CancellationToken cancellationToken)
     {
         string normalized = NormalizeMessageId(messageId);
         Account? account = _account;
         if (normalized.Length == 0 || account is null)
         {
-            return false;
+            return null;
         }
 
         DateTimeOffset cutoff = DateTimeOffset.UtcNow.AddHours(-1);
@@ -1086,7 +1091,10 @@ internal sealed class ImapSession
                 continue;
             }
 
-            if (outgoing.State is not (OutgoingState.Pending or OutgoingState.Processing or OutgoingState.Submitted))
+            if (outgoing.State is not (OutgoingState.Pending
+                or OutgoingState.Processing
+                or OutgoingState.RetryScheduled
+                or OutgoingState.Submitted))
             {
                 continue;
             }
@@ -1097,7 +1105,7 @@ internal sealed class ImapSession
                 using MimeMessage candidate = await MimeMessage.LoadAsync(content, cancellationToken).ConfigureAwait(false);
                 if (string.Equals(NormalizeMessageId(candidate.MessageId), normalized, StringComparison.OrdinalIgnoreCase))
                 {
-                    return true;
+                    return outgoing;
                 }
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -1106,7 +1114,7 @@ internal sealed class ImapSession
             }
         }
 
-        return false;
+        return null;
     }
 
     private static string NormalizeMessageId(string? messageId)

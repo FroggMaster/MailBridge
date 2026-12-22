@@ -2,6 +2,7 @@ using System.Globalization;
 using MailBridge.Core.Abstractions;
 using MailBridge.Core.Domain;
 using MailBridge.Core.Logging;
+using MimeKit;
 
 namespace MailBridge.Service;
 
@@ -13,7 +14,7 @@ namespace MailBridge.Service;
 internal sealed class OutgoingQueueWorker : BackgroundService
 {
     private const int MaximumTemporaryAttempts = 5;
-    private static readonly TimeSpan IdleDelay = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan IdleDelay = TimeSpan.FromSeconds(3);
 
     private readonly IMailStore _store;
     private readonly RuntimeState _runtime;
@@ -109,7 +110,7 @@ internal sealed class OutgoingQueueWorker : BackgroundService
                         content),
                     cancellationToken).ConfigureAwait(false);
 
-                await ApplyResultAsync(message, result, cancellationToken).ConfigureAwait(false);
+                await ApplyResultAsync(message, content, result, cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -123,7 +124,7 @@ internal sealed class OutgoingQueueWorker : BackgroundService
         }
     }
 
-    private async Task ApplyResultAsync(OutgoingMessage message, ProviderSubmissionResult result, CancellationToken cancellationToken)
+    private async Task ApplyResultAsync(OutgoingMessage message, byte[] content, ProviderSubmissionResult result, CancellationToken cancellationToken)
     {
         string id = message.Id.ToString("N", CultureInfo.InvariantCulture);
         switch (result.Outcome)
@@ -133,6 +134,7 @@ internal sealed class OutgoingQueueWorker : BackgroundService
                     message with { State = OutgoingState.Submitted, Attempts = message.Attempts + 1, LastError = null, NextAttemptUtc = null },
                     cancellationToken).ConfigureAwait(false);
                 MailBridgeLog.Info("Queue", "The provider accepted queued message " + id + ".", new Dictionary<string, object?> { ["providerMessageId"] = result.ProviderMessageId });
+                await AdoptAppendedCopyAsync(message, content, result.ProviderMessageId, cancellationToken).ConfigureAwait(false);
                 break;
 
             case ProviderSubmissionOutcome.Rejected:
@@ -153,6 +155,88 @@ internal sealed class OutgoingQueueWorker : BackgroundService
                 await FailAsync(message, OutgoingState.RetryScheduled, result.Reason ?? "the provider could not accept the message right now", cancellationToken).ConfigureAwait(false);
                 break;
         }
+    }
+
+    /// <summary>
+    /// Hands the provider's Sent message identifier to the copy the mail client appended for this
+    /// message, so the synchronisation updates that copy instead of adding a second one. The copy is
+    /// hidden when the provider's copy is already stored.
+    /// </summary>
+    /// <param name="outgoing">The message the provider accepted.</param>
+    /// <param name="content">The submitted message, whose Message-ID the appended copy carries.</param>
+    /// <param name="providerMessageId">The provider's identifier for the message in its Sent folder.</param>
+    /// <param name="cancellationToken">Cancellation.</param>
+    private async Task AdoptAppendedCopyAsync(
+        OutgoingMessage outgoing,
+        byte[] content,
+        string? providerMessageId,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(providerMessageId))
+        {
+            return;
+        }
+
+        string messageId;
+        try
+        {
+            using MimeMessage parsed = MimeMessage.Load(new MemoryStream(content, writable: false));
+            messageId = NormalizeMessageId(parsed.MessageId);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return;
+        }
+
+        if (messageId.Length == 0)
+        {
+            return;
+        }
+
+        IReadOnlyList<Folder> folders = await _store.ListFoldersAsync(outgoing.AccountId, cancellationToken).ConfigureAwait(false);
+        Folder? sent = folders.FirstOrDefault(static folder =>
+            string.Equals(folder.Type, "SENT", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(folder.Name, "Sent", StringComparison.OrdinalIgnoreCase));
+        if (sent is null)
+        {
+            return;
+        }
+
+        IReadOnlyList<Message> messages = await _store.ListMessagesAsync(sent.Id, cancellationToken).ConfigureAwait(false);
+        Message? copy = null;
+        foreach (Message candidate in messages)
+        {
+            if (candidate.ProviderMessageId.StartsWith("append.", StringComparison.Ordinal)
+                && string.Equals(NormalizeMessageId(candidate.MessageIdHeader), messageId, StringComparison.OrdinalIgnoreCase))
+            {
+                copy = candidate;
+                break;
+            }
+        }
+
+        if (copy is null)
+        {
+            return;
+        }
+
+        Message? providerCopy = await _store.FindMessageAsync(sent.Id, providerMessageId, cancellationToken).ConfigureAwait(false);
+        if (providerCopy is not null)
+        {
+            // The synchronisation already stored the provider's copy; hide the local one.
+            await _store.UpdateMessageAsync(copy with { IsLocallyDeleted = true }, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        await _store.UpdateMessageAsync(copy with { ProviderMessageId = providerMessageId }, cancellationToken).ConfigureAwait(false);
+        MailBridgeLog.Info(
+            "Queue",
+            "The appended Sent copy of message " + outgoing.Id.ToString("N", CultureInfo.InvariantCulture)
+            + " now carries the provider's message identifier.");
+    }
+
+    private static string NormalizeMessageId(string? messageId)
+    {
+        return (messageId ?? string.Empty).Trim().Trim('<', '>');
     }
 
     private Task FailAsync(OutgoingMessage message, OutgoingState target, string reason, CancellationToken cancellationToken)
