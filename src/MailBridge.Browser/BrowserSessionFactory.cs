@@ -98,8 +98,8 @@ public sealed class BrowserSessionFactory : IAsyncDisposable
 
     /// <summary>
     /// Returns the account's live browser session, or starts one when none is open and the account survival
-    /// rules allow the attempt. A failed login or an expired session is not retried automatically; only an
-    /// operator initiated call may start a new attempt from the state that needs the operator.
+    /// rules allow the attempt. Failed credentials and operator challenges require intervention, while a
+    /// provider-expired session gets one automatic re-login attempt using the configured credentials.
     /// </summary>
     /// <param name="accountId">The account identifier.</param>
     /// <param name="emailAddress">The account address used to fill the login form when a session must be started.</param>
@@ -232,8 +232,8 @@ public sealed class BrowserSessionFactory : IAsyncDisposable
     }
 
     /// <summary>
-    /// Marks the account's session as expired by the provider, closes the browser and moves the account to
-    /// the state that needs the operator. No automatic re-login is attempted.
+    /// Marks the account's session as expired by the provider and closes the browser. The next scheduled
+    /// request may perform one automatic re-login attempt; an unsuccessful attempt requires the operator.
     /// </summary>
     /// <param name="accountId">The account identifier.</param>
     /// <param name="reason">Why the session ended.</param>
@@ -250,17 +250,14 @@ public sealed class BrowserSessionFactory : IAsyncDisposable
                 _accounts[accountId] = entry;
             }
 
-            if (!entry.StateMachine.MarkSessionExpired(reason) && entry.StateMachine.State != LoginState.NeedsOperator)
-            {
-                entry.StateMachine.MarkNeedsOperator(reason);
-            }
+            entry.StateMachine.MarkSessionExpired(reason);
 
             session = entry.Session;
         }
 
         MailBridgeLog.Warn(
             "Browser",
-            "The mail.com session ended: " + reason + " No automatic re-login is attempted; the account needs the operator.",
+            "The mail.com session ended: " + reason + " An automatic re-login will be attempted on the next scheduled pass.",
             new Dictionary<string, object?> { ["accountId"] = accountId.ToString("N", CultureInfo.InvariantCulture) });
 
         if (session is not null)

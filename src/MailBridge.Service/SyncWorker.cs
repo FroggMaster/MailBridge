@@ -480,8 +480,8 @@ public sealed class SyncWorker : BackgroundService
                 StringComparison.Ordinal);
             if (needsOperator)
             {
-                // The provider or the browser asked for a person; the account waits for an operator
-                // initiated sign-in (mailbridge-cli login) and no automatic re-login is attempted.
+                // The provider or browser requires operator action. Provider-expired sessions are
+                // retried on the next pass, while failed credentials and challenges remain here.
                 _tracker.SetAuthentication(account.Id, "needs operator");
             }
 

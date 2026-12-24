@@ -1,9 +1,10 @@
 namespace MailBridge.Core.Abstractions;
 
 /// <summary>
-/// Raised by a provider when the account needs a person, for example because the provider session ended
-/// and the bridge must not sign in again on its own. The synchronisation stops and reports the failure
-/// instead of retrying, and the account waits for an operator initiated sign-in.
+/// Raised by a provider when an operation cannot continue with the current authentication session.
+/// The provider adapter may first reset an expired session so the next scheduled pass can establish a
+/// replacement session; failed credentials, challenges, and other operator-required conditions remain
+/// stopped until an operator authenticates.
 /// </summary>
 public class ProviderAuthenticationRequiredException : Exception
 {

@@ -3,8 +3,8 @@ namespace MailBridge.Providers.MailCom;
 using MailBridge.Core.Abstractions;
 
 /// <summary>
-/// Raised when the mail.com session is missing, expired or rejected by the provider, so an operator must
-/// authenticate before the operation can be retried. No automatic re-login is attempted.
+/// Raised when the mail.com session is missing or cannot be used. An expired session is retried once on
+/// the next scheduled pass; rejected credentials and challenges require an operator.
 /// </summary>
 public sealed class MailComAuthenticationRequiredException : ProviderAuthenticationRequiredException
 {

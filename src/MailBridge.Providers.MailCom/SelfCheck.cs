@@ -726,21 +726,22 @@ public static class SelfCheck
         machine.MarkSessionExpired("The provider session ended.");
         string expiredReason = machine.Reason ?? string.Empty;
 
-        // The automatic attempt after the expiry is refused and must not replace the reason that
-        // tells the operator what happened.
+        // A provider-expired session allows one automatic re-authentication attempt.
         bool secondAttempt = machine.TryBeginAuthentication(operatorInitiated: false, "Automatic session establishment started.");
-        string reasonAfterRefusal = machine.Reason ?? string.Empty;
 
         check(
-            "login.expiry-needs-operator",
-            firstAttempt && !secondAttempt && machine.State == LoginState.NeedsOperator,
-            machine.State == LoginState.NeedsOperator
-                ? "the account needs the operator after the session expired and no automatic attempt is started again"
-                : "the account did not move to the state that needs the operator");
+            "login.expiry-allows-recovery",
+            firstAttempt && secondAttempt && machine.State == LoginState.Authenticating,
+            machine.State == LoginState.Authenticating
+                ? "the next scheduled pass may retry authentication after the provider session expired"
+                : "the expired session did not allow an automatic recovery attempt");
         check(
-            "login.refusal-keeps-reason",
-            expiredReason.Contains("provider session ended", StringComparison.OrdinalIgnoreCase)
-                && string.Equals(expiredReason, reasonAfterRefusal, StringComparison.Ordinal),
-            "the reason after the refused attempt is: " + reasonAfterRefusal);
+            "login.recovery-failure-needs-operator",
+            machine.MarkFailed("The automatic recovery login failed.")
+                && machine.State == LoginState.NeedsOperator
+                && expiredReason.Contains("provider session ended", StringComparison.OrdinalIgnoreCase),
+            machine.State == LoginState.NeedsOperator
+                ? "a failed recovery attempt requires the operator"
+                : "a failed recovery attempt did not move to the operator-required state");
     }
 }

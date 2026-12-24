@@ -1048,7 +1048,7 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
         }
 
         return " Sign in again with mailbridge-cli login " + address
-            + " and restart the sync service; the service does not sign in again by itself.";
+            + " and restart the sync service if automatic recovery does not complete.";
     }
 
     private async Task<string> GetTokenAsync(Guid accountId, string scope, CancellationToken cancellationToken)
@@ -1083,7 +1083,7 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
                 "The mail.com bearer token for scope " + scope + " expired.",
                 cancellationToken).ConfigureAwait(false);
             throw new MailComAuthenticationRequiredException(
-                "The mail.com bearer token for scope " + scope + " has expired. The account needs the operator; no automatic re-login is attempted.");
+                "The mail.com bearer token for scope " + scope + " has expired. The browser session was reset and automatic re-login will be attempted on the next scheduled pass.");
         }
 
         _tokenScopes[token.Token] = scope;
@@ -1361,7 +1361,7 @@ public sealed class MailComProviderTransport : IProviderTransport, IDisposable
                 throw new MailComAuthenticationRequiredException(
                     "The mail.com API refused " + operation + " with HTTP " + status.ToString(CultureInfo.InvariantCulture)
                     + (detail.Length > 0 ? " (provider said: " + detail + ")" : string.Empty)
-                    + ". The account needs the operator; no automatic re-login is attempted.");
+                    + ". The browser session was reset and automatic re-login will be attempted on the next scheduled pass.");
             }
 
             if (status == 429 || status >= 500)

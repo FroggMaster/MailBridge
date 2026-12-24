@@ -20,9 +20,9 @@ public enum LoginState
 }
 
 /// <summary>
-/// The authentication state machine of ADR-0011. One instance lives per account so that a failed
-/// login or an expired session is never retried automatically, even when a browser session is
-/// recreated.
+/// The authentication state machine of ADR-0011. One instance lives per account so that failed
+/// credentials, challenges, and other operator-required login failures are never retried automatically.
+/// A provider-expired session is retried once on the next scheduled pass using the configured credentials.
 /// </summary>
 public sealed class LoginStateMachine
 {
@@ -90,8 +90,8 @@ public sealed class LoginStateMachine
     /// <param name="reason">An optional description of why the attempt is being made.</param>
     /// <returns>
     /// <see langword="true"/> when exactly one attempt may start; <see langword="false"/> when an attempt
-    /// is already running, the account is authenticated, or a previous failure or expired session requires
-    /// the operator instead of an automatic retry.
+    /// is already running, the account is authenticated, or a previous operator-required failure is
+    /// waiting for intervention.
     /// </returns>
     public bool TryBeginAuthentication(bool operatorInitiated, string? reason = null)
     {
@@ -112,6 +112,17 @@ public sealed class LoginStateMachine
                 _attemptCount++;
                 _state = LoginState.Authenticating;
                 _reason = reason ?? "An operator initiated authentication.";
+                _lastTransitionUtc = DateTimeOffset.UtcNow;
+                changed = true;
+                newState = _state;
+                newReason = _reason;
+                started = true;
+            }
+            else if (_state == LoginState.SessionExpired)
+            {
+                _attemptCount++;
+                _state = LoginState.Authenticating;
+                _reason = reason ?? "Automatic re-authentication after provider session expiry started.";
                 _lastTransitionUtc = DateTimeOffset.UtcNow;
                 changed = true;
                 newState = _state;
@@ -252,8 +263,9 @@ public sealed class LoginStateMachine
     }
 
     /// <summary>
-    /// Marks the session as ended by the provider. The account passes through the session expired state
-    /// and then moves to needs the operator; no automatic re-login is triggered.
+    /// Marks the session as ended by the provider. The next scheduled request may attempt one
+    /// re-authentication with the configured credentials. A failed attempt moves the account to
+    /// <see cref="LoginState.NeedsOperator"/>.
     /// </summary>
     /// <param name="reason">Why the session ended.</param>
     /// <returns><see langword="true"/> when an authenticated session was expired.</returns>
@@ -269,11 +281,6 @@ public sealed class LoginStateMachine
                 _reason = reason;
                 _lastTransitionUtc = DateTimeOffset.UtcNow;
                 events.Add((LoginState.SessionExpired, _reason));
-
-                _state = LoginState.NeedsOperator;
-                _reason = reason + " Automatic re-login is not attempted.";
-                _lastTransitionUtc = DateTimeOffset.UtcNow;
-                events.Add((LoginState.NeedsOperator, _reason));
             }
             else if (_state == LoginState.SessionExpired)
             {
